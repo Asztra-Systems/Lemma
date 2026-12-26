@@ -1,0 +1,79 @@
+[package]
+name = "lemma"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "A small, fast command-line agent for research conversations."
+license = "Apache-2.0"
+repository = "https://github.com/Asztra-Systems/Lemma"
+readme = "README.md"
+publish = false
+include = ["/src/**/*.rs", "/tests/**/*.rs", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/THIRD-PARTY-NOTICES.txt"]
+
+[features]
+default = ["chatgpt"]
+# Sign in with a ChatGPT plan. Standalone builds only.
+chatgpt = ["dep:aws-lc-rs", "dep:base64", "dep:percent-encoding"]
+# A scripted provider for trying Lemma without an account. Never part of a release.
+demo = []
+
+[dependencies]
+aws-lc-rs = { version = "1", default-features = false, optional = true }
+base64 = { version = "0.23", optional = true }
+# Switched off for the whole build: no dependency may write a header or an address to a log.
+log = { version = "0.4", features = ["max_level_off"] }
+percent-encoding = { version = "2", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+unicode-width = { version = "0.2", default-features = false }
+ureq = { version = "3", default-features = false, features = ["platform-verifier", "rustls-no-provider"] }
+zeroize = { version = "1", features = ["serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# These programs start themselves as children, so they cannot use the standard test harness.
+[[test]]
+name = "boundaries"
+harness = false
+required-features = ["demo"]
+
+[[test]]
+name = "connections"
+harness = false
+
+[[test]]
+name = "chatgpt"
+required-features = ["chatgpt"]
+
+[dev-dependencies]
+aws-lc-rs = { version = "1", default-features = false }
+vt100 = "0.18"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+# Lemma waits for models, not for its own code. Optimized for speed it would be half as large again and no faster.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+
+[lints.rust]
+unsafe_code = "deny"
