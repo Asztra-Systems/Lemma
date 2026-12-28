@@ -16,6 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -23,13 +24,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cancel::{Cancel, lock};
-use crate::connect::Connection;
+use crate::connect::{Connection, Pick};
 use crate::engine::{self, Clock, Control, Conversation, Event, Job, Limits, Outcome};
 use crate::price;
+use crate::provider::Vendor;
 use crate::store::{Party, Refusal, Store, word};
 use crate::turn::{Idle, Reason};
+use crate::workspace;
 
 mod durable;
+mod hands;
 
 const VERSION: u64 = 1;
 /// The longest accepted line, without its ending.
@@ -45,15 +49,19 @@ const RUNS: usize = 10_000;
 /// How long a host may take nothing at all, either while its commands go on or at the end of the session.
 const GRACE: Duration = Duration::from_secs(5);
 
-/// Finds the connection for this way to pay and what a saved conversation was held with, or the error code that explains
+/// Finds the connection for what a host asks for and what a saved conversation was held with, or the code that explains
 /// why there is none.
-pub type Open = dyn Fn(Option<&str>, Option<&Party>) -> Result<Connection, Refusal> + Send + Sync;
+pub type Open = dyn Fn(&Pick<'_>) -> Result<Connection, Refusal> + Send + Sync;
 
 pub struct Host {
     pub demo: bool,
     pub auth_methods: &'static [&'static str],
     /// Whose models answer, if whoever started this has chosen. The others may not expect to be told.
     pub provider: Option<&'static str>,
+    /// The same, for whoever asks. The demo has none.
+    pub vendor: Option<Vendor>,
+    /// Whether the host may run what a model has written. Only called if it offers that.
+    pub executes: Box<dyn Fn() -> bool + Send + Sync>,
     /// Only called while no run is active.
     pub open: Box<Open>,
     /// Finds out who pays for the saved conversations of this host.
@@ -241,6 +249,8 @@ struct Queue {
     reply_bytes: usize,
     text: VecDeque<String>,
     text_bytes: usize,
+    /// How many of those there were before the first one that is here.
+    taken: u64,
     closed: bool,
     drained: bool,
     #[cfg(test)]
@@ -267,18 +277,43 @@ impl Outbox {
     /// Queues output of a run. Waits for room, unless the run is stopped or nobody reads any more. Returns whether it was
     /// queued.
     fn text(&self, line: String, cancel: &Cancel) -> bool {
+        self.offer(line, || !cancel.tripped(), |_| ())
+    }
+
+    /// The same for something that waits for room only as long as it is due. Between the last look at that and its place
+    /// in the queue, which `leaves` gets to know, nobody else can queue anything or take it back.
+    fn offer(&self, line: String, is_due: impl Fn() -> bool, leaves: impl FnOnce(u64)) -> bool {
         let mut queue = lock(&self.queue);
-        while !cancel.tripped() && !queue.closed && queue.text_bytes > 0 && queue.text_bytes + line.len() > TEXT_BYTES {
+        loop {
+            if queue.closed || !is_due() {
+                return false;
+            }
+            if queue.text_bytes == 0 || queue.text_bytes + line.len() <= TEXT_BYTES {
+                break;
+            }
             queue = self.changed.wait(queue).unwrap_or_else(PoisonError::into_inner);
         }
-        if cancel.tripped() || queue.closed {
-            return false;
-        }
+        leaves(queue.taken + queue.text.len() as u64 + 1);
         self.push(queue, line);
         true
     }
 
-    /// Queues the first or the last event of a run. There is one of each, so they need no room.
+    /// Takes back what is still at this place in the queue. Returns whether it was. Its place stays empty, so that all
+    /// the others keep theirs.
+    fn take_back(&self, place: &AtomicU64) -> bool {
+        let mut queue = lock(&self.queue);
+        let index = place.load(Ordering::SeqCst).checked_sub(queue.taken + 1);
+        let Some(line) = index.and_then(|index| queue.text.get_mut(index as usize)).map(std::mem::take) else {
+            return false;
+        };
+        queue.text_bytes -= line.len();
+        place.store(0, Ordering::SeqCst);
+        self.changed.notify_all();
+        true
+    }
+
+    /// Queues the first or the last event of a run, or that a request is not wanted any more. There is one of each, so they
+    /// need no room.
     fn boundary(&self, line: String) {
         self.push(lock(&self.queue), line);
     }
@@ -312,8 +347,12 @@ impl Outbox {
                 return Some(line);
             }
             if let Some(line) = queue.text.pop_front() {
+                queue.taken += 1;
                 queue.text_bytes -= line.len();
                 self.changed.notify_all();
+                if line.is_empty() {
+                    continue;
+                }
                 return Some(line);
             }
             if queue.closed {
@@ -365,12 +404,25 @@ struct Head {
     id: Option<Value>,
     /// What a host wants to use, on `hello`.
     capabilities: Option<Value>,
+    /// What it cannot do without.
+    requires: Option<Value>,
 }
 
 impl Head {
     fn wants(&self, capability: &str) -> bool {
-        let wanted = self.capabilities.as_ref().and_then(Value::as_array);
-        wanted.is_some_and(|wanted| wanted.iter().any(|wanted| wanted == capability))
+        let lists = [&self.capabilities, &self.requires].into_iter().flatten().filter_map(Value::as_array);
+        lists.flatten().any(|wanted| wanted == capability)
+    }
+
+    /// Whether the host gets everything that it cannot do without.
+    fn is_content(&self, capabilities: &[&str]) -> bool {
+        match &self.requires {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(all)) => {
+                all.iter().all(|one| one.as_str().is_some_and(|one| capabilities.contains(&one)))
+            }
+            Some(_) => false,
+        }
     }
 }
 
@@ -511,12 +563,17 @@ impl Session {
         match head.op.as_ref().and_then(Value::as_str) {
             Some("hello") if open => self.refuse(Some(id), "already_open"),
             Some("hello") => {
+                let capabilities = self.capabilities(&head);
+                if !head.is_content(&capabilities) {
+                    // It can still ask for less.
+                    self.refuse(Some(id), "unsupported_capability");
+                    return true;
+                }
                 lock(&self.state).open = true;
-                let recovers = head.wants("recovery");
-                let desk = head.wants("durable").then(|| self.desk.get_or_init(|| self.save(recovers)));
+                let desk = head.wants("durable").then(|| self.desk.get_or_init(|| self.save(&capabilities)));
                 let (durable, capabilities, code): (_, &[_], _) = match desk {
-                    Some(Ok(_)) => (true, durable::capabilities(recovers), None),
-                    None => (false, &["start", "stop", "shutdown", "cost_limit"], None),
+                    Some(Ok(_)) => (true, &capabilities, None),
+                    None => (false, &capabilities, None),
                     Some(Err(code)) => (false, &["shutdown"], Some(*code)),
                 };
                 let Host { demo, auth_methods, provider, .. } = *self.host;
@@ -545,12 +602,28 @@ impl Session {
         true
     }
 
+    /// What the host can use of what it has asked for. Whatever a model does for it takes a conversation that is saved
+    /// and that can wait for somebody.
+    fn capabilities(&self, head: &Head) -> Vec<&'static str> {
+        if !head.wants("durable") {
+            return vec!["start", "stop", "shutdown", "cost_limit"];
+        }
+        let recovers = head.wants("recovery");
+        let mut all = durable::capabilities(recovers).to_vec();
+        if recovers {
+            let is_there = head.wants("workspace");
+            let executes = is_there && head.wants(workspace::EXECUTION) && (self.host.executes)();
+            all.extend(workspace::capabilities(|name| head.wants(name) && (is_there || name == "models"), executes));
+        }
+        all
+    }
+
     /// Opens the saved conversations of this host. One that does not know that a question can stay open after a failure
     /// never sees that happen.
-    fn save(&self, recovers: bool) -> Result<Arc<durable::Desk>, Refusal> {
+    fn save(&self, capabilities: &[&'static str]) -> Result<Arc<durable::Desk>, Refusal> {
         let store = (self.host.store)()?;
-        let store = if recovers { store.recovering() } else { store };
-        durable::Desk::open(self.host.clone(), self.outbox.clone(), store).map_err(|_| "internal")
+        let store = if capabilities.contains(&"recovery") { store.recovering() } else { store };
+        durable::Desk::open(self.host.clone(), self.outbox.clone(), store, capabilities.into()).map_err(|_| "internal")
     }
 
     fn start(self: &Arc<Self>, start: Start) {
@@ -585,7 +658,7 @@ impl Session {
             return self.refuse(Some(&id), "session_full");
         }
         // Nothing is running, so there is nothing a slow lookup could keep from being stopped.
-        let connection = match (self.host.open)(start.auth.as_deref(), None) {
+        let connection = match (self.host.open)(&Pick { auth: start.auth.as_deref(), ..Pick::default() }) {
             Ok(connection) => connection,
             Err(code) => return self.refuse(Some(&id), code),
         };
@@ -665,7 +738,7 @@ impl Session {
                     Event::Attempt(attempt) => send(&|seq| line(Body::Attempt { run, seq, attempt })),
                     // Only a saved run can be amended, and only its host can read what a record leaves out.
                     Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } => {}
-                    Event::Rolled(_) | Event::Withheld | Event::Drafted(_) | Event::Settled(..) => {}
+                    Event::Hosted(_) | Event::Rolled(_) | Event::Withheld | Event::Drafted(_) | Event::Settled(..) => {}
                 }
             })
         }));
@@ -857,7 +930,9 @@ mod tests {
             demo: true,
             auth_methods: &[],
             provider: None,
-            open: Box::new(move |_, _| {
+            vendor: None,
+            executes: Box::new(|| false),
+            open: Box::new(move |_| {
                 let provider = Box::new(Flood(signal.clone()));
                 Ok(connection(provider))
             }),
@@ -929,7 +1004,7 @@ mod tests {
 
     fn quick(fails_at: u32) -> Host {
         let (signal, _) = channel();
-        let open = move |_: Option<&str>, _: Option<&Party>| {
+        let open = move |_: &Pick<'_>| {
             let provider = Box::new(Quick(fails_at));
             Ok(connection(provider))
         };
@@ -1000,9 +1075,7 @@ mod tests {
 
     #[test]
     fn a_reader_that_fails_ends_the_session() {
-        let open = |_: Option<&str>, _: Option<&Party>| -> Result<Connection, &'static str> {
-            std::panic::resume_unwind(Box::new(()))
-        };
+        let open = |_: &Pick<'_>| -> Result<Connection, &'static str> { std::panic::resume_unwind(Box::new(())) };
         let host = Host { open: Box::new(open), ..quick(0) };
         let ((done, status), (_send, typed)) = (channel(), channel());
         _send.send(b"{\"v\":1,\"op\":\"hello\",\"id\":\"h1\"}\n".to_vec()).unwrap();

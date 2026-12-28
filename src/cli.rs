@@ -6,12 +6,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::anthropic::is_workspace;
 use crate::attempt::AttemptFile;
 use crate::chat;
+#[cfg(feature = "demo")]
+use crate::connect::Pick;
 use crate::connect::{self, Auth, Connection, Services, Wish};
 use crate::engine::{Failure, Limits, Mode};
 use crate::history;
 use crate::http::{has_key, is_harmless};
+use crate::key;
 use crate::once::{self, Once, note};
 use crate::price;
 use crate::provider::{EFFORTS, Vendor};
@@ -61,6 +65,12 @@ enum Command {
         demo: bool,
         profile: Option<String>,
         vendor: Option<Vendor>,
+    },
+    /// The key of a host program.
+    Key {
+        profile: String,
+        vendor: Vendor,
+        act: key::Act,
     },
 }
 
@@ -132,6 +142,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>, services: fn() -> io::Resu
         }
         Command::Run { options, prompt } => answer(&options, prompt, services),
         Command::Serve { demo, profile, vendor } => serve(demo, profile, vendor, services),
+        Command::Key { profile, vendor, act } => with(services, |services| key::run(&services, &profile, vendor, act)),
     }
 }
 
@@ -161,6 +172,7 @@ Usage:
   lemma run [OPTIONS] PROMPT  Answer one prompt and exit, without saving it
   lemma run [OPTIONS] -       Read the whole prompt from standard input
   lemma serve --stdio         Serve a host program over standard streams
+  lemma key set|status|remove Keep the API key of a host program
 
 Options for a conversation:
   --report FILE               Write what each question has used to a new file,
@@ -191,6 +203,13 @@ Options for run:
 Options for serve:
   --profile NAME              Use the API key saved for this host program
   --provider NAME             Use its key for openai or anthropic, else openai
+
+Options for key:
+  --profile NAME              The host program that uses this key
+  --provider NAME             Whose key it is, openai or anthropic
+  --stdin                     Read the key from standard input. Without this,
+                              you type it, and it stays invisible
+  --workspace ID              Set where an Anthropic key pays, if it needs that
 
   -h, --help                  Show this help
   -V, --version               Show the version
@@ -377,12 +396,19 @@ fn serve(demo: bool, profile: Option<String>, vendor: Option<Vendor>, services: 
         demo,
         auth_methods: if demo { &[] } else { &["api_key"] },
         provider,
-        open: Box::new(move |auth, saved| {
+        vendor: (!demo).then_some(vendor),
+        executes: Box::new(move || services().is_some_and(|services| services.executes)),
+        open: Box::new(move |pick| {
             #[cfg(feature = "demo")]
             if demo {
-                return if auth.is_none() { Ok(connect::demo()) } else { Err("auth_not_allowed") };
+                return match pick {
+                    Pick { auth: Some(_), .. } => Err("auth_not_allowed"),
+                    Pick { model: Some(model), .. } if *model != "demo" => Err("model_unsupported"),
+                    Pick { effort: Some(_), .. } => Err("effort_unsupported"),
+                    _ => Ok(connect::demo()),
+                };
             }
-            connect::host(services, connect::Host { profile: profile.as_deref(), vendor }, auth, saved)
+            connect::host(services, connect::Host { profile: profile.as_deref(), vendor }, pick)
         }),
         party: Box::new(move || {
             #[cfg(feature = "demo")]
@@ -424,13 +450,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     ("--stdio", None) => stdio = true,
                     ("--demo", None) => demo = has_demo()?,
                     ("--profile", value) => {
-                        let name = value.map(str::to_owned).or_else(|| arguments.next()).unwrap_or_default();
-                        if !connect::is_profile(&name) {
-                            return Err(
-                                "--profile takes a name of up to 64 lowercase letters, digits and hyphens.".into()
-                            );
-                        }
-                        profile = Some(name);
+                        profile = Some(profile_name(value.map(str::to_owned).or_else(|| arguments.next()))?);
                     }
                     ("--provider", value) => {
                         vendor = Some(provider(value.map(str::to_owned).or_else(|| arguments.next()))?);
@@ -444,6 +464,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 _ if demo && vendor.is_some() => Err("The demo has no provider, so it takes no --provider.".into()),
                 profile => Ok(Command::Serve { demo, profile, vendor }),
             }
+        }
+        Some("key") => {
+            arguments.next();
+            parse_key(arguments)
         }
         Some("history" | "resume" | "delete") => {
             let command = arguments.next().unwrap_or_default();
@@ -484,6 +508,52 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             Ok(Command::Chat { demo, id: None, report })
         }
     }
+}
+
+fn parse_key(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
+    const WHAT: &str = "`lemma key` takes set, status or remove.";
+    let act = arguments.next().ok_or(WHAT)?;
+    if matches!(&*act, "-h" | "--help") {
+        return Ok(Command::Help);
+    }
+    let (mut profile, mut vendor, mut is_piped, mut workspace) = (None, None, false, None);
+    while let Some(argument) = arguments.next() {
+        let (name, attached) = argument.split_once('=').map_or((&*argument, None), |(name, value)| (name, Some(value)));
+        let mut value = || attached.map(str::to_owned).or_else(|| arguments.next());
+        match name {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--profile" => {
+                // Nobody has saved anything under such a name yet, and it can be a key in the wrong place.
+                let name = value().filter(|name| !has_key(name));
+                profile = Some(profile_name(name)?);
+            }
+            "--provider" => vendor = Some(provider(value())?),
+            "--stdin" if attached.is_none() && act == "set" => is_piped = true,
+            "--workspace" if act == "set" => {
+                let id = value().filter(|id| is_workspace(id));
+                workspace = Some(id.ok_or("--workspace takes the ID of a workspace of Anthropic.")?);
+            }
+            // It can be a key in the wrong place, so nobody repeats it.
+            _ => return Err("`lemma key` does not know one of these arguments. A key is never one.".into()),
+        }
+    }
+    let act = match &*act {
+        "set" => key::Act::Set { is_piped, workspace },
+        "status" => key::Act::Status,
+        "remove" => key::Act::Remove,
+        _ => return Err(WHAT.into()),
+    };
+    let profile = profile.ok_or("`lemma key` needs the --profile of a host program.")?;
+    let vendor = vendor.ok_or("`lemma key` needs --provider openai or --provider anthropic.")?;
+    if vendor != Vendor::Anthropic && matches!(act, key::Act::Set { workspace: Some(_), .. }) {
+        return Err("Only a key of Anthropic can have a --workspace.".into());
+    }
+    Ok(Command::Key { profile, vendor, act })
+}
+
+fn profile_name(name: Option<String>) -> Result<String, String> {
+    let name = name.filter(|name| connect::is_profile(name));
+    name.ok_or_else(|| "--profile takes a name of up to 64 lowercase letters, digits and hyphens.".into())
 }
 
 fn is_report(argument: &str) -> bool {

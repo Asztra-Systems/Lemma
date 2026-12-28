@@ -16,6 +16,7 @@ use crate::price::{self, Tariff};
 use crate::provider::Thoughts;
 use crate::store;
 use crate::turn::{Bound, Grant, Hold, Idle, Next, Reason, Report, Step, Turn};
+use crate::workspace::Shared;
 
 pub const CUT_SHORT: &str = "Lemma note: work on the previous message ended early. \
     A reply that was cut short is not part of this conversation.";
@@ -514,11 +515,110 @@ pub trait Checker: Send + Sync {
     }
 }
 
+/// How a call has ended.
+pub enum Done {
+    Checked(Checked),
+    /// A host has shown or done something. That proves nothing.
+    Served(Reply),
+    /// It has not begun, and it will not.
+    Never,
+    /// Nobody can say how it has ended, or whether it has.
+    Open,
+}
+
+/// What a host has done with a call.
+pub struct Reply {
+    /// For whoever looks on, as JSON.
+    pub event: String,
+    /// For the model.
+    pub output: String,
+    /// The host has not done it.
+    pub failed: bool,
+    /// Something has been done about the question, and not only read.
+    pub is_work: bool,
+}
+
+/// Everything that a model can ask for besides what the engine itself offers.
+pub trait Tools: Send + Sync {
+    /// What it can ask for at this moment.
+    fn tools(&self) -> Vec<Tool>;
+
+    /// See [`Checker::permit`].
+    fn permit(&self, ask: &Ask<'_>) -> Permit;
+
+    /// Whether this is one of its tools, even if the model cannot have it right now.
+    fn knows(&self, name: &str) -> bool;
+
+    /// See [`Checker::has_effects`].
+    fn has_effects(&self, name: &str) -> bool;
+
+    /// Carries out one call. This can take long, and has to end soon once the user does not want it any more.
+    fn carry_out(&self, ask: &Ask<'_>, control: &Control) -> Done;
+
+    /// Finds out what has become of a call with effects that has begun and has no result.
+    fn settle(&self, _: &Ask<'_>, _: &Control) -> Done {
+        Done::Open
+    }
+
+    /// Asks somebody to decide about a call that has to wait, and about those that come right after it. Returns what
+    /// they get to see, as JSON.
+    fn ask(&self, _: &Ask<'_>, _: &VecDeque<Call>) -> Option<String> {
+        None
+    }
+
+    /// Whether anybody else can have changed what the model has seen.
+    fn is_shared(&self) -> bool {
+        false
+    }
+
+    /// Looks for such changes. This can take long. Returns whether it has seen everything.
+    fn look(&self, _: &Control) -> bool {
+        true
+    }
+
+    /// What the model has to know about them.
+    fn note(&self) -> Option<String> {
+        None
+    }
+
+    /// What was worked out for the question so far, as JSON.
+    fn findings(&self) -> Option<String> {
+        None
+    }
+}
+
+impl<T: Checker> Tools for T {
+    fn tools(&self) -> Vec<Tool> {
+        vec![self.tool()]
+    }
+
+    fn permit(&self, ask: &Ask<'_>) -> Permit {
+        Checker::permit(self, ask)
+    }
+
+    fn knows(&self, name: &str) -> bool {
+        self.tool().name == name
+    }
+
+    fn has_effects(&self, name: &str) -> bool {
+        self.knows(name) && Checker::has_effects(self)
+    }
+
+    fn carry_out(&self, ask: &Ask<'_>, _: &Control) -> Done {
+        Done::Checked(self.check(&ask.call.arguments))
+    }
+}
+
 /// What somebody needs to know to decide about one call. A decision is about exactly this. Once the question has
 /// changed, it takes another one.
 #[derive(Clone, Debug)]
 pub struct Ask<'a> {
     pub call: &'a Call,
+    /// How many calls with effects have begun for this question, with this one if it has. No other call gets the same
+    /// number, in whatever process.
+    pub operation: u32,
+    /// The request whose reply has asked for this.
+    pub request: u32,
     /// Missing if nobody keeps the run.
     pub origin: Option<Origin>,
     /// The item that the question is, and how often it was amended.
@@ -540,6 +640,8 @@ pub struct Origin {
 pub enum Permit {
     Allow,
     Deny,
+    /// Not like this, and the model reads why.
+    Refuse(&'static str),
     /// Somebody has to decide first.
     Wait,
 }
@@ -563,6 +665,8 @@ pub enum Event<'a> {
         item: u64,
         how: &'a str,
     },
+    /// Something that a host has done or has to decide, as JSON.
+    Hosted(&'a str),
     /// From here on the model reads a record instead of everything up to this item.
     Rolled(u64),
     /// The last replies brought nothing new, so the next one has to do without tools.
@@ -586,11 +690,11 @@ pub struct Asked {
 }
 
 impl Asked {
-    fn of(calls: &[Call], checker: Option<&dyn Checker>) -> Self {
+    fn of(calls: &[Call], tools: &[Tool]) -> Self {
         let mut asked = Self::default();
         for call in calls {
             let kind = match &*call.name {
-                name if checker.is_some_and(|checker| checker.tool().name == name) => &mut asked.checks,
+                name if tools.iter().any(|tool| tool.name == name) => &mut asked.checks,
                 name if name == NOTE.name => &mut asked.notes,
                 name if name == REPORT.name => &mut asked.reports,
                 name if name == RECALL.name => &mut asked.recalls,
@@ -659,6 +763,15 @@ pub struct Work {
     /// A call with effects that has begun and has no result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     begun: Option<Call>,
+    /// How many of those there were.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    operations: u32,
+    /// Where the host of this question lets the model work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Shared>,
+    /// Who pays for it, if its host has said so. Otherwise that is whoever has begun the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer: Option<String>,
     handled: Vec<Call>,
     last_check: Option<String>,
     /// What the last completed response answered, and whether that was all it did.
@@ -720,12 +833,19 @@ fn is_not(value: &bool) -> bool {
     !value
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 impl Work {
     /// Puts a new question into the history. Nothing is sent yet.
-    pub fn begin(conversation: &mut Conversation, prompt: String, tool: Option<Tool>, persist: bool) -> Self {
-        if let Some(tool) = tool {
-            conversation.offer(tool);
-        }
+    pub fn begin(
+        conversation: &mut Conversation,
+        prompt: String,
+        tools: impl IntoIterator<Item = Tool>,
+        persist: bool,
+    ) -> Self {
+        tools.into_iter().for_each(|tool| conversation.offer(tool));
         conversation.submit(prompt, persist);
         let mut work = Self { question: conversation.last(), ..Self::default() };
         work.turn.take(Step::Submitted, persist);
@@ -737,7 +857,7 @@ impl Work {
     pub fn begin_as(
         conversation: &mut Conversation,
         prompt: String,
-        tool: Option<Tool>,
+        tools: impl IntoIterator<Item = Tool>,
         mode: Mode,
         provider: &dyn Provider,
     ) -> Self {
@@ -747,7 +867,7 @@ impl Work {
         {
             conversation.renew(&native);
         }
-        Self { is_native: mode == Mode::Native, ..Self::begin(conversation, prompt, tool, mode == Mode::Persist) }
+        Self { is_native: mode == Mode::Native, ..Self::begin(conversation, prompt, tools, mode == Mode::Persist) }
     }
 
     /// Gives up what was left to do. Every recorded call keeps a result, or the next request would be malformed.
@@ -757,6 +877,11 @@ impl Work {
         }
         for call in std::mem::take(&mut self.waiting) {
             conversation.result(call.id, NOT_RUN, true);
+        }
+        // Only whoever goes on with this question needs these, and nobody does.
+        self.handled.clear();
+        if let Some(workspace) = &self.workspace {
+            workspace.get().forget_approval();
         }
     }
 
@@ -768,11 +893,41 @@ impl Work {
         }
     }
 
+    /// Whether something with effects has begun, and nobody knows how it has ended.
+    pub fn is_acting(&self) -> bool {
+        self.begun.is_some()
+    }
+
+    /// If nobody knows whether something was changed, nobody knows whether what was read there or worked out before is
+    /// still true.
+    pub fn doubt(&self) {
+        if let Some((workspace, call)) = self.workspace.as_ref().zip(self.begun.as_ref()) {
+            let mut workspace = workspace.get();
+            workspace.outdate();
+            workspace.doubt_about(call);
+        }
+    }
+
     /// What was about to begin has not, so it goes on waiting.
-    fn call_off(&mut self) {
+    fn call_off(&mut self, call: Call) {
         self.begun = None;
-        self.waiting.extend(self.handled.pop());
-        self.waiting.rotate_right(1);
+        self.handled.pop();
+        self.waiting.push_front(call);
+    }
+
+    fn ask<'a>(&self, call: &'a Call, journal: Option<&dyn Journal>, control: &Control) -> Ask<'a> {
+        let (origin, grant) = (journal.and_then(Journal::origin), control.grant());
+        let (operation, request) = (self.operations, self.turn.requests);
+        Ask { call, operation, request, origin, question: self.question, revision: self.amendments, grant }
+    }
+
+    /// The same call as it was made before.
+    fn earlier(&self, call: &Call) -> impl Iterator<Item = &Call> {
+        let (id, call) = (call.id.clone(), brief(call));
+        let is_same = move |earlier: &&Call| {
+            earlier.id != id && (&earlier.name, &brief(earlier).arguments) == (&call.name, &call.arguments)
+        };
+        self.handled.iter().filter(is_same)
     }
 
     pub fn counts(&self) -> (u32, u32, u32) {
@@ -780,7 +935,8 @@ impl Work {
     }
 
     fn task(&self, persist: bool) -> Task<'_> {
-        Task { question: self.question, added: &self.added, findings: &self.findings, persist, changes: false }
+        let (question, added, findings) = (self.question, &self.added, &self.findings);
+        Task { question, added, findings, persist, changes: false, served: &[] }
     }
 
     /// Finds the question of an earlier version, which has not written down where it is.
@@ -857,6 +1013,22 @@ impl Work {
 fn tried(call: &Call) -> u64 {
     let bytes = call.name.bytes().chain([0]).chain(call.arguments.bytes());
     bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Enough of a call to know it again. What it says at length is in the conversation, and everything here is kept again
+/// with every step.
+fn brief(call: &Call) -> Call {
+    const MOST: usize = 200;
+    let arguments = match call.arguments.len() {
+        ..=MOST => call.arguments.clone(),
+        length => format!("{length} bytes, {:016x}", tried(call)),
+    };
+    Call { arguments, ..call.clone() }
+}
+
+/// Whether a call is one that was handled before. An earlier version has kept all of it.
+fn is_same(earlier: &Call, call: &Call) -> bool {
+    brief(earlier) == brief(call)
 }
 
 /// Keeps what a run does, so that this survives the process. Whatever could cost something waits until it is kept.
@@ -1230,15 +1402,15 @@ impl Drop for Admission<'_> {
 
 pub struct Job<'a> {
     pub provider: &'a mut dyn Provider,
-    pub checker: Option<&'a dyn Checker>,
+    pub checker: Option<&'a dyn Tools>,
     pub control: &'a Control,
     pub journal: Option<&'a dyn Journal>,
 }
 
 /// Answers one user message. Blocks until the run ends.
 pub fn run(conversation: &mut Conversation, prompt: String, job: Job<'_>, emit: &mut dyn FnMut(Event<'_>)) -> Outcome {
-    let tool = job.checker.map(Checker::tool);
-    let work = Work::begin(conversation, prompt, tool, job.control.grant().persist);
+    let tools = job.checker.map(Tools::tools).unwrap_or_default();
+    let work = Work::begin(conversation, prompt, tools, job.control.grant().persist);
     go_on(conversation, work, job, emit)
 }
 
@@ -1294,7 +1466,39 @@ pub fn go_on(
     };
     let mut detail = None;
     let (mut is_open, mut is_lost) = (false, false);
+    // Whether the model knows what others have changed by now.
+    let mut is_current = false;
+    // Whether somebody has looked since the calls that wait were asked for. They can be about something that is no longer
+    // there.
+    let mut has_looked = true;
+    if let Some(host) = checker.filter(|checker| checker.is_shared() && !work.waiting.is_empty()) {
+        has_looked = host.look(control);
+    }
     let (reason, code) = loop {
+        // What has become of a change comes before everything else, even if nothing more may begin.
+        if let Some(call) = work.begun.clone().filter(|_| !control.is_stopped()) {
+            let checker = checker.filter(|checker| checker.has_effects(&call.name));
+            match checker.map_or(Done::Open, |checker| checker.settle(&work.ask(&call, journal, control), control)) {
+                Done::Served(served) => {
+                    work.begun = None;
+                    serve(conversation, &mut work, call, served, emit);
+                }
+                _ if checker.is_some_and(Tools::is_shared) => {
+                    // Somebody can still find out.
+                    is_open = true;
+                    break (Reason::Paused, None);
+                }
+                _ => break (Reason::Interrupted, None),
+            }
+            let step = work.step_after_check();
+            if !control.take(&mut work.turn, step) {
+                break (Reason::Stopped, None);
+            }
+            if let Err(failure) = keep(conversation, &work, &mut settled, None, None) {
+                is_open = recovers && failure.reason == Reason::Paused;
+                break (failure.reason, Some(failure.code));
+            }
+        }
         let (next, amendments) = control.admit(&mut work.turn);
         match next {
             Next::Finish(reason) => {
@@ -1320,6 +1524,19 @@ pub fn go_on(
 
             Next::Sample | Next::Attempt => {
                 let admission = Admission(control);
+                if let Some(host) = checker.filter(|checker| !is_current && checker.is_shared()) {
+                    // This can take a while, and nobody has to wait for it who changes something.
+                    work.turn.withdraw(next);
+                    control.give_back(amendments);
+                    drop(admission);
+                    // Whoever has called it off can want the request after all, and then it begins again.
+                    is_current = host.look(control);
+                    if let Some(note) = host.note() {
+                        conversation.note(note);
+                    }
+                    continue;
+                }
+                is_current = false;
                 let grant = control.grant();
                 let is_late = !work.renews && work.cutoff.is_some_and(|cutoff| cutoff - LEAD <= control.time());
                 if work.is_native && (native.is_none() || is_late) {
@@ -1346,7 +1563,9 @@ pub fn go_on(
                 if grant.persist {
                     coming += context::size(&Item::Offer(REPORT)) + context::size(&Item::Offer(NOTE));
                 }
-                let task = context::Task { changes: !amendments.is_empty(), ..work.task(grant.persist) };
+                let served = checker.map(Tools::tools).unwrap_or_default();
+                let task =
+                    context::Task { changes: !amendments.is_empty(), served: &served, ..work.task(grant.persist) };
                 let has_rolled =
                     conversation.frame.is_spoilt() || context::is_full(conversation, &task, coming, &room, is_tight);
                 if has_rolled {
@@ -1358,13 +1577,14 @@ pub fn go_on(
                     }
                     rolled = number;
                     // What has no effect may be done once more, so only calls in this window have to be known.
-                    let may_repeat =
-                        |call: &Call| call.name == RECALL.name || checker.is_some_and(|checker| !checker.has_effects());
+                    let may_repeat = |call: &Call| {
+                        call.name == RECALL.name || checker.is_some_and(|checker| !checker.has_effects(&call.name))
+                    };
                     work.handled.retain(|call| !may_repeat(call) || has_result(conversation, &call.id));
-                    // If the earlier window was not all here, nobody has seen this one in it.
-                    if let Some(checker) = checker {
-                        conversation.offer(checker.tool());
-                    }
+                }
+                // If the earlier window was not all here, nobody has seen these in it. The user can also have allowed more.
+                for tool in served {
+                    conversation.offer(tool);
                 }
                 if context::is_hopeless(conversation, coming, &room) {
                     work.turn.withdraw(next);
@@ -1502,7 +1722,8 @@ pub fn go_on(
                 }
                 control.spent.store(work.spent, Ordering::SeqCst);
                 let calls = reply.as_ref().map_or(&[][..], |sample| &sample.calls);
-                emit(Event::Settled(&ended, Asked::of(calls, checker)));
+                let tools = checker.map(Tools::tools).unwrap_or_default();
+                emit(Event::Settled(&ended, Asked::of(calls, &tools)));
                 settled = Some(ended);
                 // However this ends and whoever asks next: the same history would be wrong again.
                 if let Err(failure) = &reply
@@ -1683,43 +1904,40 @@ pub fn go_on(
             // One check per decision, so Stop and the deadline also apply between checks.
             Next::Check => {
                 let admission = Admission(control);
-                if work.begun.is_some() {
-                    break (Reason::Interrupted, Some("action_unresolved".into()));
+                if let Some(host) = checker.filter(|_| !has_looked) {
+                    drop(admission);
+                    has_looked = host.look(control);
+                    continue;
                 }
                 if let Some(call) = work.waiting.pop_front() {
                     match work.handled.iter().find(|earlier| earlier.id == call.id) {
                         // It has its result already, and every recorded call needs one.
-                        Some(earlier) if *earlier == call => conversation.repeat(&call.id),
+                        Some(earlier) if is_same(earlier, &call) => conversation.repeat(&call.id),
                         Some(_) => {
                             work.waiting.push_front(call);
                             break (Reason::Failed, Some("conflicting_call".into()));
                         }
                         None => {
-                            let checker = checker.filter(|checker| checker.tool().name == call.name);
+                            let checker = checker.filter(|checker| checker.knows(&call.name));
                             let recalls = checker.is_none() && call.name == RECALL.name;
-                            let has_effects = checker.is_some_and(Checker::has_effects);
+                            let has_effects = checker.is_some_and(|checker| checker.has_effects(&call.name));
                             let is_futile = checker.is_some() && !has_effects && work.is_futile(&call);
                             // The model has asked for this without knowing what the user wants by now.
                             let is_outdated = has_effects && control.grant().amended;
-                            let asks = |call| Ask {
-                                call,
-                                origin: journal.and_then(Journal::origin),
-                                question: work.question,
-                                revision: work.amendments,
-                                grant: control.grant(),
-                            };
-                            let permit = checker.filter(|_| !is_outdated).map(|checker| checker.permit(&asks(&call)));
+                            let permits = |checker: &dyn Tools| checker.permit(&work.ask(&call, journal, control));
+                            let permit = checker.filter(|_| !is_outdated).map(permits);
                             if permit == Some(Permit::Wait) {
+                                let ask = work.ask(&call, journal, control);
+                                if let Some(event) = checker.and_then(|checker| checker.ask(&ask, &work.waiting)) {
+                                    emit(Event::Hosted(&event));
+                                }
                                 work.waiting.push_front(call);
                                 is_open = true;
                                 break (Reason::Paused, Some("approval_required".into()));
                             }
                             // A new window can have lost what was read before.
-                            let is_known = work.handled.iter().any(|earlier| {
-                                (&earlier.name, &earlier.arguments) == (&call.name, &call.arguments)
-                                    && has_result(conversation, &earlier.id)
-                            });
-                            work.handled.push(call.clone());
+                            let is_known = work.earlier(&call).any(|earlier| has_result(conversation, &earlier.id));
+                            work.handled.push(brief(&call));
                             match checker {
                                 _ if is_futile => conversation.result(call.id, SAME_AGAIN, false),
                                 _ if is_outdated => {
@@ -1734,7 +1952,7 @@ pub fn go_on(
                                     match context::recall(conversation, &call.arguments, &read, &is_over) {
                                         // Nobody knows what the rest of the history would have brought.
                                         Ok(_) if is_over() => {
-                                            work.call_off();
+                                            work.call_off(call);
                                             continue;
                                         }
                                         Ok(Recalled { output, failed, is_empty }) => {
@@ -1744,7 +1962,7 @@ pub fn go_on(
                                             conversation.result(call.id, output, failed);
                                         }
                                         Err(failure) => {
-                                            work.call_off();
+                                            work.call_off(call);
                                             is_open = true;
                                             break (failure.reason, Some(failure.code));
                                         }
@@ -1752,39 +1970,64 @@ pub fn go_on(
                                 }
                                 None => conversation.result(call.id, UNKNOWN_TOOL, true),
                                 Some(_) if permit == Some(Permit::Deny) => conversation.result(call.id, DENIED, true),
+                                Some(_) if let Some(Permit::Refuse(why)) = permit => {
+                                    conversation.result(call.id, why, true)
+                                }
                                 Some(checker) => {
                                     if has_effects {
                                         work.begun = Some(call.clone());
+                                        work.operations += 1;
                                         if let Err(failure) = keep(conversation, &work, &mut settled, None, None) {
                                             // Nothing has happened yet, so the call goes on waiting.
-                                            work.call_off();
+                                            work.call_off(call);
                                             (is_open, is_lost) = (true, true);
                                             break (failure.reason, Some(failure.code));
                                         }
                                         // That can take a while, and somebody can have changed their mind. Whoever does
                                         // so from here on waits until it has begun.
-                                        if checker.permit(&asks(&call)) != Permit::Allow
+                                        if checker.permit(&work.ask(&call, journal, control)) != Permit::Allow
                                             || !control.still_admits(&mut work.turn)
                                         {
-                                            work.call_off();
+                                            work.call_off(call);
                                             continue;
                                         }
                                     }
                                     drop(admission);
-                                    let result = checker.check(&call.arguments);
-                                    work.begun = None;
-                                    work.turn.record(result.accepted, result.evidence.as_deref());
-                                    emit(Event::Check { call: &call.id, name: &call.name, result: &result });
-                                    let tried = tried(&call);
-                                    conversation.result(call.id, result.output, result.failed);
-                                    let evidence = result.evidence.filter(|_| result.accepted);
-                                    if !result.failed {
-                                        work.turn.advance();
-                                        let (item, summary) = (conversation.last(), shortened(&result.summary));
-                                        let accepted = result.accepted;
-                                        work.find(Finding { item, tried, summary, accepted, evidence });
+                                    match checker.carry_out(&work.ask(&call, journal, control), control) {
+                                        Done::Checked(result) => {
+                                            work.begun = None;
+                                            work.turn.record(result.accepted, result.evidence.as_deref());
+                                            emit(Event::Check { call: &call.id, name: &call.name, result: &result });
+                                            let tried = tried(&call);
+                                            conversation.result(call.id, result.output, result.failed);
+                                            let evidence = result.evidence.filter(|_| result.accepted);
+                                            if !result.failed {
+                                                work.turn.advance();
+                                                let (item, summary) = (conversation.last(), shortened(&result.summary));
+                                                let accepted = result.accepted;
+                                                work.find(Finding { item, tried, summary, accepted, evidence });
+                                            }
+                                            work.last_check = Some(result.summary);
+                                        }
+                                        Done::Served(served) => {
+                                            work.begun = None;
+                                            serve(conversation, &mut work, call, served, emit);
+                                        }
+                                        Done::Never => {
+                                            let is_forbidden =
+                                                checker.permit(&work.ask(&call, journal, control)) != Permit::Allow;
+                                            work.call_off(call);
+                                            if is_forbidden || !control.still_admits(&mut work.turn) {
+                                                continue;
+                                            }
+                                            is_open = true;
+                                            break (Reason::Paused, Some("host_unavailable".into()));
+                                        }
+                                        Done::Open => {
+                                            is_open = true;
+                                            break (Reason::Paused, None);
+                                        }
                                     }
-                                    work.last_check = Some(result.summary);
                                 }
                             }
                         }
@@ -1807,7 +2050,16 @@ pub fn go_on(
     };
     is_open &= journal.is_some();
     let end = End { reason, code, detail, is_open };
-    let outcome = finish(conversation, &mut work, control, end, tariff.is_some(), emit);
+    let mut finish = |conversation: &mut Conversation, work: &mut Work, end| {
+        let outcome = finish(conversation, work, control, end, tariff.is_some(), emit);
+        if !outcome.is_open
+            && let Some(event) = checker.and_then(Tools::findings)
+        {
+            emit(Event::Hosted(&event));
+        }
+        outcome
+    };
+    let outcome = finish(conversation, &mut work, end);
     // If only the last step could not be kept, the end that somebody wanted still can be.
     if is_lost && outcome.reason != Reason::Stopped {
         return Outcome { is_lost, is_open: outcome.is_open && settled.is_none(), ..outcome };
@@ -1816,7 +2068,7 @@ pub fn go_on(
         // Somebody has stopped it while this was about to be kept, and has been told so.
         Err(failure) if failure.reason == Reason::Stopped && outcome.is_open => {
             let end = End { reason: Reason::Stopped, code: None, detail: None, is_open: false };
-            let outcome = finish(conversation, &mut work, control, end, tariff.is_some(), emit);
+            let outcome = finish(conversation, &mut work, end);
             let is_lost = keep(conversation, &work, &mut settled, None, Some(&outcome)).is_err();
             Outcome { is_lost, ..outcome }
         }
@@ -1824,6 +2076,21 @@ pub fn go_on(
         Err(_) => Outcome { is_lost: true, is_open: outcome.is_open && settled.is_none(), ..outcome },
         Ok(()) => outcome,
     }
+}
+
+/// Takes in what a host has done with a call.
+fn serve(conversation: &mut Conversation, work: &mut Work, call: Call, served: Reply, emit: &mut dyn FnMut(Event<'_>)) {
+    // Whoever tries the same again and again learns nothing, and neither does whoever tries what does not work.
+    let is_same = |item: &Item, id: &str| matches!(item, Item::Result { call, output, .. } if call == id && *output == served.output);
+    let is_known = |earlier: &Call| conversation.active().iter().any(|item| is_same(item, &earlier.id));
+    if !served.failed && !work.earlier(&call).any(is_known) {
+        work.turn.learn();
+        if served.is_work {
+            work.turn.advance();
+        }
+    }
+    emit(Event::Hosted(&served.event));
+    conversation.result(call.id, served.output, served.failed);
 }
 
 /// How the work has ended.
@@ -1853,7 +2120,12 @@ fn finish(
         }
         if is_open { Vec::new() } else { std::mem::take(&mut hand.amendments) }
     };
+    if work.is_acting() {
+        // Whatever else there is to say, somebody has to know that.
+        code = Some("action_unresolved".into());
+    }
     if !is_open {
+        work.doubt();
         work.abandon(conversation);
         work.leave(conversation, &amendments, control.grant().persist);
         amendments.iter().for_each(|text| emit(Event::Left(text)));
@@ -2059,6 +2331,7 @@ fn another_attempt(turn: &Turn, grant: &Grant, now: Instant, last_check: Option<
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
 
     type Reply = Box<dyn FnOnce(&Cancel, &mut dyn FnMut(&str)) -> Result<Sample, Failure> + Send>;
 
@@ -2156,6 +2429,7 @@ mod tests {
                 Event::Left(text) => format!("left {text}"),
                 Event::Addressed { item, how } => format!("addressed {item} {how}"),
                 Event::Rolled(item) => format!("rolled {item}"),
+                Event::Hosted(event) => (*event).into(),
                 Event::Withheld => "withheld".into(),
                 Event::Drafted(_) | Event::Settled(..) => return,
             })
@@ -2178,6 +2452,88 @@ mod tests {
         assert_eq!(ran.events, ["check c1 true", "text See ev(good)."]);
         let results = provider.seen[1].iter().filter(|item| item.contains("accepted=true")).count();
         assert_eq!(results, 1, "{:?}", provider.seen[1]);
+    }
+
+    /// Writes down when somebody looks for changes and when a call may begin. The next look can be called off.
+    #[derive(Default)]
+    struct Watched {
+        steps: Mutex<Vec<&'static str>>,
+        is_called_off: AtomicBool,
+    }
+
+    impl Tools for Watched {
+        fn tools(&self) -> Vec<Tool> {
+            vec![Tool { name: "check", about: "", schema: "{}" }]
+        }
+
+        fn permit(&self, _: &Ask<'_>) -> Permit {
+            lock(&self.steps).push("permit");
+            Permit::Allow
+        }
+
+        fn knows(&self, name: &str) -> bool {
+            name == "check"
+        }
+
+        fn has_effects(&self, _: &str) -> bool {
+            false
+        }
+
+        fn carry_out(&self, _: &Ask<'_>, _: &Control) -> Done {
+            Done::Checked(Good::default().check("bad"))
+        }
+
+        fn is_shared(&self) -> bool {
+            true
+        }
+
+        fn look(&self, _: &Control) -> bool {
+            lock(&self.steps).push("look");
+            !self.is_called_off.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    /// Keeps what a later process goes on from.
+    #[derive(Default)]
+    struct Left(Mutex<String>);
+
+    impl Journal for Left {
+        fn keep(&self, entry: &Entry<'_>) -> Result<(), Failure> {
+            *lock(&self.0) = serde_json::to_string(entry.work).unwrap();
+            Ok(())
+        }
+
+        fn read(&self, _: u64, _: u64) -> Result<Vec<(u64, Item)>, Failure> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A call that has waited can be about something that is no longer there. If the user goes and comes back during the
+    /// look for that, another one has to follow.
+    #[test]
+    fn no_call_that_has_waited_begins_before_somebody_has_looked() {
+        for is_called_off in [false, true] {
+            let (tools, journal, mut conversation) = (Watched::default(), Left::default(), Conversation::default());
+            let first = Arc::new(control(false));
+            let held = first.clone();
+            let mut provider = Replay::default().then(move |_, _| {
+                held.pause();
+                Ok(asking("c1", "bad"))
+            });
+            let job = Job { provider: &mut provider, checker: Some(&tools), control: &first, journal: Some(&journal) };
+            assert_eq!(run(&mut conversation, "question".into(), job, &mut |_| {}).reason, Reason::Paused);
+            lock(&tools.steps).clear();
+            tools.is_called_off.store(is_called_off, Ordering::SeqCst);
+            let work = serde_json::from_str(&lock(&journal.0)).unwrap();
+            let (mut provider, control) = (Replay::default().say("No."), control(false));
+            let job =
+                Job { provider: &mut provider, checker: Some(&tools), control: &control, journal: Some(&journal) };
+            assert_eq!(go_on(&mut conversation, work, job, &mut |_| {}).reason, Reason::Unverified);
+            let steps = lock(&tools.steps);
+            let looks = steps.iter().take_while(|step| **step == "look").count();
+            assert_eq!(looks, if is_called_off { 2 } else { 1 }, "{steps:?}");
+            assert!(steps.contains(&"permit"));
+        }
     }
 
     /// Forgets everything, but a run that has it can wait for somebody.

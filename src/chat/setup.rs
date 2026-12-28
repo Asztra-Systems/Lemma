@@ -11,6 +11,7 @@ use crate::chatgpt::{Account, State};
 use crate::connect::{self, Auth, Payer, Removal, SavedKey, Services, Wish};
 use crate::engine::{Conversation, Failure, Mode};
 use crate::http::{has_key, is_harmless};
+use crate::key::is_key;
 use crate::os::{self, Typed};
 use crate::provider::{EFFORTS, Listed, Vendor};
 use crate::screen::{self, Place};
@@ -401,7 +402,7 @@ impl Chat {
                 self.note(&paste);
                 continue;
             }
-            if !(8..=512).contains(&key.len()) || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            if !is_key(&key) {
                 self.note(&format!("That does not look like an API key.\n{again}"));
                 continue;
             }

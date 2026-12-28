@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::{Chat, Leave, Running, Transcript, allowed, who};
 use crate::cancel::lock;
 use crate::connect::{self, Auth, Payer};
-use crate::engine::{Checker, Draft, Event, Failure, Limits, Mode, Work};
+use crate::engine::{Draft, Event, Failure, Limits, Mode, Work};
 use crate::history::{self, Part};
 use crate::record::{Message, Recorder};
 use crate::report::{self, Plan, Report};
@@ -60,7 +60,7 @@ impl Chat {
         }
         let store = self.store()?;
         let mut store = lock(&store);
-        let saved = store.any(id).map_err(refused)?;
+        let saved = store.find(id).map_err(refused)?;
         if let Some(services) = &self.services {
             let is_theirs = |payer: &Payer| {
                 payer.identity() == Some(&saved.party.payer)
@@ -85,11 +85,11 @@ impl Chat {
 
     /// Reads the conversation as it was saved, after whoever had it before is gone.
     fn load(&mut self, store: &mut Store) -> Result<(), Failure> {
-        let checker = self.connection.as_ref().and_then(|connection| connection.checker);
+        let tools = self.connection.as_ref().map(|connection| connection.tools()).unwrap_or_default();
         let Some(open) = &mut self.open else { return Ok(()) };
         store.recover(&open.saved, &open.held).map_err(refused)?;
-        self.conversation = store.history(&open.saved, checker.map(Checker::tool)).map_err(refused)?;
-        open.saved = store.any(&open.saved.id).map_err(refused)?;
+        self.conversation = store.history(&open.saved, tools).map_err(refused)?;
+        open.saved = store.find(&open.saved.id).map_err(refused)?;
         self.is_stale = false;
         Ok(())
     }
@@ -328,7 +328,7 @@ impl Chat {
         }
         let connection = self.connection.as_ref().expect("somebody pays");
         let mood = self.conversation.mood;
-        let tool = connection.checker.map(Checker::tool);
+        let tool = connection.tools();
         let work = Work::begin_as(&mut self.conversation, message.text.clone(), tool, mode, &*connection.provider);
         let persist = mode == Mode::Persist;
         let (question, effort) = (message.question(persist, limits), connection.effort);
@@ -444,7 +444,7 @@ impl Chat {
         if report.is_some() {
             connection.provider.measure();
         }
-        let answerer = (&mut *connection.provider as _, connection.checker.map(|checker| checker as _));
+        let answerer = (&mut *connection.provider as _, connection.checker);
         let show = &mut |event: Event<'_>| {
             if let Some(report) = &mut report {
                 report.take(&event);
@@ -576,7 +576,7 @@ impl Chat {
         };
         if run.is_native { connection.supports(mode, &run.limits) } else { connection.allows(&run.limits) }
             .map_err(refused)?;
-        let tool = connection.checker.map(Checker::tool);
+        let tool = connection.tools();
         let reopened = store.extend(run, &open.saved, tool, connection.effort, None, more).map_err(refused)?;
         self.conversation = reopened.conversation;
         let Reopened { owned, work, limits, amendments, .. } = reopened;
@@ -680,7 +680,7 @@ fn first_paused(runs: Vec<Run>) -> Option<Run> {
 
 /// Whether a paused question ends as soon as something else is asked. Whatever a person or a crash has paused does not.
 fn gives_way(run: &Run) -> bool {
-    !matches!(run.code.as_deref(), Some("held" | "interrupted"))
+    !matches!(run.code.as_deref(), Some("held" | "interrupted" | "action_unresolved"))
 }
 
 /// How to go on with a question that has used up what it may use, by the code of that limit.
@@ -699,7 +699,7 @@ fn more_of(code: Option<&str>) -> Option<&'static str> {
 /// Why a run waits.
 fn waiting(run: &Run) -> Failure {
     let code = run.code.clone().unwrap_or_else(|| "held".into());
-    let is_ours = matches!(&*code, "held" | "interrupted");
+    let is_ours = matches!(&*code, "held" | "interrupted" | "action_unresolved");
     // Whatever stood in the way then, the person has to decide now.
     Failure::new(Reason::Paused, if is_ours { code } else { "held".into() })
 }

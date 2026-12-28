@@ -2,10 +2,12 @@
 //!
 //! The reader of the session only stops runs. Everything else it hands to the clerk, so it never waits for the disk. The
 //! clerk carries out one command after the other, a worker does the run, and the follower sends what has been kept.
-//! Nothing about a run reaches the host in any other way, so it has seen nothing that a new process would not know.
+//! Nothing that has happened in a run reaches the host in any other way, so it has seen nothing that a new process would
+//! not know. Only what a run wants from its host right now goes past all that, see [`super::hands`].
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -15,18 +17,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
+use super::hands::Hands;
 use super::{Body, Bounds, Host, Outbox, limits, line, retryable};
 use crate::cancel::{Cancel, lock};
-use crate::connect::{Auth, Connection};
-use crate::engine::{Checker, Control, Conversation, Limits, Work};
+use crate::connect::{Auth, Connection, Pick};
+use crate::engine::{Control, Conversation, Limits, Tools, Work};
 use crate::price;
-use crate::provider::Vendor;
+use crate::provider::{EFFORTS, Vendor};
 use crate::record::{Bell, Recorder};
 use crate::store::{
-    self, Drafted, Held, More, Owned, Party, Place, Question, Receipt, Refusal, Reopened, Run, Saved, Shown, Status,
-    Store,
+    self, Drafted, Held, More, Owned, Party, Place, Question, Receipt, Refusal, Reopened, Run, Saved, Shown, Spent,
+    Status, Store,
 };
 use crate::turn::Reason;
+use crate::workspace::{self, Permission, Scope, Shared, Workspace};
 
 const CAPABILITIES: [&str; 10] =
     ["start", "stop", "shutdown", "durable", "attach", "history", "usage", "control", "cost_limit", "recovery"];
@@ -58,6 +62,7 @@ enum Command {
         auth: Option<String>,
         limits: Option<Bounds>,
         conversation: Option<String>,
+        wish: Wish,
     },
     Queue {
         conversation: String,
@@ -94,7 +99,29 @@ enum Command {
     Resume {
         run: String,
         limits: Option<Bounds>,
+        workspace: Option<Scope>,
     },
+    /// Somebody has seen what a model wants to do. The run goes on either way.
+    Decide {
+        run: String,
+        approval: String,
+        is_approved: bool,
+        is_trusted: bool,
+    },
+    SetPermission {
+        run: String,
+        permission: Permission,
+        is_trusted: bool,
+    },
+    /// What has become of a request to the host.
+    Result {
+        run: String,
+        operation: String,
+        outcome: String,
+        code: Option<String>,
+        result: Option<Box<RawValue>>,
+    },
+    Models,
     /// Work on a question that has no answer.
     Provisional {
         run: String,
@@ -141,6 +168,28 @@ struct Fields {
     on: Option<bool>,
     seconds: Option<u64>,
     present: Option<bool>,
+    model: Option<String>,
+    effort: Option<String>,
+    workspace: Option<Scope>,
+    permission: Option<Permission>,
+    approval: Option<String>,
+    operation: Option<String>,
+    outcome: Option<String>,
+    code: Option<String>,
+    result: Option<Box<RawValue>>,
+    payer: Option<String>,
+    trusted: Option<bool>,
+}
+
+/// What else a host can ask for with a question. Whatever is missing leaves that open.
+#[derive(Default, PartialEq, Serialize)]
+struct Wish {
+    model: Option<String>,
+    effort: Option<String>,
+    workspace: Option<Scope>,
+    /// The only one who may pay, even if somebody else has paid for this conversation so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payer: Option<String>,
 }
 
 impl Fields {
@@ -169,6 +218,12 @@ impl Command {
                 auth: auth.take(),
                 limits: limits.take(),
                 conversation: conversation.take(),
+                wish: Wish {
+                    model: fields.model.take(),
+                    effort: fields.effort.take(),
+                    workspace: fields.workspace.take(),
+                    payer: fields.payer.take(),
+                },
             },
             "queue" => Self::Queue {
                 conversation: conversation.take().ok_or(NEEDED)?,
@@ -191,7 +246,30 @@ impl Command {
             "usage" => Self::Usage { conversation: conversation.take(), run: run.take() },
             "stop" => Self::Stop { run: run.take().ok_or(NEEDED)? },
             "pause" => Self::Pause { run: run.take().ok_or(NEEDED)? },
-            "resume" => Self::Resume { run: run.take().ok_or(NEEDED)?, limits: limits.take() },
+            "resume" => Self::Resume {
+                run: run.take().ok_or(NEEDED)?,
+                limits: limits.take(),
+                workspace: fields.workspace.take(),
+            },
+            op @ ("approve" | "reject") => Self::Decide {
+                run: run.take().ok_or(NEEDED)?,
+                approval: fields.approval.take().ok_or(NEEDED)?,
+                is_approved: op == "approve",
+                is_trusted: fields.trusted.take().unwrap_or_default(),
+            },
+            "set_permission" => Self::SetPermission {
+                run: run.take().ok_or(NEEDED)?,
+                permission: fields.permission.take().ok_or(NEEDED)?,
+                is_trusted: fields.trusted.take().unwrap_or_default(),
+            },
+            "result" => Self::Result {
+                run: run.take().ok_or(NEEDED)?,
+                operation: fields.operation.take().ok_or(NEEDED)?,
+                outcome: fields.outcome.take().ok_or(NEEDED)?,
+                code: fields.code.take(),
+                result: fields.result.take(),
+            },
+            "models" => Self::Models,
             "provisional" => Self::Provisional { run: run.take().ok_or(NEEDED)? },
             "steer" => Self::Steer { run: run.take().ok_or(NEEDED)?, prompt: prompt.take().ok_or(NEEDED)? },
             "set_persist" => Self::SetPersist { run: run.take().ok_or(NEEDED)?, on: fields.on.take().ok_or(NEEDED)? },
@@ -216,6 +294,17 @@ impl Command {
             on: None,
             seconds: None,
             present: None,
+            model: None,
+            effort: None,
+            workspace: None,
+            permission: None,
+            approval: None,
+            operation: None,
+            outcome: None,
+            code: None,
+            result: None,
+            payer: None,
+            trusted: None,
             ..
         } = fields
         else {
@@ -245,11 +334,24 @@ fn more(bounds: Option<Bounds>) -> Option<More> {
 enum Act {
     Stop,
     Pause,
-    Resume(More),
+    Resume(More, How),
+    /// The last word is whether the user trusts the project.
+    SetPermission(Permission, bool),
     Steer(String),
     SetPersist(bool),
     Allow(Duration),
     Revoke,
+}
+
+/// On what terms a run goes on.
+#[derive(Debug, Default, PartialEq)]
+enum How {
+    /// As one that no host works for.
+    #[default]
+    Alone,
+    In(Scope),
+    /// With what somebody has decided about this approval, and whether the user trusts the project.
+    Decided(String, bool, bool),
 }
 
 impl Act {
@@ -258,10 +360,20 @@ impl Act {
         match self {
             Self::Stop => json!(["stop", run]),
             Self::Pause => json!(["pause", run]),
-            Self::Resume(more) if *more == More::default() => json!(["resume", run]),
-            Self::Resume(More { requests, time, cost }) => {
-                json!(["resume", run, requests, time.map(|time| time.as_secs()), cost])
+            Self::Resume(_, How::Decided(approval, is_approved, is_trusted)) => {
+                let word = if *is_approved { "approve" } else { "reject" };
+                if *is_trusted { json!([word, run, approval, "trusted"]) } else { json!([word, run, approval]) }
             }
+            Self::Resume(more, How::Alone) if *more == More::default() => json!(["resume", run]),
+            Self::Resume(More { requests, time, cost }, how) => {
+                let mut request = json!(["resume", run, requests, time.map(|time| time.as_secs()), cost]);
+                if let (How::In(scope), Value::Array(request)) = (how, &mut request) {
+                    request.push(json!(scope));
+                }
+                request
+            }
+            Self::SetPermission(permission, false) => json!(["set_permission", run, permission]),
+            Self::SetPermission(permission, true) => json!(["set_permission", run, permission, "trusted"]),
             Self::Steer(text) => json!(["steer", run, text]),
             Self::SetPersist(on) => json!(["set_persist", run, on]),
             Self::Allow(time) => json!(["allow_background", run, time.as_secs()]),
@@ -276,6 +388,9 @@ impl Act {
 enum Reply<'a> {
     List {
         id: &'a str,
+        /// Who would pay for something new. Missing if there is no key.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payer: Option<String>,
         conversations: Vec<Listed<'a>>,
         more: bool,
     },
@@ -298,6 +413,8 @@ enum Reply<'a> {
         complete: bool,
         text: &'a str,
     },
+    /// What Lemma knows about the models of this provider. Whether a key can use them shows once it does.
+    Models { id: &'a str, models: Vec<Value> },
     Attached {
         id: &'a str,
         run: &'a str,
@@ -326,6 +443,7 @@ enum Reply<'a> {
         deadline: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         background_until: Option<i64>,
+        payer: &'a str,
     },
     Usage {
         id: &'a str,
@@ -347,7 +465,19 @@ enum Reply<'a> {
         /// What requests have cost, and what is reserved for those of which nobody knows that.
         #[serde(skip_serializing_if = "Option::is_none")]
         dollars: Option<Value>,
+        /// Who has paid for what of this, in the order in which they began.
+        payers: Vec<Share<'a>>,
     },
+}
+
+#[derive(Serialize)]
+struct Share<'a> {
+    payer: &'a str,
+    runs: i64,
+    requests: i64,
+    unresolved: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dollars: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -357,6 +487,10 @@ struct Listed<'a> {
     model: &'a str,
     updated: i64,
     revision: i64,
+    /// Who has paid for its last question. Anybody else has to be named to go on with it.
+    payer: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -369,13 +503,37 @@ struct Open<'a> {
 
 /// Everything that a host asked for with a question, besides its words. Defaults are filled in, so that the same question
 /// looks the same whether or not somebody spells them out.
-fn request(op: &str, conversation: Option<&str>, persist: bool, auth: Option<&str>, limits: Limits) -> String {
+fn request(
+    op: &str,
+    conversation: Option<&str>,
+    persist: bool,
+    auth: Option<&str>,
+    limits: Limits,
+    wish: &Wish,
+) -> String {
     let time = limits.time.map(|time| time.as_millis() as u64);
-    match limits.cost {
-        // What was asked before there was such a limit still looks the same.
-        None => json!([op, conversation, persist, auth, limits.requests, time]).to_string(),
-        cost => json!([op, conversation, persist, auth, limits.requests, time, cost]).to_string(),
+    // What was asked before there was such a limit or such a wish still looks the same.
+    let mut request =
+        vec![json!(op), json!(conversation), json!(persist), json!(auth), json!(limits.requests), json!(time)];
+    let is_plain = *wish == Wish::default();
+    if limits.cost.is_some() || !is_plain {
+        request.push(json!(limits.cost));
     }
+    if !is_plain {
+        request.push(json!(wish));
+    }
+    Value::Array(request).to_string()
+}
+
+/// What something has cost, for programs. Missing if there are no prices.
+fn dollars(spent: &Spent) -> Option<Value> {
+    spent.is_priced.then(|| {
+        let mut dollars = json!({"spent": price::bare(spent.cost), "reserved": price::bare(spent.reserved)});
+        if spent.unpriced > 0 {
+            dollars["unpriced"] = spent.unpriced.into();
+        }
+        dollars
+    })
 }
 
 /// An event of a run with its place, as JSON.
@@ -388,6 +546,8 @@ fn placed(shown: &Shown) -> String {
 pub(super) struct Desk {
     host: Arc<Host>,
     outbox: Arc<Outbox>,
+    /// Whose models answer here. A conversation with another one is nothing for this host.
+    provider: &'static str,
     /// Never waited for by anybody who also has to notice a Stop. Whoever holds this may take `state`, not the other way
     /// around, and `watches` comes before both.
     store: Arc<Mutex<Store>>,
@@ -398,6 +558,9 @@ pub(super) struct Desk {
     clerk: Mutex<Option<SyncSender<(String, Command)>>>,
     /// The host knows what to do with a question that has come to a stop by itself.
     recovers: bool,
+    capabilities: Arc<[&'static str]>,
+    /// How many requests without effects the host has got.
+    numbers: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -422,9 +585,18 @@ struct State {
 struct Active {
     run: String,
     conversation: String,
-    payer: String,
     control: Arc<Control>,
     recorder: Arc<Recorder>,
+    hands: Option<Arc<Hands>>,
+}
+
+impl Active {
+    /// Somebody has changed what holds for it. What it is about to ask of the host has to hear of that.
+    fn look_again(&self) {
+        if let Some(hands) = &self.hands {
+            hands.hold(&self.control);
+        }
+    }
 }
 
 /// A run whose events the host wants, and the last one that is on its way.
@@ -432,8 +604,6 @@ struct Watch {
     saved: Saved,
     run: Run,
     after: i64,
-    /// The command that has asked for this, unless this session has worked on the run itself.
-    attached: Option<String>,
     /// Goes ahead of the events.
     hello: Option<String>,
 }
@@ -449,6 +619,8 @@ struct Job {
     work: Work,
     amendments: Vec<String>,
     consent: Option<i64>,
+    /// What its host does for it.
+    hands: Option<Arc<Hands>>,
 }
 
 /// Whether something is going on, or will without anybody doing anything about it.
@@ -457,10 +629,16 @@ fn is_begun(run: &Run) -> bool {
 }
 
 impl Desk {
-    pub(super) fn open(host: Arc<Host>, outbox: Arc<Outbox>, store: Store) -> io::Result<Arc<Self>> {
+    pub(super) fn open(
+        host: Arc<Host>,
+        outbox: Arc<Outbox>,
+        store: Store,
+        capabilities: Arc<[&'static str]>,
+    ) -> io::Result<Arc<Self>> {
         let (send, commands) = sync_channel(COMMANDS);
         let desk = Arc::new(Self {
             recovers: store.recovers(),
+            provider: host.vendor.map_or("demo", |vendor| vendor.facts().word),
             host,
             outbox,
             store: Arc::new(Mutex::new(store)),
@@ -469,6 +647,8 @@ impl Desk {
             watches: Mutex::default(),
             bell: Arc::default(),
             clerk: Mutex::new(Some(send)),
+            capabilities,
+            numbers: Arc::default(),
         });
         let (follower, clerk) = (desk.clone(), desk.clone());
         std::thread::Builder::new().spawn(move || follower.follow())?;
@@ -481,12 +661,26 @@ impl Desk {
         if op == Some("provisional") && !self.recovers {
             return Err("unsupported_operation");
         }
+        // To a host that has not asked for them, these are as unknown as they always were.
+        let needed = match op {
+            Some("models") => Some("models"),
+            Some("result" | "set_permission") => Some("workspace"),
+            Some("approve" | "reject") => Some("approvals"),
+            _ => None,
+        };
+        if needed.is_some_and(|needed| !self.can(needed)) {
+            return Err("unsupported_operation");
+        }
         let command = Command::read(op, text)?;
-        if !self.recovers && matches!(command, Command::Resume { limits: Some(_), .. }) {
-            return Err("invalid_request");
+        if let Command::Result { run, operation, outcome, code, result } = &command {
+            // The clerk may be waiting for the work that waits for this.
+            let hands = self.active(run).and_then(|active| active.hands).ok_or("unknown_operation")?;
+            hands.answer(operation, outcome, code.as_deref(), result.as_deref())?;
+            self.reply(line(Body::Ack { id, run: Some(run), state: "received", reason: None }));
+            return Ok(());
         }
         let stopping = command.stops().map(str::to_owned);
-        if let Command::Resume { run, .. } = &command {
+        if let Command::Resume { run, .. } | Command::Decide { run, .. } = &command {
             lock(&self.state).unstopped.retain(|unstopped| unstopped != run);
         }
         if let Some(run) = &stopping {
@@ -526,10 +720,14 @@ impl Desk {
     pub(super) fn close(&self) {
         let mut state = lock(&self.state);
         state.closing = true;
-        if let Some(active) = &state.active {
-            active.control.interrupt();
-        }
+        let active = state.active.clone();
         drop(state);
+        if let Some(active) = active {
+            active.control.interrupt();
+            if let Some(hands) = active.hands {
+                hands.leave();
+            }
+        }
         lock(&self.clerk).take();
     }
 
@@ -572,9 +770,9 @@ impl Desk {
 
     fn perform(self: &Arc<Self>, id: &str, command: Command) -> Result<(), Refusal> {
         match command {
-            Command::Start { prompt, persist, auth, limits: bounds, conversation } => {
+            Command::Start { prompt, persist, auth, limits: bounds, conversation, wish } => {
                 let limits = limits(persist, bounds).ok_or("invalid_request")?;
-                self.start(id, &prompt, persist, auth.as_deref(), limits, conversation.as_deref())
+                self.start(id, &prompt, persist, auth.as_deref(), limits, conversation.as_deref(), &wish)
             }
             Command::Queue { conversation, prompt, persist, limits: bounds } => {
                 let limits = limits(persist, bounds).ok_or("invalid_request")?;
@@ -589,9 +787,20 @@ impl Desk {
             Command::Usage { .. } => Err("invalid_request"),
             Command::Stop { run } => self.control(id, &run, &Act::Stop),
             Command::Pause { run } => self.control(id, &run, &Act::Pause),
-            Command::Resume { run, limits } => {
-                self.control(id, &run, &Act::Resume(more(limits).ok_or("invalid_request")?))
+            Command::Resume { run, limits, workspace } => {
+                let how = workspace.map_or(How::Alone, How::In);
+                self.control(id, &run, &Act::Resume(more(limits).ok_or("invalid_request")?, how))
             }
+            Command::Decide { run, approval, is_approved, is_trusted } => {
+                let how = How::Decided(approval, is_approved, is_trusted);
+                self.control(id, &run, &Act::Resume(More::default(), how))
+            }
+            Command::SetPermission { run, permission, is_trusted } => {
+                self.control(id, &run, &Act::SetPermission(permission, is_trusted))
+            }
+            // The reader has done that.
+            Command::Result { .. } => Err("internal"),
+            Command::Models => self.models(id),
             Command::Provisional { run } => self.provisional(id, &run),
             Command::Steer { prompt, .. } if prompt.trim().is_empty() => Err("invalid_request"),
             Command::Steer { run, prompt } => self.control(id, &run, &Act::Steer(prompt)),
@@ -606,19 +815,26 @@ impl Desk {
             Command::Presence { present } => {
                 let mut state = lock(&self.state);
                 state.is_absent = !present;
-                let active = state.active.as_ref().map(|active| active.control.clone());
-                if let Some(control) = &active {
-                    control.leave_alone(!present);
+                let active = state.active.clone();
+                if let Some(active) = &active {
+                    active.control.leave_alone(!present);
                 }
                 drop(state);
-                if let Some(control) = active {
-                    control.admitted();
+                if let Some(active) = active {
+                    active.look_again();
+                    active.control.admitted();
                 }
                 let state = if present { "present" } else { "absent" };
                 self.reply(line(Body::Ack { id, run: None, state, reason: None }));
                 Ok(())
             }
         }
+    }
+
+    /// Finds a conversation of this host. Whoever may use its profile may read all of them, whichever key has paid.
+    fn find(&self, store: &Store, conversation: &str) -> Result<Saved, Refusal> {
+        let saved = store.find(conversation)?;
+        if saved.party.provider == self.provider { Ok(saved) } else { Err("payer_changed") }
     }
 
     /// The method that pays, if this host may name it.
@@ -630,6 +846,79 @@ impl Desk {
         }
     }
 
+    fn can(&self, capability: &str) -> bool {
+        self.capabilities.contains(&capability)
+    }
+
+    /// Whether anybody can answer for this permission.
+    fn permits(&self, permission: Permission) -> Result<(), Refusal> {
+        if permission == Permission::Ask && !self.can("approvals") { Err("capability_missing") } else { Ok(()) }
+    }
+
+    /// Whether this host can let a model work there.
+    fn admits(&self, scope: &Scope) -> Result<(), Refusal> {
+        // To a host that has not asked for it, this is a field that does not belong here.
+        if !scope.is_valid() || !self.can("workspace") {
+            return Err("invalid_request");
+        }
+        // Whoever leaves that open has not said that anything may change.
+        if !scope.is_backed() {
+            return Err("trust_required");
+        }
+        self.permits(scope.permission)
+    }
+
+    /// What the model knows of this project from earlier questions. Without a list of changes nobody can say whether it
+    /// still holds, so then it hears that it has to read again.
+    fn known(&self, store: &Store, saved: &Saved, scope: &Scope) -> Result<Option<Workspace>, Refusal> {
+        let mut known = store.workspace(saved, Some(&scope.project))?;
+        if !self.can("changes") {
+            known.iter_mut().for_each(Workspace::doubt);
+        }
+        Ok(known)
+    }
+
+    /// Puts a question into the history, with everything that the model can ask for there.
+    fn begin(
+        &self,
+        history: &mut Conversation,
+        prompt: &str,
+        persist: bool,
+        connection: &Connection,
+        workspace: Option<Workspace>,
+        payer: &str,
+    ) -> Work {
+        let served = workspace.as_ref().map(|workspace| workspace.tools(&self.capabilities)).unwrap_or_default();
+        let tools = connection.tools().into_iter().chain(served);
+        let mut work = Work::begin(history, prompt.to_owned(), tools, persist);
+        work.workspace = workspace.map(Shared::new);
+        work.payer = Some(payer.to_owned());
+        work
+    }
+
+    fn hands(&self, run: &str, connection: &Connection, workspace: Shared) -> Arc<Hands> {
+        let own = connection.checker.map(|checker| checker as &dyn Tools);
+        Hands::new(run, self.capabilities.clone(), own, workspace, self.outbox.clone(), self.numbers.clone())
+    }
+
+    fn models(&self, id: &str) -> Result<(), Refusal> {
+        let show = |vendor: Vendor| {
+            let facts = vendor.facts();
+            let show = move |(model, name): &(&str, &str)| {
+                let traits = (facts.traits)(model);
+                let efforts: Vec<_> =
+                    EFFORTS.iter().map(|(effort, _)| effort).filter(|one| traits.accepts(one)).collect();
+                json!({"model": model, "name": name, "efforts": efforts, "persist": traits.tools})
+            };
+            facts.models.iter().map(show).collect()
+        };
+        let demo = || vec![json!({"model": "demo", "name": "Demo", "efforts": [], "persist": true})];
+        let models = self.host.vendor.map_or_else(demo, show);
+        self.reply(line(Reply::Models { id, models }));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start(
         self: &Arc<Self>,
         id: &str,
@@ -638,20 +927,30 @@ impl Desk {
         auth: Option<&str>,
         limits: Limits,
         conversation: Option<&str>,
+        wish: &Wish,
     ) -> Result<(), Refusal> {
         if prompt.trim().is_empty() {
             return Err("invalid_request");
         }
         let auth = self.method(auth)?;
-        let party = (self.host.party)()?;
-        let request = request("start", conversation, persist, auth, limits);
+        let request = request("start", conversation, persist, auth, limits, wish);
         let accepted = |run: &str, conversation: &str, state, reason| {
             let conversation = Some(conversation);
             self.reply(line(Body::Accepted { id, run, conversation, seq: 1, auth, state, reason }));
         };
-        if let Some(run) = self.submitted(id, &request, prompt, &party)? {
+        if let Some(run) = self.submitted(id, &request, prompt)? {
             accepted(&run.id, &run.conversation, Some(run.status.word()), run.reason.as_deref());
             return Ok(());
+        }
+        // Whoever has lost the answer hears of it above, even in a session that offers less by now.
+        if (wish.model.is_some() || wish.effort.is_some()) && !self.can("models") {
+            return Err("invalid_request");
+        }
+        wish.workspace.as_ref().map_or(Ok(()), |scope| self.admits(scope))?;
+        let party = (self.host.party)()?;
+        if wish.payer.as_ref().is_some_and(|payer| *payer != party.payer) {
+            // Somebody has agreed to another key than the one that is there now.
+            return Err("payer_changed");
         }
         self.idle()?;
         let question = Question { submission: id, request: &request, prompt, persist, limits };
@@ -659,17 +958,28 @@ impl Desk {
         let (saved, held, mut history, connection);
         match conversation {
             Some(conversation) => {
-                let found = store.find(conversation, &party.payer)?;
+                let found = self.find(&store, conversation)?;
+                let is_other = found.party.payer != party.payer;
+                if is_other && wish.payer.is_none() {
+                    return Err("payer_changed");
+                }
                 held = self.own(&mut store, &found)?;
                 if !store.unfinished(&found)?.is_empty() {
                     return Err("run_open");
                 }
-                connection = self.connect(&party, Some(&found.party))?;
-                history = store.history(&found, connection.checker.map(Checker::tool))?;
+                // Without a word about it, everything goes on as before.
+                let effort = wish.effort.as_deref().or(found.effort.as_deref());
+                connection = self.connect(&party, Some(&found.party), wish.model.as_deref(), effort)?;
+                history = store.history(&found, connection.tools())?;
+                if is_other {
+                    // What a provider has sealed for one account is nothing for another one. The next request begins a
+                    // new window with nothing but words.
+                    history.frame.spoil(history.last());
+                }
                 saved = Some(found);
             }
             None => {
-                connection = self.connect(&party, None)?;
+                connection = self.connect(&party, None, wish.model.as_deref(), wish.effort.as_deref())?;
                 (saved, history) = (None, Conversation::default());
                 held = None;
             }
@@ -678,7 +988,19 @@ impl Desk {
             return Err("persist_unsupported");
         }
         connection.allows(&limits)?;
-        let work = Work::begin(&mut history, prompt.to_owned(), connection.checker.map(Checker::tool), persist);
+        let before = match (&saved, &wish.workspace) {
+            (Some(saved), Some(scope)) => self.known(&store, saved, scope)?,
+            _ => None,
+        };
+        // What the model has read somewhere else is still in the conversation, and nobody looks there now.
+        let last = saved.as_ref().map(|saved| store.workspace(saved, None)).transpose()?.flatten();
+        let is_here = |last: &Workspace| wish.workspace.as_ref().is_some_and(|scope| scope.project == last.project);
+        let has_left = last.is_some_and(|last| last.has_read() && !is_here(&last));
+        let workspace = wish.workspace.as_ref().map(|scope| Workspace::after(scope, before));
+        let work = self.begin(&mut history, prompt, persist, &connection, workspace, &party.payer);
+        if has_left {
+            history.note(workspace::ELSEWHERE);
+        }
         let effort = connection.effort;
         let (held, (saved, run, owned)) = match (&saved, held) {
             (Some(saved), Some(held)) => (held, store.accept(Place::In(saved), effort, &question, &history, &work)?),
@@ -690,8 +1012,9 @@ impl Desk {
         };
         drop(store);
         history.keep();
-        let watch = Watch { saved: saved.clone(), run: run.clone(), after: 1, attached: None, hello: None };
+        let watch = Watch { saved: saved.clone(), run: run.clone(), after: 1, hello: None };
         let amendments = Vec::new();
+        let hands = work.workspace.clone().map(|workspace| self.hands(&run.id, &connection, workspace));
         self.launch(Job {
             saved,
             held,
@@ -702,6 +1025,7 @@ impl Desk {
             work,
             amendments,
             consent: None,
+            hands,
         });
         accepted(&watch.run.id, &watch.saved.id, None, None);
         self.watch(watch);
@@ -720,15 +1044,18 @@ impl Desk {
         if prompt.trim().is_empty() {
             return Err("invalid_request");
         }
-        let party = (self.host.party)()?;
-        let request = request("queue", Some(conversation), persist, None, limits);
-        if let Some(run) = self.submitted(id, &request, prompt, &party)? {
+        let request = request("queue", Some(conversation), persist, None, limits, &Wish::default());
+        if let Some(run) = self.submitted(id, &request, prompt)? {
             self.acknowledge(id, &run.id, run.status.word(), run.reason.as_deref());
             return Ok(());
         }
+        let party = (self.host.party)()?;
         let question = Question { submission: id, request: &request, prompt, persist, limits };
         let mut store = lock(&self.store);
-        let saved = store.find(conversation, &party.payer)?;
+        let saved = self.find(&store, conversation)?;
+        if saved.party.payer != party.payer {
+            return Err("payer_changed");
+        }
         if limits.cost.is_some() {
             // The first request would only find out later that nobody can keep to this.
             let vendor = Vendor::named(&saved.party.provider).ok_or("cost_unsupported")?;
@@ -741,10 +1068,10 @@ impl Desk {
         let follows = runs.iter().any(is_begun) && runs.iter().all(|run| run.status != Status::Held);
         let status = if follows { Status::Queued } else { Status::Held };
         let run = store.queue(&saved, &question, status)?;
-        let run = store.run(&run, &party.payer)?;
+        let run = store.run(&run)?;
         drop((held, store));
         self.acknowledge(id, &run.id, status.word(), None);
-        self.watch(Watch { saved, run, after: 0, attached: None, hello: None });
+        self.watch(Watch { saved, run, after: 0, hello: None });
         Ok(())
     }
 
@@ -753,20 +1080,22 @@ impl Desk {
         if !(1..=MOST_LISTED).contains(&limit) {
             return Err("invalid_request");
         }
-        let party = (self.host.party)()?;
+        // Nobody needs a key to look.
+        let payer = (self.host.party)().ok().map(|party| party.payer);
         let store = lock(&self.store);
         if let Some(before) = before {
-            store.find(before, &party.payer)?;
+            self.find(&store, before)?;
         }
-        let list = store.list(Some(&party.payer), before, limit + 1)?;
+        let list = store.list(Some(self.provider), before, limit + 1)?;
         drop(store);
         let more = list.len() > limit as usize;
         let show = |saved| {
-            let Saved { id, title, updated, revision, party, .. }: &Saved = saved;
-            Listed { id, title, model: &party.model, updated: *updated, revision: *revision }
+            let Saved { id, title, updated, revision, party, project, .. }: &Saved = saved;
+            let (updated, revision, project) = (*updated, *revision, project.as_deref());
+            Listed { id, title, model: &party.model, updated, revision, payer: &party.payer, project }
         };
         let conversations = list.iter().take(limit as usize).map(show).collect();
-        self.reply(line(Reply::List { id, conversations, more }));
+        self.reply(line(Reply::List { id, payer, conversations, more }));
         Ok(())
     }
 
@@ -775,9 +1104,8 @@ impl Desk {
         if !(1..=MOST_EVENTS).contains(&limit) {
             return Err("invalid_request");
         }
-        let party = (self.host.party)()?;
         let mut store = lock(&self.store);
-        let saved = store.find(conversation, &party.payer)?;
+        let saved = self.find(&store, conversation)?;
         self.settle(&mut store, &saved)?;
         let before = match &before {
             Some(cursor) => Some((&*cursor.run, i64::try_from(cursor.seq).map_err(|_| "invalid_cursor")?)),
@@ -801,30 +1129,27 @@ impl Desk {
     }
 
     /// Finds a run for somebody who only wants to look at it.
-    fn look(&self, store: &mut Store, run: &str, party: &Party) -> Result<(Saved, Run), Refusal> {
-        let found = store.run(run, &party.payer)?;
-        let saved = store.find(&found.conversation, &party.payer)?;
+    fn look(&self, store: &mut Store, run: &str) -> Result<(Saved, Run), Refusal> {
+        let saved = self.find(store, &store.run(run)?.conversation)?;
         self.settle(store, &saved)?;
-        Ok((saved, store.run(run, &party.payer)?))
+        Ok((saved, store.run(run)?))
     }
 
     fn attach(&self, id: &str, run: &str, after: u64) -> Result<(), Refusal> {
-        let party = (self.host.party)()?;
         let mut store = lock(&self.store);
-        let (saved, run) = self.look(&mut store, run, &party)?;
+        let (saved, run) = self.look(&mut store, run)?;
         drop(store);
         let after = i64::try_from(after).ok().filter(|after| *after <= run.seq).ok_or("invalid_cursor")?;
         let (state, seq) = (run.status.word(), run.seq);
         // This goes the way of the events, so everything that comes after it is what this command has asked for.
         let hello = Some(line(Reply::Attached { id, run: &run.id, conversation: &saved.id, state, seq }));
-        self.watch(Watch { saved, run, after, attached: Some(id.to_owned()), hello });
+        self.watch(Watch { saved, run, after, hello });
         Ok(())
     }
 
     fn status(&self, id: &str, run: &str) -> Result<(), Refusal> {
-        let party = (self.host.party)()?;
         let mut store = lock(&self.store);
-        let (_, run) = self.look(&mut store, run, &party)?;
+        let (_, run) = self.look(&mut store, run)?;
         let background_until = store.consented(&run)?;
         drop(store);
         self.reply(line(Reply::Run {
@@ -841,23 +1166,31 @@ impl Desk {
             limits: store::bounds(&run.limits),
             deadline: run.deadline,
             background_until,
+            payer: &run.payer,
         }));
         Ok(())
     }
 
     fn usage(&self, id: &str, conversation: Option<&str>, run: Option<&str>) -> Result<(), Refusal> {
-        let party = (self.host.party)()?;
         let mut store = lock(&self.store);
         let (saved, run) = match (conversation, run) {
-            (_, Some(run)) => self.look(&mut store, run, &party).map(|(saved, run)| (saved, Some(run)))?,
+            (_, Some(run)) => self.look(&mut store, run).map(|(saved, run)| (saved, Some(run)))?,
             (conversation, None) => {
-                let saved = store.find(conversation.unwrap_or_default(), &party.payer)?;
+                let saved = self.find(&store, conversation.unwrap_or_default())?;
                 self.settle(&mut store, &saved)?;
                 (saved, None)
             }
         };
         let spent = store.spent(&saved, run.as_ref())?;
+        let shares = match &run {
+            Some(run) => vec![(run.payer.clone(), spent)],
+            None => store.shares(&saved)?,
+        };
         drop(store);
+        let share = |(payer, spent)| {
+            let Spent { runs, requests, unresolved, .. }: &Spent = spent;
+            Share { payer, runs: *runs, requests: *requests, unresolved: *unresolved, dollars: dollars(spent) }
+        };
         self.reply(line(Reply::Usage {
             id,
             conversation: &saved.id,
@@ -873,22 +1206,16 @@ impl Desk {
             unknown: json!({"requests": spent.unknown, "cached": spent.unknown_cached,
                 "cache_written": spent.unknown_written, "reasoning": spent.unknown_reasoning}),
             unresolved: spent.unresolved,
-            dollars: spent.is_priced.then(|| {
-                let mut dollars = json!({"spent": price::bare(spent.cost), "reserved": price::bare(spent.reserved)});
-                if spent.unpriced > 0 {
-                    dollars["unpriced"] = spent.unpriced.into();
-                }
-                dollars
-            }),
+            dollars: dollars(&spent),
+            payers: shares.iter().map(|(payer, spent)| share((payer, spent))).collect(),
         }));
         Ok(())
     }
 
     /// Work on a question that has no answer, from the disk.
     fn provisional(&self, id: &str, run: &str) -> Result<(), Refusal> {
-        let party = (self.host.party)()?;
         let mut store = lock(&self.store);
-        let (saved, run) = self.look(&mut store, run, &party)?;
+        let (saved, run) = self.look(&mut store, run)?;
         let Drafted { draft, text, .. } = store.draft(&saved, Some(&run))?.ok_or("no_attempt")?;
         drop(store);
         let (attempt, complete) = (draft.attempt, draft.is_whole);
@@ -907,11 +1234,16 @@ impl Desk {
         let request = act.request(run);
         loop {
             let active = self.active(run);
-            let payer = match &active {
-                // Whatever has happened to the key, this only ends what was begun here.
-                Some(active) if *act == Act::Stop => active.payer.clone(),
-                _ => (self.host.party)()?.payer,
+            // Whatever has happened to the key, these spend nothing and allow nothing more.
+            let is_free = match act {
+                Act::Stop | Act::Pause | Act::Revoke => true,
+                Act::SetPermission(permission, _) => {
+                    let hands = active.as_ref().and_then(|active| active.hands.as_ref());
+                    hands.is_none_or(|hands| *permission >= hands.workspace.get().permission())
+                }
+                _ => false,
             };
+            let party = (!is_free).then(|| (self.host.party)());
             let mut store = lock(&self.store);
             if self.active(run).is_some() != active.is_some() {
                 // It has begun or ended in the meantime.
@@ -925,27 +1257,51 @@ impl Desk {
                 self.confirm(active)?;
                 continue;
             }
-            if let Some((_, outcome)) = store.earlier(id, &request, &payer)? {
-                let reason = store.run(run, &payer)?.reason.filter(|_| outcome == Status::Finished.word());
+            let found = store.run(run)?;
+            let saved = self.find(&store, &found.conversation)?;
+            if let Some((_, outcome)) = store.earlier(id, &request)? {
+                let reason = found.reason.filter(|_| outcome == Status::Finished.word());
                 drop(store);
+                if let (Act::SetPermission(permission, _), Some(hands)) = (act, active.and_then(|active| active.hands))
+                {
+                    // Another process can have heard it, and nobody has said it here. Then it only counts if it allows less,
+                    // and never if nobody here could agree to anything.
+                    let is_less = *permission > hands.workspace.get().permission() && self.permits(*permission).is_ok();
+                    is_less.then(|| hands.allow(*permission));
+                    let mut workspace = hands.workspace.get();
+                    if workspace.permission() == *permission {
+                        // What could not be kept at first has been by now.
+                        workspace.settle();
+                    }
+                }
                 self.acknowledge(id, run, &outcome, reason.as_deref());
                 return Ok(());
             }
-            let found = store.run(run, &payer)?;
-            let saved = store.find(&found.conversation, &payer)?;
+            // Whoever has lost the reply hears of it above, even in a session that offers less by now.
+            match act {
+                Act::Resume(more, _) if *more != More::default() && !self.recovers => return Err("invalid_request"),
+                Act::SetPermission(permission, _) => self.permits(*permission)?,
+                _ => {}
+            }
+            if party.transpose()?.is_some_and(|party| party.payer != found.payer) {
+                return Err("payer_changed");
+            }
             let receipt = |outcome: &str| Receipt { id: id.into(), request: request.clone(), outcome: outcome.into() };
             if let Some(active) = &active {
-                if matches!(act, Act::Resume(_)) && active.control.is_over() {
+                if matches!(act, Act::Resume(..)) && active.control.is_over() {
                     // It waits by now, and only its worker has not left yet.
                     drop(store);
                     self.left(run);
                     continue;
                 }
-                if matches!(act, Act::Resume(_)) && active.control.grant().paused {
+                if matches!(act, Act::Resume(..)) && active.control.grant().paused {
                     // There is nothing to resume before the current step has come to its end.
                     return Err("busy");
                 }
-                if matches!(act, Act::Resume(more) if *more != More::default()) {
+                if matches!(act, Act::Resume(_, How::Decided(..))) {
+                    return Err("approval_outdated");
+                }
+                if matches!(act, Act::Resume(more, how) if *more != More::default() || *how != How::Alone) {
                     // Whoever hears that it is active would take it that it has got more.
                     return Err("not_paused");
                 }
@@ -954,18 +1310,29 @@ impl Desk {
                     let until = store.consent(&found, time, &receipt(outcome))?;
                     active.control.consent(until.and_then(|until| active.recorder.moment(until)));
                     drop(store);
+                    active.look_again();
                     active.control.admitted();
                     self.acknowledge(id, run, outcome, None);
                     return Ok(());
                 }
                 drop(store);
                 let outcome = match act {
+                    Act::SetPermission(permission, is_trusted) => {
+                        let hands = active.hands.as_ref().ok_or("no_workspace")?;
+                        if *permission < hands.workspace.get().permission() && !is_trusted {
+                            return Err("trust_required");
+                        }
+                        hands.allow(*permission);
+                        "active"
+                    }
                     Act::Stop => {
                         active.recorder.stop(&active.control);
+                        active.look_again();
                         "stopping"
                     }
                     Act::Pause => {
                         active.control.pause();
+                        active.look_again();
                         "pausing"
                     }
                     Act::Steer(text) if !active.recorder.amend(&active.control, text, Some(receipt("amended"))) => {
@@ -973,30 +1340,42 @@ impl Desk {
                         self.left(run);
                         continue;
                     }
-                    Act::Steer(_) => "amended",
+                    Act::Steer(_) => {
+                        active.look_again();
+                        "amended"
+                    }
                     Act::SetPersist(on) => {
                         active.recorder.set_persist(&active.control, *on, &Limits::standard(true));
+                        // It can have a deadline now.
+                        active.look_again();
                         "active"
                     }
-                    Act::Resume(_) | Act::Allow(_) | Act::Revoke => "active",
+                    Act::Resume(..) | Act::Allow(_) | Act::Revoke => "active",
                 };
                 if !matches!(act, Act::Steer(_)) {
                     active.recorder.receive(receipt(outcome));
                 }
                 if self.confirm(active)? {
+                    if let Some(hands) = active.hands.as_ref().filter(|_| matches!(act, Act::SetPermission(..))) {
+                        hands.workspace.get().settle();
+                    }
                     self.acknowledge(id, run, outcome, None);
                     return Ok(());
                 }
                 continue;
             }
 
-            if let Act::Resume(more) = act {
+            if let Act::Resume(more, how) = act {
                 drop(store);
-                return self.resume(id, &payer, run, more, &receipt);
+                return self.resume(id, run, (more, how), &receipt);
+            }
+            if let Act::SetPermission(..) = act {
+                // Whoever goes on with it says what is allowed then.
+                return Err(if found.status == Status::Finished { "run_finished" } else { "not_active" });
             }
             let before = found;
             let held = self.own(&mut store, &saved)?;
-            let found = store.run(run, &payer)?;
+            let found = store.run(run)?;
             // Its process has died, and it turns out that it was stopped before.
             if *act == Act::Stop && (before.status, found.status) == (Status::Active, Status::Finished) {
                 self.ended(&saved, &before);
@@ -1030,7 +1409,7 @@ impl Desk {
                     status.word()
                 }
             };
-            let reason = store.run(run, &payer)?.reason.filter(|_| outcome == Status::Finished.word());
+            let reason = store.run(run)?.reason.filter(|_| outcome == Status::Finished.word());
             drop(store);
             self.acknowledge(id, run, outcome, reason.as_deref());
             return Ok(());
@@ -1052,18 +1431,16 @@ impl Desk {
     fn resume(
         self: &Arc<Self>,
         id: &str,
-        payer: &str,
         run: &str,
-        more: &More,
+        (more, how): (&More, &How),
         receipt: &dyn Fn(&str) -> Receipt,
     ) -> Result<(), Refusal> {
         let is_free = self.idle();
         let mut store = lock(&self.store);
-        let found = store.run(run, payer)?;
-        let saved = store.find(&found.conversation, payer)?;
+        let saved = self.find(&store, &store.run(run)?.conversation)?;
         let held = self.own(&mut store, &saved)?;
-        let found = store.run(run, payer)?;
-        if let Some((_, outcome)) = store.earlier(id, &receipt("").request, payer)? {
+        let found = store.run(run)?;
+        if let Some((_, outcome)) = store.earlier(id, &receipt("").request)? {
             // Another process has carried it out since anybody looked.
             let reason = found.reason.filter(|_| outcome == Status::Finished.word());
             drop(store);
@@ -1075,7 +1452,7 @@ impl Desk {
             return Err("run_open");
         }
         let (Status::Paused | Status::Held, Some(held)) = (found.status, held) else {
-            if *more != More::default() && found.status != Status::Finished {
+            if (*more != More::default() || *how != How::Alone) && found.status != Status::Finished {
                 return Err("not_paused");
             }
             // There is nothing to resume, now or whenever this command comes again.
@@ -1086,36 +1463,75 @@ impl Desk {
             return Ok(());
         };
         is_free?;
-        if found.status == Status::Held && *more != More::default() {
+        if found.status == Status::Held && (*more != More::default() || matches!(how, How::Decided(..))) {
             return Err("not_paused");
+        }
+        let (workspace, is_amended, begun) = match found.status {
+            Status::Paused => store.standing(&found)?,
+            // It was to go on where the one before it was.
+            _ => (store.workspace(&saved, None)?, false, None),
+        };
+        let (scope, decision) = match (how, &workspace) {
+            // Once anything else has come of it, somebody has to look again.
+            (How::Decided(approval, is_approved, is_trusted), Some(workspace))
+                if found.code.as_deref() == Some("approval_required")
+                    && workspace.waits_for(approval)
+                    && !is_amended =>
+            {
+                // That is a word about exactly these calls. Whatever else the model wants to do needs another one. A no
+                // is always possible, but it lets nothing begin that somebody has not allowed.
+                let is_open = *is_approved || *is_trusted;
+                let permission = if is_open { Permission::Ask } else { Permission::ReadOnly };
+                let project = workspace.project.clone();
+                (Some(Scope { permission, project, trusted: *is_trusted }), Some(*is_approved))
+            }
+            (How::Decided(..), _) => return Err("approval_outdated"),
+            (How::Alone, Some(_)) => return Err("project_required"),
+            (How::Alone, None) => (None, None),
+            (How::In(scope), Some(workspace)) if workspace.project != scope.project => return Err("project_changed"),
+            (How::In(_), None) => return Err("no_workspace"),
+            (How::In(scope), _) => (Some(scope.clone()), None),
+        };
+        scope.as_ref().map_or(Ok(()), |scope| self.admits(scope))?;
+        let is_served = |name: String| workspace::spec(&name).is_none_or(|spec| spec.is_among(&self.capabilities));
+        if !begun.is_none_or(is_served) {
+            // This host could not say what has become of it, and before that nothing goes on.
+            return Err("capability_missing");
         }
         if store.unfinished(&saved)?.first().is_some_and(|first| first.id != found.id) {
             // The question before it comes first.
             return Err("run_open");
         }
         let party = (self.host.party)()?;
-        if party.payer != payer {
+        if party.payer != found.payer {
             return Err("payer_changed");
         }
-        let connection = self.connect(&party, Some(&saved.party))?;
+        let connection = self.connect(&party, Some(&saved.party), None, saved.effort.as_deref())?;
         connection.allows(&found.limits)?;
-        let tool = connection.checker.map(Checker::tool);
         let (receipt, state) = (receipt("active"), Status::Active.word());
-        let watch = Watch { saved: saved.clone(), run: found.clone(), after: found.seq, attached: None, hello: None };
+        let watch = Watch { saved: saved.clone(), run: found.clone(), after: found.seq, hello: None };
         let job = if found.status == Status::Paused {
-            let reopened = store.extend(&found, &saved, tool, connection.effort, Some(&receipt), more)?;
+            let reopened = store.extend(&found, &saved, connection.tools(), connection.effort, Some(&receipt), more)?;
             let Reopened { owned, conversation, work, limits, amendments, consent } = reopened;
             let mut run = found.clone();
             run.limits = limits;
-            Job { saved, held, connection, conversation, run, owned, work, amendments, consent }
+            if let (Some(workspace), Some(scope)) = (&work.workspace, &scope) {
+                workspace.get().reopen(scope.permission, decision);
+            }
+            let hands = work.workspace.clone().map(|workspace| self.hands(&run.id, &connection, workspace));
+            Job { saved, held, connection, conversation, run, owned, work, amendments, consent, hands }
         } else {
             let consent = store.consented(&found)?;
-            let mut conversation = store.history(&saved, tool)?;
-            let work = Work::begin(&mut conversation, found.prompt.clone(), tool, found.persist);
+            let mut conversation = store.history(&saved, connection.tools())?;
+            let before = scope.as_ref().map(|scope| self.known(&store, &saved, scope)).transpose()?.flatten();
+            let workspace = scope.as_ref().map(|scope| Workspace::after(scope, before));
+            let work =
+                self.begin(&mut conversation, &found.prompt, found.persist, &connection, workspace, &party.payer);
+            let hands = work.workspace.clone().map(|workspace| self.hands(&found.id, &connection, workspace));
             let owned = store.begin(&found, connection.effort, &conversation, &work, Some(&receipt))?;
             conversation.keep();
             let amendments = Vec::new();
-            Job { saved, held, connection, conversation, run: found.clone(), owned, work, amendments, consent }
+            Job { saved, held, connection, conversation, run: found.clone(), owned, work, amendments, consent, hands }
         };
         drop(store);
         self.launch(job);
@@ -1125,13 +1541,14 @@ impl Desk {
     }
 
     /// The run that this submission has led to, if the host has sent it before.
-    fn submitted(&self, id: &str, request: &str, prompt: &str, party: &Party) -> Result<Option<Run>, Refusal> {
+    fn submitted(&self, id: &str, request: &str, prompt: &str) -> Result<Option<Run>, Refusal> {
         let mut store = lock(&self.store);
-        let Some(run) = store.submitted(id, &party.payer)? else { return Ok(None) };
+        let Some(run) = store.submitted(id)? else { return Ok(None) };
+        self.find(&store, &run.conversation)?;
         if run.request != request || run.prompt != prompt {
             return Err("conflict");
         }
-        self.look(&mut store, &run.id, party).map(|(_, run)| Some(run))
+        self.look(&mut store, &run.id).map(|(_, run)| Some(run))
     }
 
     /// Makes sure that this process works on nothing, and that it may begin with something.
@@ -1174,7 +1591,7 @@ impl Desk {
     /// locked, so that nobody has sent the end before.
     fn ended(&self, saved: &Saved, before: &Run) {
         let (saved, run, after) = (saved.clone(), before.clone(), before.seq);
-        lock(&self.state).ended.push(Watch { saved, run, after, attached: None, hello: None });
+        lock(&self.state).ended.push(Watch { saved, run, after, hello: None });
         self.bell.ring();
     }
 
@@ -1190,8 +1607,14 @@ impl Desk {
     }
 
     /// Connects with whoever pays for this, and with nobody else.
-    fn connect(&self, party: &Party, saved: Option<&Party>) -> Result<Connection, Refusal> {
-        let connection = (self.host.open)(None, saved)?;
+    fn connect(
+        &self,
+        party: &Party,
+        saved: Option<&Party>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Connection, Refusal> {
+        let connection = (self.host.open)(&Pick { auth: None, saved, model, effort })?;
         let provider = saved.map_or(&party.provider, |saved| &saved.provider);
         match &connection.party {
             Some(other) if other.payer == party.payer && other.provider == *provider => Ok(connection),
@@ -1218,14 +1641,17 @@ impl Desk {
         let active = Active {
             run: job.run.id.clone(),
             conversation: job.saved.id.clone(),
-            payer: job.saved.party.payer.clone(),
             control: Arc::new(control),
             recorder: Arc::new(recorder),
+            hands: job.hands.clone(),
         };
         let mut state = lock(&self.state);
         active.control.leave_alone(state.is_absent);
         if state.closing {
             active.control.interrupt();
+            if let Some(hands) = &active.hands {
+                hands.leave();
+            }
         }
         state.active = Some(active.clone());
         let is_stopped = state.stopping.contains(&active.run) || state.unstopped.contains(&active.run);
@@ -1241,8 +1667,9 @@ impl Desk {
     fn work(&self, mut job: Job, mut active: Active) {
         loop {
             let is_answered = catch_unwind(AssertUnwindSafe(|| {
-                let Job { connection, conversation, work, .. } = &mut job;
-                let checker = connection.checker.map(|checker| checker as &dyn Checker);
+                let Job { connection, conversation, work, hands, .. } = &mut job;
+                let own = connection.checker.map(|checker| checker as &dyn Tools);
+                let checker = hands.as_deref().map(|hands| hands as &dyn Tools).or(own);
                 let (answerer, work) = ((&mut *connection.provider as _, checker), std::mem::take(work));
                 let outcome = active.recorder.work(conversation, work, answerer, &active.control, &mut |_| {});
                 let is_answer = matches!(outcome.reason, Reason::Answered | Reason::Supported | Reason::Unverified);
@@ -1261,7 +1688,7 @@ impl Desk {
             }
             // What was to follow is held. If the end of the run is not in the store, what was kept before decides. A stop
             // can come after a pause. The command that brings it is still to be carried out, and the host hears of that.
-            let run = store.run(&job.run.id, &job.saved.party.payer);
+            let run = store.run(&job.run.id);
             let _ = match run {
                 Ok(run) if run.status == Status::Paused => store.hold_queue(&job.saved),
                 _ => store.recover(&job.saved, &job.held).map(drop),
@@ -1280,12 +1707,19 @@ impl Desk {
     fn follow_up(&self, store: &mut Store, job: &mut Job) -> bool {
         let runs = store.unfinished(&job.saved).unwrap_or_default();
         let Some(run) = runs.into_iter().next().filter(|run| run.status == Status::Queued) else { return false };
-        let (mood, tool) = (job.conversation.mood, job.connection.checker.map(Checker::tool));
+        let mood = job.conversation.mood;
         let consent = store.consented(&run).unwrap_or_default();
-        let work = Work::begin(&mut job.conversation, run.prompt.clone(), tool, run.persist);
+        // It goes on where the last one was, with what was allowed there.
+        let mut workspace = job.hands.as_ref().map(|hands| hands.workspace.get().next());
+        if !self.can("changes") {
+            workspace.iter_mut().for_each(Workspace::doubt);
+        }
+        let (history, connection) = (&mut job.conversation, &job.connection);
+        let work = self.begin(history, &run.prompt, run.persist, connection, workspace, &run.payer);
         match store.begin(&run, job.connection.effort, &job.conversation, &work, None) {
             Ok(owned) => {
                 job.conversation.keep();
+                job.hands = work.workspace.clone().map(|workspace| self.hands(&run.id, &job.connection, workspace));
                 (job.run, job.owned, job.work, job.consent) = (run, owned, work, consent);
                 job.amendments.clear();
                 true
@@ -1302,7 +1736,7 @@ impl Desk {
         let mut watches = lock(&self.watches);
         match watches.iter_mut().find(|watch| watch.run.id == new.run.id) {
             Some(watch) if new.hello.is_some() => {
-                (watch.after, watch.attached, watch.hello) = (new.after, new.attached, new.hello);
+                (watch.after, watch.hello) = (new.after, new.hello);
             }
             Some(_) => {}
             None => watches.push(new),
@@ -1346,12 +1780,6 @@ impl Desk {
             let progress = lock(&self.store).progress(&watch.run);
             match progress {
                 Ok((_, seq)) if seq > watch.after => {
-                    if let Some(id) = &watch.attached
-                        && let Err(code) = self.still(&watch.saved)
-                    {
-                        lines.push(line(Body::Error { id: Some(id), code, retryable: retryable(code) }));
-                        return false;
-                    }
                     if let Ok(more) = lock(&self.store).events(&watch.run, watch.after, FOLLOWED_BYTES) {
                         watch.after = more.last().map_or(watch.after, |last| last.seq);
                         lines.extend(
@@ -1378,11 +1806,6 @@ impl Desk {
             }
         });
         (lines, is_elsewhere)
-    }
-
-    /// Makes sure that whoever pays now may see this conversation.
-    fn still(&self, saved: &Saved) -> Result<(), Refusal> {
-        if (self.host.party)()?.payer == saved.party.payer { Ok(()) } else { Err("payer_changed") }
     }
 }
 

@@ -12,7 +12,8 @@ use lemma::cancel::Cancel;
 use lemma::context::{self, NOTE, RECALL, Room, Task};
 use lemma::engine::{
     self, Ask, CUT_OFF, Call, Cause, Checked, Checker, Control, Conversation, Entry, Event, Failure, Fate, Item, Job,
-    Journal, Limits, Naming, Origin, Outcome, Permit, Provider, REPORT, Request, Sample, Told, Tool, Usage, Work,
+    Journal, Limits, Naming, Origin, Outcome, Permit, Provider, REPORT, Request, Sample, Told, Tool, Tools, Usage,
+    Work,
 };
 use lemma::price::{Rates, Tariff};
 use lemma::record::Recorder;
@@ -298,7 +299,7 @@ impl World {
         self.script.replies = replies.into();
         self.script.run = Some((recorder.clone(), control.clone()));
         let mut events = Vec::new();
-        let answerer = (&mut self.script as &mut dyn Provider, Some(&self.checker as &dyn Checker));
+        let answerer = (&mut self.script as &mut dyn Provider, Some(&self.checker as &dyn Tools));
         let outcome = recorder.work(&mut history, work, answerer, &control, &mut |event| {
             events.push(match event {
                 Event::Text(text) => format!("text {}", &text[..text.len().min(20)]),
@@ -309,7 +310,7 @@ impl World {
                 Event::Addressed { item, .. } => format!("addressed {item}"),
                 Event::Rolled(item) => format!("rolled {item}"),
                 Event::Withheld => "withheld".into(),
-                Event::Drafted(_) | Event::Settled(..) => return,
+                Event::Drafted(_) | Event::Settled(..) | Event::Hosted(_) => return,
             });
         });
         assert!(self.script.replies.is_empty(), "{} replies are left: {outcome:?}", self.script.replies.len());
@@ -1883,7 +1884,7 @@ fn a_long_question_keeps_its_window() {
 #[test]
 fn a_new_window_has_to_leave_out_something_worth_it() {
     let room = Room { context: 300_000, output: 32_000, base: 1_000, tools: true };
-    let task = Task { question: 1, added: &[], findings: &[], persist: true, changes: false };
+    let task = Task { question: 1, added: &[], findings: &[], persist: true, changes: false, served: &[] };
     for (rest, expected) in [(12_000, false), (50_000, true)] {
         let mut conversation = Conversation::default();
         conversation.items.push(Item::User("x".repeat(240_000)));

@@ -153,11 +153,21 @@ fn an_approval_ends_with_its_payer() {
         let run = waiting(&bench, &mut desk);
         bench.put("decision", PULL);
         replace_key(&bench);
-        for op in ["resume", "status", "stop"] {
-            assert_eq!(desk.act(op, &run)["code"], "payer_changed", "{vendor:?}: {op}");
-        }
-        desk.leave();
+        let payer = desk.act("status", &run)["payer"].clone();
+        assert_eq!(desk.act("resume", &run)["code"], "payer_changed", "{vendor:?}");
+        assert_eq!(desk.act("stop", &run)["reason"], "stopped");
         assert_eq!((bench.bodies().len(), bench.effects()), (1, 0));
+        // Whoever pays from now on is asked anew, and hears nothing that was sealed for somebody else.
+        let list = desk.call(json!({"op": "list", "id": "l1"}));
+        assert_ne!(list["payer"], payer);
+        let more = json!({"conversation": desk.conversation(&run), "payer": list["payer"]});
+        bench.put("decision", "nobody");
+        let next = desk.ask("s2", "Pull it now.", more);
+        assert_eq!(desk.act("status", &next)["payer"], list["payer"]);
+        desk.until(&next, "paused");
+        desk.leave();
+        assert_eq!((bench.bodies().len(), bench.effects()), (2, 0));
+        assert!(!bench.bodies()[1].to_string().contains("\"signature\""), "{}", bench.bodies()[1]);
     }
 }
 

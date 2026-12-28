@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use lemma::cancel::Cancel;
 use lemma::engine::{
-    Checked, Checker, Control, Conversation, Event, Failure, Limits, Mode, Outcome, Provider, Tool, Work,
+    Checked, Checker, Control, Conversation, Event, Failure, Limits, Mode, Outcome, Provider, Tool, Tools, Work,
 };
 use lemma::http::Client;
 use lemma::openai::{FACTS, OpenAi};
@@ -229,7 +229,7 @@ impl World {
     ) -> Asked {
         *self.answers.lock().unwrap() = answers.into();
         let (mut provider, mut events) = (self.provider(), Vec::new());
-        let answerer = (&mut provider as _, Some(&self.checker as &dyn Checker));
+        let answerer = (&mut provider as _, Some(&self.checker as &dyn Tools));
         let outcome = recorder.work(&mut history, work, answerer, &control, &mut |event| {
             events.extend(match event {
                 Event::Rolled(_) => Some("rolled".to_owned()),

@@ -6,6 +6,7 @@ pub mod fibers;
 pub mod fixture;
 #[cfg(feature = "chatgpt")]
 pub mod issuer;
+pub mod project;
 pub mod server;
 #[cfg(windows)]
 pub mod terminal;

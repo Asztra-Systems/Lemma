@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use lemma::connect::{self, Connection};
 #[cfg(feature = "chatgpt")]
 use lemma::connect::{Auth, Payer};
-use lemma::engine::{Ask, Checked, Checker, Permit, Tool};
+use lemma::engine::{Ask, Checked, Checker, Permit, Tool, Tools};
 use lemma::provider::Vendor;
 use lemma::stdio;
 use lemma::store::{self, Store};
@@ -176,7 +176,7 @@ pub fn serve() -> i32 {
     let services = Arc::new(services().unwrap());
     let word = std::env::var("WHO").unwrap();
     let who = *EVERYBODY.iter().find(|who| who.word() == word).unwrap();
-    let checker: &'static dyn Checker = match ["LEVER", "FIBERS"].map(|name| std::env::var_os(name).is_some()) {
+    let checker: &'static dyn Tools = match ["LEVER", "FIBERS"].map(|name| std::env::var_os(name).is_some()) {
         [true, _] => &Lever,
         [_, true] => &support::fibers::Fibers,
         _ => Box::leak(Box::new(Logged(Ring::new()))),
@@ -194,13 +194,19 @@ pub fn serve() -> i32 {
         demo: false,
         auth_methods: &[],
         provider: None,
+        vendor: Some(match who {
+            #[cfg(feature = "chatgpt")]
+            Who::Plan => Vendor::OpenAi,
+            Who::Key(vendor) => vendor,
+        }),
+        executes: Box::new(|| false),
         open: {
             let services = services.clone();
-            Box::new(move |auth, saved| {
+            Box::new(move |pick| {
                 let connection = match who {
                     #[cfg(feature = "chatgpt")]
                     Who::Plan => plan(&services),
-                    Who::Key(vendor) => connect::host(|| Some(&services), of(vendor), auth, saved),
+                    Who::Key(vendor) => connect::host(|| Some(&services), of(vendor), pick),
                 };
                 Ok(Connection { checker: Some(checker), ..connection? })
             })
@@ -281,8 +287,9 @@ impl Bench {
             match self.who {
                 #[cfg(feature = "chatgpt")]
                 Who::Plan => assert!(bearer.starts_with("access-"), "{bearer}"),
-                Who::Key(Vendor::OpenAi) => assert_eq!(bearer, HOST_KEY),
-                Who::Key(Vendor::Anthropic) => assert_eq!(bearer, HOST_CLAUDE_KEY),
+                // Somebody can put another one in its place, and that is the only other one there is.
+                Who::Key(Vendor::OpenAi) => assert!([HOST_KEY, NEW_KEY].contains(&bearer)),
+                Who::Key(Vendor::Anthropic) => assert!([HOST_CLAUDE_KEY, NEW_CLAUDE_KEY].contains(&bearer)),
             }
         }
         requests.iter().map(Received::json).collect()

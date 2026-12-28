@@ -71,6 +71,8 @@ mod safeguard;
 mod saved;
 #[path = "connections/thoughts.rs"]
 mod thoughts;
+#[path = "connections/workspace.rs"]
+mod workspace;
 
 fn main() {
     std::process::exit(match fixture::role().as_deref() {
@@ -112,6 +114,7 @@ fn run_tests() -> i32 {
     tests.extend(experiments::TESTS);
     tests.extend(failures::TESTS);
     tests.extend(hosts::TESTS);
+    tests.extend(workspace::TESTS);
     tests.extend(native::TESTS);
     tests.extend(providers::TESTS);
     tests.extend(thoughts::TESTS);
@@ -156,6 +159,7 @@ fn services() -> io::Result<Services> {
         openai: format!("{server}/v1"),
         anthropic: format!("{server}/v1"),
         native: std::env::var_os("NATIVE").is_some(),
+        executes: std::env::var_os("EXECUTES").is_some(),
     })
 }
 

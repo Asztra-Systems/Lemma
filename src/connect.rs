@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::cancel::Cancel;
 #[cfg(feature = "chatgpt")]
 use crate::chatgpt::{ChatGpt, Plan};
-use crate::engine::{Checker, Failure, Limits, Mode, Provider};
+use crate::engine::{Failure, Limits, Mode, Provider, Tool, Tools};
 use crate::http::Client;
 use crate::price::{self, Tariff};
 use crate::provider::{Credential, EFFORTS, Listed, Traits, Vendor};
@@ -51,6 +51,8 @@ pub struct Services {
     pub chatgpt: Arc<ChatGpt>,
     /// Whether OpenAI may keep a model at a question by itself.
     pub native: bool,
+    /// Whether a host may run what a model has written.
+    pub executes: bool,
 }
 
 impl Services {
@@ -74,6 +76,8 @@ impl Services {
             // Such a response can go on for a day, and OpenAI does not say how often it reads everything again. So nobody
             // can promise an amount that it keeps to. This stays off until somebody can.
             native: false,
+            // This takes an isolation that does not exist yet.
+            executes: false,
         })
     }
 
@@ -245,10 +249,15 @@ pub struct Connection {
     /// Something to ask in an empty conversation.
     pub suggestion: &'static str,
     pub provider: Box<dyn Provider + Send>,
-    pub checker: Option<&'static dyn Checker>,
+    pub checker: Option<&'static dyn Tools>,
 }
 
 impl Connection {
+    /// What its model may ask for.
+    pub fn tools(&self) -> Vec<Tool> {
+        self.checker.map(Tools::tools).unwrap_or_default()
+    }
+
     /// What answers, and how. Effort is nothing that anybody else can choose where the provider does.
     pub fn answers(&self, mode: Mode) -> Vec<&str> {
         match mode {
@@ -489,7 +498,17 @@ fn party(payer: String, auth: Auth, choice: &Choice) -> Party {
     Party { payer, auth: Some(auth.word().into()), provider, model, label, traits }
 }
 
-/// The key of a host program, and nothing about the command line. A host cannot choose a model yet.
+/// What a host asks for. Whatever is missing leaves that open.
+#[derive(Clone, Copy, Default)]
+pub struct Pick<'a> {
+    pub auth: Option<&'a str>,
+    /// Who and what the conversation stays with, if it is there already.
+    pub saved: Option<&'a Party>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+}
+
+/// The key of a host program, and nothing about the command line.
 #[derive(Clone, Copy)]
 pub struct Host<'a> {
     pub profile: Option<&'a str>,
@@ -497,11 +516,22 @@ pub struct Host<'a> {
 }
 
 impl Host<'_> {
-    /// The model of a saved conversation, or else the one that its provider recommends for everyday work.
-    fn choice(self, saved: Option<&Party>) -> Choice {
-        let model = saved.map_or(self.vendor.facts().models[0].0, |saved| &saved.model);
-        let traits = saved.and_then(|saved| saved.traits.clone());
-        Choice { account: None, model: model.into(), name: model.into(), effort: None, traits }
+    /// The model of a saved conversation, or else the one that its provider recommends for everyday work. Nobody gets
+    /// another one than they have asked for.
+    fn choice(self, pick: &Pick<'_>) -> Result<Choice, &'static str> {
+        let models = self.vendor.facts().models;
+        let model = match (pick.model, pick.saved) {
+            (Some(model), Some(saved)) if model != saved.model => return Err("model_changed"),
+            (_, Some(saved)) => &saved.model,
+            (Some(model), None) => models.iter().find(|(id, _)| *id == model).ok_or("model_unsupported")?.0,
+            (None, None) => models[0].0,
+        };
+        let (traits, effort) = (pick.saved.and_then(|saved| saved.traits.clone()), pick.effort.map(str::to_owned));
+        let choice = Choice { account: None, model: model.into(), name: model.into(), effort, traits };
+        match &choice.effort {
+            Some(effort) if !choice.traits(self.vendor).accepts(effort) => Err("effort_unsupported"),
+            _ => Ok(choice),
+        }
     }
 }
 
@@ -510,20 +540,20 @@ impl Host<'_> {
 pub fn host<'a>(
     services: impl FnOnce() -> Option<&'a Services>,
     host: Host<'_>,
-    auth: Option<&str>,
-    saved: Option<&Party>,
+    pick: &Pick<'_>,
 ) -> Result<Connection, &'static str> {
-    if !matches!(auth, None | Some("api_key")) {
+    if !matches!(pick.auth, None | Some("api_key")) {
         return Err("auth_not_allowed");
     }
     let (services, key) = host_key(services, host)?;
-    let (auth, choice) = (Auth::ApiKey(host.vendor), host.choice(saved));
+    let (auth, choice) = (Auth::ApiKey(host.vendor), host.choice(pick)?);
     let traits = choice.traits(host.vendor);
+    let effort = EFFORTS.iter().map(|(effort, _)| *effort).find(|effort| choice.effort.as_deref() == Some(effort));
     let tariff = auth.tariff(&choice.model);
     let how = Use {
         model: &choice.model,
         traits: traits.clone(),
-        effort: None,
+        effort,
         instructions: INSTRUCTIONS,
         tariff: tariff.ok(),
         native: false,
@@ -532,7 +562,7 @@ pub fn host<'a>(
         auth: Some(auth),
         payer: None,
         party: key.saved.id.clone().map(|identity| party(identity, auth, &choice)),
-        effort: None,
+        effort,
         rejected_effort: None,
         traits,
         unpriced: tariff.err(),
@@ -545,7 +575,8 @@ pub fn host<'a>(
     })
 }
 
-fn host_key<'a>(
+/// The key that is saved for a host program.
+pub fn host_key<'a>(
     services: impl FnOnce() -> Option<&'a Services>,
     host: Host<'_>,
 ) -> Result<(&'a Services, SavedKey), &'static str> {
@@ -558,7 +589,7 @@ fn host_key<'a>(
 /// none yet.
 pub fn host_party<'a>(services: impl FnOnce() -> Option<&'a Services>, host: Host<'_>) -> Result<Party, &'static str> {
     let identity = host_key(services, host)?.1.identify()?;
-    Ok(party(identity, Auth::ApiKey(host.vendor), &host.choice(None)))
+    Ok(party(identity, Auth::ApiKey(host.vendor), &host.choice(&Pick::default())?))
 }
 
 /// Whether this can name a host program's key.
@@ -622,8 +653,45 @@ impl SavedKey {
 
     /// Saves a new key for the command line. No other process can replace it until the lock is dropped.
     pub fn save(services: &Services, vendor: Vendor, key: &str, workspace: Option<&str>) -> io::Result<(Self, Locked)> {
+        Self::save_as("cli", services, vendor, key, workspace)
+    }
+
+    /// Saves a new key for a host program, in the same way.
+    pub fn save_for(
+        profile: &str,
+        services: &Services,
+        vendor: Vendor,
+        key: &str,
+        workspace: Option<&str>,
+    ) -> io::Result<()> {
+        Self::save_as(&format!("host-{profile}"), services, vendor, key, workspace).map(drop)
+    }
+
+    pub fn name_for(profile: &str, vendor: Vendor) -> String {
+        format!("host-{profile}/{}", vendor.facts().word)
+    }
+
+    /// Deletes whatever is saved for a host program, even if nobody can read it.
+    pub fn remove_for(profile: &str, services: &Services, vendor: Vendor) -> Result<(), &'static str> {
+        let (vault, name) = (&services.vault, Self::name_for(profile, vendor));
+        let is_missing = || matches!(vault.read(&name), Ok(None));
+        if is_missing() {
+            return Err("api_key_required");
+        }
+        let unavailable = |_| "storage_unavailable";
+        let lock = vault.lock(&name, MOMENT).map_err(unavailable)?;
+        if is_missing() { Err("api_key_required") } else { vault.remove(&lock).map_err(unavailable) }
+    }
+
+    fn save_as(
+        owner: &str,
+        services: &Services,
+        vendor: Vendor,
+        key: &str,
+        workspace: Option<&str>,
+    ) -> io::Result<(Self, Locked)> {
         let saved = Saved { id: None, key: key.to_owned().into(), workspace: workspace.map(str::to_owned) };
-        let name = format!("cli/{}", vendor.facts().word);
+        let name = format!("{owner}/{}", vendor.facts().word);
         let mut new = Self { vault: services.vault.clone(), vendor, name, saved };
         let lock = new.lock()?;
         let same = Self::read(&*new.vault, &new.name).ok().filter(|earlier| earlier.is_like(&new.saved));

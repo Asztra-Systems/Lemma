@@ -152,12 +152,14 @@ fn serve() -> i32 {
         demo: true,
         auth_methods: &[],
         provider: None,
-        open: Box::new(|_, _| {
+        vendor: None,
+        executes: Box::new(|| false),
+        open: Box::new(|_| {
             let provider = Box::new(Gated);
             Ok(Connection { provider, checker: Some(&Counted), ..lemma::connect::demo() })
         }),
         party: Box::new(|| {
-            // Every command asks who pays before it looks at anything.
+            // Whatever could cost something asks who pays before it looks at anything.
             gate("party", PARTIES.fetch_add(1, Ordering::SeqCst) + 1);
             let mut party = lemma::connect::demo().party.ok_or("internal")?;
             // Another key, as far as the store can tell.
@@ -441,7 +443,8 @@ fn a_host_comes_back_and_goes_on() {
     let expected = json!({"v": 1, "event": "usage", "id": "u1", "conversation": conversation, "runs": 2, "requests": 2,
         "attempts": 2, "checks": 0, "active_ms": usage["active_ms"], "unresolved": 0,
         "tokens": {"input": 200, "cached": 80, "cache_written": 0, "output": 20, "reasoning": 0},
-        "unknown": {"requests": 0, "cached": 0, "cache_written": 2, "reasoning": 2}});
+        "unknown": {"requests": 0, "cached": 0, "cache_written": 2, "reasoning": 2},
+        "payers": [{"payer": "demo", "runs": 2, "requests": 2, "unresolved": 0}]});
     assert_eq!(usage, expected);
     let one = desk.call(json!({"op": "usage", "id": "u2", "run": second}));
     assert_eq!((&one["runs"], &one["tokens"]["input"], &one["run"]), (&json!(1), &json!(100), &json!(second)));
@@ -486,10 +489,11 @@ fn a_lost_acknowledgement_costs_nothing() {
         assert_eq!(code(&desk.call(other)), "conflict");
     }
     assert_eq!(world.ask("SELECT count(*) FROM run"), 1);
-    // Another key gets nothing out of it, not even whether there is something.
+    // With another key it is still the same question. It neither begins again nor goes on.
     let mut other = world.desk(&[("PAYER", "somebody-else")]);
-    assert_eq!(code(&other.call(start("hello", json!({})))), "payer_changed");
-    assert_eq!(other.call(json!({"op": "list", "id": "l1"}))["conversations"], json!([]));
+    assert_eq!(other.call(start("hello", json!({})))["state"], "paused");
+    let list = other.call(json!({"op": "list", "id": "l1"}));
+    assert_eq!((&list["payer"], &list["conversations"][0]["payer"]), (&json!("somebody-else"), &json!("demo")));
     other.leave();
     // The same words under another name are another question.
     let (run, _) = desk.ask("s2", "hello", false);
@@ -1075,6 +1079,10 @@ fn a_stop_that_was_only_noted_is_announced() {
         assert_eq!(desk.acts("c3", "stop", &run)["state"], "finished");
         desk.acts("t1", "status", &run);
         assert_eq!(desk.until(&run, "finished").len(), 1, "{op}");
+        if op == "start" {
+            // Whoever leaves right away can be faster than its request.
+            desk.until(reply["run"].as_str().unwrap(), "finished");
+        }
         desk.leave();
         assert_eq!(world.effects().0, if op == "start" { 2 } else { 1 });
     }
@@ -1096,7 +1104,7 @@ fn a_stop_counts_before_its_run_goes_on() {
     let command = |op: &str, id: &str| json!({"v": 1, "op": op, "id": id, "run": run}).to_string();
     desk.host.send(&command("resume", "c2"));
     let resuming = world.gates.reached("party 2");
-    desk.host.send(&command("status", "t1"));
+    desk.host.send(r#"{"v":1,"op":"list","id":"l1"}"#);
     desk.host.send(&command("stop", "c3"));
     assert_eq!(code(&desk.acts("x1", "fork", &run)), "unsupported_operation");
     resuming.release();
@@ -1143,10 +1151,10 @@ fn a_stop_that_was_turned_away_gives_way_to_a_resume() {
     desk.leave();
 
     let mut desk = world.desk(&[("HOLD", "party 1")]);
-    let status = |number: u32| json!({"v": 1, "op": "status", "id": format!("t{number}"), "run": run}).to_string();
-    desk.host.send(&status(0));
+    let list = |number: u32| json!({"v": 1, "op": "list", "id": format!("t{number}")}).to_string();
+    desk.host.send(&list(0));
     let busy = world.gates.reached("party 1");
-    (1..=16).for_each(|number| desk.host.send(&status(number)));
+    (1..=16).for_each(|number| desk.host.send(&list(number)));
     assert_eq!(code(&desk.acts("c2", "stop", &run)), "busy");
     busy.release();
     while desk.host.event()["id"] != "t16" {}
@@ -1274,9 +1282,14 @@ fn a_repeated_command_changes_nothing() {
     assert_eq!(desk.acts("c2", "resume", &run)["state"], "active");
     assert_eq!(code(&desk.acts("c2", "stop", &run)), "conflict");
     let mut other = world.desk(&[("PAYER", "somebody-else")]);
-    assert_eq!(code(&other.acts("c2", "resume", &run)), "payer_changed");
+    // What has been done already costs nobody anything.
+    assert_eq!(other.acts("c2", "resume", &run)["state"], "active");
+    assert_eq!(code(&other.acts("c3", "resume", &run)), "payer_changed");
     for op in ["status", "usage", "attach", "stop"] {
-        assert_eq!(code(&other.acts("x1", op, &run)), "payer_changed");
+        assert_eq!(
+            other.acts(&format!("x-{op}"), op, &run)["event"].as_str().map(|event| event == "error"),
+            Some(false)
+        );
     }
     desk.leave();
     other.leave();

@@ -242,11 +242,12 @@ however sure the model is.
 
 ## Other programs
 
-`lemma serve --stdio` lets another program talk to Lemma in lines of JSON. Such a program needs an API key of its own,
-from OpenAI or, with `--provider anthropic`, from Anthropic. It cannot use a ChatGPT plan or the key that you saved for
-yourself, and it cannot see your conversations. There is no command yet to save a key for another program.
-[The protocol](docs/protocol.md) can start, stop and follow runs, and save conversations for hosts that ask for that. It
-may still change.
+`lemma serve --stdio --profile NAME` lets another program talk to Lemma in lines of JSON. Such a program needs an API
+key of its own, from OpenAI or, with `--provider anthropic`, from Anthropic. It cannot use a ChatGPT plan or the key
+that you saved for yourself, and it cannot see your conversations. `lemma key set --profile NAME --provider openai`
+saves one, and `status` and `remove` in the place of `set` look for it and delete it. [The protocol](docs/protocol.md)
+can start, stop and follow runs, save conversations for hosts that ask for that, and let a model read and change what is
+open in a host that offers it. It may still change.
 
 ## Development
 

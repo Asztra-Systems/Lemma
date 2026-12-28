@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use crate::cancel::{Cancel, lock};
 use crate::engine::{
-    self, Checker, Clock, Control, Conversation, Entry, Event, Failure, Item, Job, Journal, Limits, Origin, Outcome,
-    Provider, Work,
+    self, Clock, Control, Conversation, Entry, Event, Failure, Item, Job, Journal, Limits, Origin, Outcome, Provider,
+    Tools, Work,
 };
 use crate::price;
 use crate::store::{self, Change, End, Held, Owned, Question, Receipt, Refusal, STOPPING, Status, Store, word};
@@ -237,7 +237,7 @@ impl Recorder {
         self: &Arc<Self>,
         conversation: &mut Conversation,
         work: Work,
-        (provider, checker): (&mut dyn Provider, Option<&dyn Checker>),
+        (provider, checker): (&mut dyn Provider, Option<&dyn Tools>),
         control: &Control,
         emit: &mut dyn FnMut(Event<'_>),
     ) -> Outcome {
@@ -353,6 +353,11 @@ impl Recorder {
             Event::Addressed { item, how } => Body::Addressed { item: *item, how },
             Event::Rolled(item) => Body::Condensed { item: *item },
             Event::Withheld => Body::Withheld,
+            Event::Hosted(event) => {
+                pending.settle();
+                pending.news.events.push((*event).to_owned());
+                return;
+            }
             // What a request has used is kept with the request, and where a draft is with the work.
             Event::Drafted(_) | Event::Settled(..) => return,
         };

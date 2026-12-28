@@ -1,6 +1,6 @@
 //! Saved conversations: one SQLite file for each application, and nothing in it that could pay for anything.
 //!
-//! Whoever wants to see or change something says who pays, and gets an answer only about what belongs to that payer.
+//! Every conversation and every run says who pays for it. What somebody else may see or do is for the caller to decide.
 //! Every function is at most one short transaction. None of them waits for a provider, a person or a pipe.
 
 use std::fs::{self, File};
@@ -23,6 +23,7 @@ use crate::price;
 use crate::provider::Traits;
 use crate::turn::{Bound, Reason};
 use crate::vault::{self, MOMENT, opaque};
+use crate::workspace::{self, Workspace};
 
 /// Each step leads from one version of the schema to the next. What has been released never changes.
 const MIGRATIONS: [&str; 5] = [
@@ -59,7 +60,7 @@ pub struct Store {
     recovers: bool,
 }
 
-/// Who and what a conversation stays with.
+/// Who and what a conversation stays with. Only the user of a host can say that somebody else pays from now on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Party {
     pub payer: String,
@@ -81,6 +82,8 @@ pub struct Saved {
     pub title: String,
     pub updated: i64,
     pub revision: i64,
+    /// Where its last question works, if a host has said that.
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +114,8 @@ pub struct Run {
     pub key: i64,
     pub id: String,
     pub conversation: String,
+    /// Who pays for it. This never changes once it has begun, whoever pays for what comes later.
+    pub payer: String,
     pub submission: String,
     pub prompt: String,
     pub request: String,
@@ -286,7 +291,17 @@ fn damaged<E>(_: E) -> Refusal {
     "history_damaged"
 }
 
-const SAVED: &str = "key, id, payer, auth, provider, model, label, effort, title, updated, revision, traits";
+/// Who pays for a run. One that says nothing about it is for whoever pays for the conversation by now.
+macro_rules! pays {
+    () => {
+        "coalesce(CASE WHEN json_valid(work) THEN json_extract(work, '$.payer') END, conversation.payer)"
+    };
+}
+const PAYS: &str = pays!();
+/// Where the last question of a conversation was asked. One that has not begun says nothing.
+const SAVED: &str = "key, id, payer, auth, provider, model, label, effort, title, updated, revision, traits, \
+    (SELECT CASE WHEN json_valid(work) THEN json_extract(work, '$.workspace.project') END FROM run \
+    WHERE run.conversation = conversation.key AND work IS NOT NULL ORDER BY run.key DESC LIMIT 1)";
 
 fn saved(row: &Row<'_>) -> rusqlite::Result<Saved> {
     Ok(Saved {
@@ -305,15 +320,19 @@ fn saved(row: &Row<'_>) -> rusqlite::Result<Saved> {
         title: row.get(8)?,
         updated: row.get(9)?,
         revision: row.get(10)?,
+        project: row.get(12)?,
     })
 }
 
-const RUN: &str = "run.key, run.id, conversation.id, prompt, request, status, reason, code, persist, max_requests, \
-    max_time, seq, amendments, generation, payer, submission, deadline, cap, \
-    coalesce(CASE WHEN json_valid(work) THEN json_extract(work, '$.is_native') END, 0) FROM run JOIN conversation ON conversation.key = run.conversation";
+const RUN: &str = concat!(
+    "run.key, run.id, conversation.id, prompt, request, status, reason, code, persist, max_requests, \
+    max_time, seq, amendments, generation, ",
+    pays!(),
+    ", submission, deadline, cap, \
+    coalesce(CASE WHEN json_valid(work) THEN json_extract(work, '$.is_native') END, 0) FROM run JOIN conversation ON conversation.key = run.conversation"
+);
 
-/// A run and who pays for it.
-fn run(row: &Row<'_>) -> rusqlite::Result<(Run, String)> {
+fn run(row: &Row<'_>) -> rusqlite::Result<Run> {
     let status = match row.get_ref(5)?.as_str()? {
         "held" => Status::Held,
         "queued" => Status::Queued,
@@ -322,10 +341,11 @@ fn run(row: &Row<'_>) -> rusqlite::Result<(Run, String)> {
         _ => Status::Finished,
     };
     let time = row.get::<_, Option<i64>>(10)?.map(|time| Duration::from_millis(time.unsigned_abs()));
-    let run = Run {
+    Ok(Run {
         key: row.get(0)?,
         id: row.get(1)?,
         conversation: row.get(2)?,
+        payer: row.get(14)?,
         submission: row.get(15)?,
         prompt: row.get(3)?,
         request: row.get(4)?,
@@ -339,20 +359,19 @@ fn run(row: &Row<'_>) -> rusqlite::Result<(Run, String)> {
         amendments: row.get(12)?,
         deadline: row.get(16)?,
         generation: row.get(13)?,
-    };
-    Ok((run, row.get(14)?))
+    })
 }
 
 const ITEM: &str = "number, kind, call, body, kind = 'result' AND EXISTS (SELECT 1 FROM failure \
     WHERE failure.conversation = item.conversation AND failure.number = item.number) FROM item";
 
-fn item(row: &Row<'_>, tool: Option<Tool>) -> Result<(u64, Item), Refusal> {
+fn item(row: &Row<'_>, tools: &[Tool]) -> Result<(u64, Item), Refusal> {
     let number = row.get::<_, i64>(0).map_err(refusal)?.unsigned_abs();
     let body: String = row.get(3).map_err(refusal)?;
     let item = match row.get_ref(1).map_err(refusal)?.as_str().map_err(damaged)? {
         "user" => Item::User(body),
         "guidance" => Item::Guidance(body),
-        "offer" => Item::Offer(offered(&body, tool)?),
+        "offer" => Item::Offer(offered(&body, tools)?),
         "model" => Item::Model(serde_json::from_str::<Vec<Box<RawValue>>>(&body).map_err(damaged)?),
         _ => {
             let (call, failed) = (row.get(2).map_err(refusal)?, row.get(4).map_err(refusal)?);
@@ -482,54 +501,45 @@ impl Store {
         Ok((transaction, (self.wall)()))
     }
 
-    /// The newest conversations of this payer, or of everybody who has used this application. Reads no question and no
-    /// answer. `before` is the last one of the page before.
-    pub fn list(&self, payer: Option<&str>, before: Option<&str>, limit: u32) -> Result<Vec<Saved>, Refusal> {
+    /// The newest conversations with this provider, or with any. Returns no question and no answer. `before` is the
+    /// last one of the page before.
+    pub fn list(&self, provider: Option<&str>, before: Option<&str>, limit: u32) -> Result<Vec<Saved>, Refusal> {
         let sql = format!(
-            "SELECT {SAVED} FROM conversation WHERE (?1 IS NULL OR payer = ?1) AND (?2 IS NULL OR (updated, key) < \
+            "SELECT {SAVED} FROM conversation WHERE (?1 IS NULL OR provider = ?1) AND (?2 IS NULL OR (updated, key) < \
                 (SELECT updated, key FROM conversation WHERE id = ?2)) ORDER BY updated DESC, key DESC LIMIT ?3"
         );
         let list = self.db.prepare(&sql).and_then(|mut list| {
-            list.query_map(params![payer, before, limit], saved)?.collect::<rusqlite::Result<Vec<_>>>()
+            list.query_map(params![provider, before, limit], saved)?.collect::<rusqlite::Result<Vec<_>>>()
         });
         list.map_err(refusal)
     }
 
-    /// Finds a conversation. With another payer all it says is that it belongs to somebody else.
-    pub fn find(&self, id: &str, payer: &str) -> Result<Saved, Refusal> {
-        let found = self.any(id)?;
-        if found.party.payer == payer { Ok(found) } else { Err("payer_changed") }
-    }
-
-    /// Finds a conversation, whoever pays for it. Only for a person who may see and delete everything here.
-    pub fn any(&self, id: &str) -> Result<Saved, Refusal> {
+    /// Finds a conversation, whoever pays for it.
+    pub fn find(&self, id: &str) -> Result<Saved, Refusal> {
         let sql = format!("SELECT {SAVED} FROM conversation WHERE id = ?1");
         self.db.query_row(&sql, [id], saved).optional().map_err(refusal)?.ok_or("unknown_conversation")
     }
 
-    pub fn run(&self, id: &str, payer: &str) -> Result<Run, Refusal> {
-        self.one("run.id = ?1", id, payer)?.ok_or("unknown_run")
+    pub fn run(&self, id: &str) -> Result<Run, Refusal> {
+        self.one("run.id = ?1", id)?.ok_or("unknown_run")
     }
 
     /// The run that this submission has led to before, if it has.
-    pub fn submitted(&self, submission: &str, payer: &str) -> Result<Option<Run>, Refusal> {
-        self.one("submission = ?1", submission, payer)
+    pub fn submitted(&self, submission: &str) -> Result<Option<Run>, Refusal> {
+        self.one("submission = ?1", submission)
     }
 
-    fn one(&self, which: &str, value: &str, payer: &str) -> Result<Option<Run>, Refusal> {
-        let found = self.db.query_row(&format!("SELECT {RUN} WHERE {which}"), [value], run).optional();
-        match found.map_err(refusal)? {
-            Some((_, other)) if other != payer => Err("payer_changed"),
-            found => Ok(found.map(|(run, _)| run)),
-        }
+    fn one(&self, which: &str, value: &str) -> Result<Option<Run>, Refusal> {
+        self.db.query_row(&format!("SELECT {RUN} WHERE {which}"), [value], run).optional().map_err(refusal)
     }
 
     /// The runs of a conversation that have not ended, oldest first.
     pub fn unfinished(&self, conversation: &Saved) -> Result<Vec<Run>, Refusal> {
         let sql = format!("SELECT {RUN} WHERE run.conversation = ?1 AND status <> 'finished' ORDER BY run.key");
-        let list = self.db.prepare(&sql).and_then(|mut list| {
-            list.query_map([conversation.key], |row| Ok(run(row)?.0))?.collect::<rusqlite::Result<Vec<_>>>()
-        });
+        let list = self
+            .db
+            .prepare(&sql)
+            .and_then(|mut list| list.query_map([conversation.key], run)?.collect::<rusqlite::Result<Vec<_>>>());
         list.map_err(refusal)
     }
 
@@ -538,7 +548,7 @@ impl Store {
         let sql = format!(
             "SELECT {RUN} WHERE run.conversation = ?1 AND status NOT IN ('held', 'queued') ORDER BY run.key DESC LIMIT 1"
         );
-        let found = self.db.query_row(&sql, [conversation.key], |row| Ok(run(row)?.0)).optional();
+        let found = self.db.query_row(&sql, [conversation.key], run).optional();
         found.map_err(refusal)
     }
 
@@ -562,7 +572,12 @@ impl Store {
     ) -> Result<(Saved, Run, Owned), Refusal> {
         let (transaction, now) = self.write()?;
         let conversation = match place {
-            Place::In(saved) => saved.key,
+            Place::In(saved) => {
+                if let Some(payer) = &work.payer {
+                    hand_over(&transaction, saved.key, payer)?;
+                }
+                saved.key
+            }
             Place::New(party, id) => {
                 let Party { payer, auth, provider, model, label, traits } = party;
                 let traits = traits.as_ref().map(|traits| serde_json::to_string(traits).expect("plain data"));
@@ -576,7 +591,7 @@ impl Store {
         let (key, _) = insert(&transaction, conversation, question, Status::Queued, now)?;
         let owned = begin(&transaction, key, effort, history, work, now)?;
         let sql = format!("SELECT {RUN} WHERE run.key = ?1");
-        let (run, _) = transaction.query_row(&sql, [key], run).map_err(refusal)?;
+        let run = transaction.query_row(&sql, [key], run).map_err(refusal)?;
         let sql = format!("SELECT {SAVED} FROM conversation WHERE key = ?1");
         let saved = transaction.query_row(&sql, [conversation], saved).map_err(refusal)?;
         transaction.commit().map_err(refusal)?;
@@ -658,15 +673,13 @@ impl Store {
 
     /// What came of a command that was given before, and of which run it spoke. If the name stood for something else
     /// then, that is a conflict.
-    pub fn earlier(&self, id: &str, request: &str, payer: &str) -> Result<Option<(String, String)>, Refusal> {
-        let sql = "SELECT payer, command.request, run.id, outcome FROM command JOIN run ON run.key = run \
-            JOIN conversation ON conversation.key = conversation WHERE command.id = ?1";
-        let read = |row: &Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, (row.get(2)?, row.get(3)?)));
+    pub fn earlier(&self, id: &str, request: &str) -> Result<Option<(String, String)>, Refusal> {
+        let sql =
+            "SELECT command.request, run.id, outcome FROM command JOIN run ON run.key = run WHERE command.id = ?1";
+        let read = |row: &Row<'_>| Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?)));
         match self.db.query_row(sql, [id], read).optional().map_err(refusal)? {
-            None => Ok(None),
-            Some((other, ..)) if other != payer => Err("payer_changed"),
-            Some((_, other, _)) if other != request => Err("conflict"),
-            Some((_, _, found)) => Ok(Some(found)),
+            Some((other, _)) if other != request => Err("conflict"),
+            found => Ok(found.map(|(_, found)| found)),
         }
     }
 
@@ -756,10 +769,11 @@ impl Store {
         let sql = "UPDATE run SET status = 'held' WHERE conversation = ?1 AND status = 'queued'";
         transaction.execute(sql, [conversation.key]).map_err(refusal)?;
         if let Some(run) = left {
-            let sql = "SELECT stopping OR ?2, EXISTS (SELECT 1 FROM dispatch WHERE run = key AND state = 'sent') FROM run \
-                WHERE key = ?1";
-            let read = |row: &Row<'_>| Ok((row.get(0)?, row.get(1)?));
-            let (stopping, sent) = transaction.query_row(sql, params![run.key, is_stopped], read).map_err(refusal)?;
+            let sql = "SELECT stopping OR ?2, EXISTS (SELECT 1 FROM dispatch WHERE run = key AND state = 'sent'), \
+                json_extract(work, '$.begun') IS NOT NULL FROM run WHERE key = ?1";
+            let read = |row: &Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+            let (stopping, sent, is_acting) =
+                transaction.query_row(sql, params![run.key, is_stopped], read).map_err(refusal)?;
             let sql = "UPDATE dispatch SET state = 'unknown' WHERE run = ?1 AND state = 'sent'";
             transaction.execute(sql, [run.key]).map_err(refusal)?;
             match (stopping, sent) {
@@ -768,6 +782,7 @@ impl Store {
                     let code = Some("request_unresolved");
                     close(&transaction, run.key, conversation.key, Reason::Interrupted, code, now, recovers)?;
                 }
+                (false, false) if is_acting => pause(&transaction, run.key, "action_unresolved", recovers)?,
                 (false, false) => pause(&transaction, run.key, "interrupted", recovers)?,
             }
             let sql = "UPDATE run SET generation = generation + 1 WHERE key = ?1";
@@ -781,18 +796,43 @@ impl Store {
         Ok(ended.filter(|run| run.status == Status::Paused).cloned())
     }
 
+    /// Where a run works, whether something was added to its question that no request contains, and the tool that has
+    /// begun something there without a known end.
+    pub fn standing(&self, run: &Run) -> Result<(Option<Workspace>, bool, Option<String>), Refusal> {
+        let sql = "SELECT json_extract(work, '$.workspace'), \
+            EXISTS (SELECT 1 FROM amendment WHERE run = key AND dispatch IS NULL), \
+            json_extract(work, '$.begun.name') FROM run WHERE key = ?1";
+        let read = |row: &Row<'_>| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?, row.get(2)?));
+        let (workspace, is_amended, begun) = self.db.query_row(sql, [run.key], read).map_err(refusal)?;
+        let workspace = workspace.map(|workspace| serde_json::from_str(&workspace)).transpose().map_err(damaged)?;
+        Ok((workspace, is_amended, begun))
+    }
+
+    /// Where the model has worked for the last question of a conversation that has begun, or for the last one in this
+    /// project, and what it has read there. Nobody looks for that forever.
+    pub fn workspace(&self, conversation: &Saved, project: Option<&str>) -> Result<Option<Workspace>, Refusal> {
+        let sql = "SELECT json_extract(work, '$.workspace') FROM \
+            (SELECT key, work FROM run WHERE conversation = ?1 AND json_valid(work) ORDER BY key DESC LIMIT ?2) \
+            WHERE json_extract(work, '$.workspace') IS NOT NULL \
+            AND (?3 IS NULL OR json_extract(work, '$.workspace.project') = ?3) ORDER BY key DESC LIMIT 1";
+        let among = if project.is_some() { 100 } else { 1 };
+        let parameters = params![conversation.key, among, project];
+        let found = self.db.query_row(sql, parameters, |row| row.get::<_, String>(0)).optional();
+        found.map_err(refusal)?.map(|workspace| serde_json::from_str(&workspace)).transpose().map_err(damaged)
+    }
+
     /// Lets a paused run go on from where it was. Its time has gone on all the while. It can get more than it could use
     /// before, but only somebody who has been asked says how much.
     pub fn extend(
         &mut self,
         run: &Run,
         conversation: &Saved,
-        tool: Option<Tool>,
+        tools: impl IntoIterator<Item = Tool>,
         effort: Option<&str>,
         receipt: Option<&Receipt>,
         more: &More,
     ) -> Result<Reopened, Refusal> {
-        let history = self.history(conversation, tool)?;
+        let history = self.history(conversation, tools)?;
         let (transaction, now) = self.write()?;
         let sql = "UPDATE run SET status = 'active', stopping = 0, reason = NULL, code = NULL, detail = NULL, \
             generation = generation + 1, seen = max(seen, ?3) WHERE key = ?1 AND generation = ?2 AND status = 'paused'";
@@ -870,7 +910,7 @@ impl Store {
         let mut rows = list.query(values).map_err(refusal)?;
         let mut text = String::new();
         while let Some(row) = rows.next().map_err(refusal)? {
-            let words = context::words(&item(row, None)?.1);
+            let words = context::words(&item(row, &[])?.1);
             if !words.is_empty() {
                 text += if text.is_empty() { "" } else { "\n\n" };
                 text += &words;
@@ -907,7 +947,12 @@ impl Store {
 
     /// Everything that the provider has to see, in order: the end of the history from where the window begins. If that is
     /// too much, its beginning is missing. Browsing never needs this.
-    pub fn history(&self, conversation: &Saved, tool: Option<Tool>) -> Result<Conversation, Refusal> {
+    pub fn history(
+        &self,
+        conversation: &Saved,
+        tools: impl IntoIterator<Item = Tool>,
+    ) -> Result<Conversation, Refusal> {
+        let tools: Vec<_> = tools.into_iter().collect();
         let (last, frame, mood) = standing(&self.db, conversation.key)?;
         let sql = format!("SELECT {ITEM} WHERE conversation = ?1 AND number BETWEEN ?2 AND ?3 ORDER BY number DESC");
         let mut list = self.db.prepare(&sql).map_err(refusal)?;
@@ -918,7 +963,7 @@ impl Store {
             if bytes > HISTORY_BYTES {
                 break;
             }
-            items.push(item(row, tool)?.1);
+            items.push(item(row, &tools)?.1);
         }
         items.reverse();
         Ok(Conversation::from(last - items.len() as u64, items, mood, frame))
@@ -935,17 +980,19 @@ impl Store {
         let mut rows = list.query(params![owned.run, first as i64, last as i64]).map_err(refusal)?;
         let mut items = Vec::new();
         while let Some(row) = rows.next().map_err(refusal)? {
-            items.push(item(row, None)?);
+            items.push(item(row, &[])?);
         }
         Ok(items)
     }
 
     /// Where a run belongs, and who pays for it.
     pub fn origin(&self, owned: &Owned) -> Option<Origin> {
-        let sql = "SELECT conversation.id, run.id, payer FROM run JOIN conversation ON conversation.key = conversation \
-            WHERE run.key = ?1";
+        let sql = format!(
+            "SELECT conversation.id, run.id, {PAYS} FROM run JOIN conversation ON conversation.key = run.conversation \
+                WHERE run.key = ?1"
+        );
         let read = |row: &Row<'_>| Ok(Origin { conversation: row.get(0)?, run: row.get(1)?, payer: row.get(2)? });
-        self.db.query_row(sql, [owned.run], read).ok()
+        self.db.query_row(&sql, [owned.run], read).ok()
     }
 
     /// The events of a run after this one, up to about this many bytes. The first event says what was asked.
@@ -1000,8 +1047,34 @@ impl Store {
 
     /// What a conversation has used, or only one of its runs.
     pub fn spent(&self, conversation: &Saved, run: Option<&Run>) -> Result<Spent, Refusal> {
-        let which = "conversation = ?1 AND (?2 IS NULL OR key = ?2)";
-        let key = run.map(|run| run.key);
+        self.used(conversation, run.map(|run| run.key), None)
+    }
+
+    /// The same for everybody who has paid for a part of it, in the order in which they did. A question that was stopped
+    /// before it began has cost nobody anything.
+    pub fn shares(&self, conversation: &Saved) -> Result<Vec<(String, Spent)>, Refusal> {
+        let sql = format!(
+            "SELECT {PAYS} AS pays FROM run JOIN conversation ON conversation.key = run.conversation \
+                WHERE conversation.key = ?1 AND work IS NOT NULL AND status NOT IN ('held', 'queued') \
+                GROUP BY pays ORDER BY min(run.key)"
+        );
+        let payers = self.db.prepare(&sql).and_then(|mut list| {
+            list.query_map([conversation.key], |row| row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()
+        });
+        let payers = payers.map_err(refusal)?;
+        let is_shared = payers.len() > 1;
+        let share = |payer: String| {
+            let spent = self.used(conversation, None, Some(&*payer).filter(|_| is_shared))?;
+            Ok((payer, spent))
+        };
+        payers.into_iter().map(share).collect()
+    }
+
+    fn used(&self, conversation: &Saved, key: Option<i64>, payer: Option<&str>) -> Result<Spent, Refusal> {
+        let which = format!(
+            "run.conversation = ?1 AND (?2 IS NULL OR run.key = ?2) AND (?3 IS NULL OR work IS NOT NULL AND ?3 = \
+                (SELECT {PAYS} FROM conversation WHERE conversation.key = run.conversation))"
+        );
         let whole = |row: &Row<'_>, index| row.get::<_, f64>(index).map(|sum| sum as i64);
         let sql = format!(
             "SELECT count(*), total(attempts), total(checks), total(active), CASE count(*) WHEN 1 THEN max(cap) END FROM run \
@@ -1013,7 +1086,7 @@ impl Store {
             (spent.checks, spent.active) = (whole(row, 2)?, whole(row, 3)?);
             row.get::<_, Option<i64>>(4)
         };
-        let cap = self.db.query_row(&sql, params![conversation.key, key], read).map_err(refusal)?;
+        let cap = self.db.query_row(&sql, params![conversation.key, key, payer], read).map_err(refusal)?;
         let sql = format!(
             "SELECT count(*), total(input), total(cached), total(output), total(reasoning), \
                 total(state IN ('sent', 'unknown')), \
@@ -1036,7 +1109,7 @@ impl Store {
             (spent.unpriced, spent.is_priced) = (whole(row, 13)?, row.get(14)?);
             Ok(())
         };
-        self.db.query_row(&sql, params![conversation.key, key], read).map_err(refusal)?;
+        self.db.query_row(&sql, params![conversation.key, key, payer], read).map_err(refusal)?;
         spent.overrun = cap.map_or(0, |cap| (spent.cost - cap).max(0));
         Ok(spent)
     }
@@ -1053,11 +1126,13 @@ impl Store {
         if is_open.map_err(refusal)? {
             return Err("run_open");
         }
-        let sql = "INSERT INTO remnant (submission, number, payer, sent, reserved) \
-            SELECT submission, number, payer, sent, reserved FROM dispatch \
+        let sql = format!(
+            "INSERT INTO remnant (submission, number, payer, sent, reserved) \
+            SELECT submission, number, {PAYS}, sent, reserved FROM dispatch \
             JOIN run ON run.key = dispatch.run JOIN conversation ON conversation.key = run.conversation \
-            WHERE conversation.key = ?1 AND (state IN ('sent', 'unknown') OR cost IS NULL AND reserved IS NOT NULL)";
-        let left = transaction.execute(sql, [conversation.key]).map_err(refusal)?;
+            WHERE conversation.key = ?1 AND (state IN ('sent', 'unknown') OR cost IS NULL AND reserved IS NOT NULL)"
+        );
+        let left = transaction.execute(&sql, [conversation.key]).map_err(refusal)?;
         if left > 0 && !insist {
             return Err("request_unresolved");
         }
@@ -1146,6 +1221,17 @@ fn insert(
         params![id, conversation, submission, request, prompt, status, persist, requests, time, now, limits.cost];
     db.execute(sql, values).map_err(refusal)?;
     Ok((db.last_insert_rowid(), id))
+}
+
+/// From here on somebody else pays for a conversation. Whatever has happened so far stays with whoever paid until now,
+/// also for a version of Lemma that only knows one payer.
+fn hand_over(db: &Connection, conversation: i64, payer: &str) -> Result<(), Refusal> {
+    let sql = "UPDATE run SET work = json_set(work, '$.payer', conversation.payer) FROM conversation \
+        WHERE run.conversation = ?1 AND conversation.key = ?1 AND conversation.payer <> ?2 \
+        AND json_valid(work) AND json_extract(work, '$.payer') IS NULL";
+    db.execute(sql, params![conversation, payer]).map_err(refusal)?;
+    let sql = "UPDATE conversation SET payer = ?2 WHERE key = ?1 AND payer <> ?2";
+    db.execute(sql, params![conversation, payer]).map(drop).map_err(refusal)
 }
 
 fn begin(
@@ -1458,12 +1544,13 @@ fn close(
     let read = |row: &Row<'_>| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?));
     let (work, persist) = db.query_row("SELECT work, persist FROM run WHERE key = ?1", [run], read).map_err(refusal)?;
     let mut event = json!({"event": "finished", "reason": word(reason)});
-    if let Some(code) = code {
-        event["code"] = code.into();
-    }
+    let mut code = code;
     // A question that never began has left no trace in the history.
     if let Some(work) = work {
         let mut work: Work = serde_json::from_str(&work).map_err(damaged)?;
+        // Nobody will find out any more whether that has happened.
+        code = code.or(work.is_acting().then_some("action_unresolved"));
+        work.doubt();
         let (last, frame, mood) = standing(db, conversation)?;
         let mut history = Conversation::from(last, Vec::new(), mood, frame);
         work.abandon(&mut history);
@@ -1471,8 +1558,9 @@ fn close(
         work.leave(&mut history, &amendments, persist);
         append(db, conversation, history.unkept())?;
         touch(db, conversation, history.mood, Some(&history.frame), now)?;
-        let events: Vec<_> =
+        let mut events: Vec<_> =
             amendments.iter().map(|text| json!({"event": "amended", "text": text}).to_string()).collect();
+        events.extend(work.workspace.as_ref().and_then(|workspace| workspace.get().findings()));
         publish(db, run, &events)?;
         let unaddressed = work.unaddressed(&history).len();
         if unaddressed > 0 {
@@ -1489,19 +1577,29 @@ fn close(
         let sql = "UPDATE run SET work = ?2, amendments = ?3 WHERE key = ?1";
         db.execute(sql, params![run, written, work.amendments]).map_err(refusal)?;
     }
+    if let Some(code) = code {
+        event["code"] = code.into();
+    }
     finish(db, run, &End { status: Status::Finished, reason: word(reason), code, detail: None, evidence: None })?;
     publish(db, run, &[event.to_string()]).map(drop)
 }
 
 /// A tool as it was offered then. The same words have to go to the provider again, even if Lemma describes it otherwise
 /// by now.
-fn offered(body: &str, tool: Option<Tool>) -> Result<Tool, Refusal> {
+fn offered(body: &str, tools: &[Tool]) -> Result<Tool, Refusal> {
     let [name, about, schema]: [String; 3] = serde_json::from_str(body).map_err(damaged)?;
-    let known = [Some(REPORT), Some(NOTE), Some(RECALL), tool].into_iter().flatten();
-    let same = known.into_iter().find(|tool| (tool.name, tool.about, tool.schema) == (&*name, &*about, &*schema));
-    // There are a handful of tools, so what an earlier version called them may stay in memory.
+    // There are a handful of tools, so what an earlier version called them may stay in memory, once.
+    static EARLIER: Mutex<Vec<Tool>> = Mutex::new(Vec::new());
+    let mut earlier = lock(&EARLIER);
+    let known = [REPORT, NOTE, RECALL].into_iter().chain(tools.iter().copied()).chain(workspace::known());
+    let is_same = |tool: &Tool| (tool.name, tool.about, tool.schema) == (&*name, &*about, &*schema);
+    if let Some(tool) = known.chain(earlier.iter().copied()).find(is_same) {
+        return Ok(tool);
+    }
     let keep = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-    Ok(same.unwrap_or_else(|| Tool { name: keep(name), about: keep(about), schema: keep(schema) }))
+    let tool = Tool { name: keep(name), about: keep(about), schema: keep(schema) };
+    earlier.push(tool);
+    Ok(tool)
 }
 
 /// The first event of a run. The question itself is kept with the run.

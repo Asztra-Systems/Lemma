@@ -1,7 +1,13 @@
 # The line protocol
 
 `lemma serve --stdio --profile NAME` lets a host program talk to Lemma. Both sides write one JSON object per line in
-UTF-8. Standard output carries nothing else. This describes version 1. It may still change before a first release.
+UTF-8. Standard output carries nothing else. This describes version 1. Until a first release it may still change, but
+what a host has not asked for never changes for it: everything newer has a capability or a field of its own.
+In this page `→` marks what the host writes and `←` what Lemma writes. Neither is part of a line.
+
+A host starts the program itself, by its full path, and talks to it through the two pipes. There is no network port and
+no service to install. `NAME` is up to the host: 1 to 64 lowercase letters, digits and `-`. The first line of a session
+is [`hello`](#commands-and-replies). What a host is responsible for is [at the end](#what-a-host-has-to-do).
 
 A host pays with the API key saved for its own profile. It never gets the key or the ChatGPT plan of the person who uses
 `lemma` in a terminal, and it cannot see their conversations or those of another profile.
@@ -10,10 +16,37 @@ A host pays with the API key saved for its own profile. It never gets the key or
 key for each. The choice holds for the whole process, and nothing a host sends can change it. If one of the two has no
 key, Lemma never uses the other instead. A host that has said `--provider` finds its choice as `provider` in `ready`.
 
+## The key of a host
+
+```text
+lemma key set    --profile NAME --provider openai|anthropic [--stdin] [--workspace ID]
+lemma key status --profile NAME --provider openai|anthropic
+lemma key remove --profile NAME --provider openai|anthropic
+```
+
+`set` asks for the key in the console and does not show it. With `--stdin` it reads the key from standard input instead,
+so the settings of a host can write it into the pipe of this process. A key is never an argument, and nothing in the
+line protocol contains one. `set` also replaces a key. `--workspace` is for a key of Anthropic that needs to know where
+it pays. Without it such a key leads to `workspace_required` at the first question. The status is 0 if that worked or
+there is a key, 1 if there is none, and 2 if something is wrong. No key is ever shown or tried out, so a wrong one is
+only noticed with the first question.
+
+A host that uses `--stdin` closes the pipe after the key. What is saved is protected for the user of this computer and
+lies in `host-NAME\PROVIDER.secret`, next to the [conversations](#where-it-is). So a host that sets `LEMMA_HOME` has to
+set it for `lemma key` as well, and whoever deletes that folder deletes the key. A profile keeps hosts apart that keep
+to their own. It is no protection from another program of the same user. Lemma does not look for keys anywhere else: not
+in the environment, not in another profile, and not at the key of the terminal.
+
+A run that is active when its key is replaced or removed ends its current request. The next one does not leave, and
+`stop`, `pause` and a `set_permission` that allows no more still work. What happens to its conversation is
+[below](#another-key).
+
 ## Commands and replies
 
 Every command has `v` (always 1), `op` and `id`, a name of 1 to 128 bytes that the host chooses. The reply repeats the
-`id`. Commands with fields that do not belong to them are refused. A line can have up to 1 MiB.
+`id`. With saved conversations it counts for the whole profile and for good, so a host takes a new random one for each
+command and not the short ones of these examples. Commands with fields that do not belong to them are refused. Only
+`hello` and `shutdown` ignore them. A line can have up to 1 MiB.
 
 ```text
 → {"v":1,"op":"hello","id":"h1"}
@@ -24,16 +57,24 @@ Every command has `v` (always 1), `op` and `id`, a name of 1 to 128 bytes that t
 ← {"v":1,"event":"finished","run":"r1","seq":3,"reason":"answered"}
 ```
 
-This is the simple form. Nothing is saved, and everything ends with the session. A host that wants saved conversations
-says so in `hello`:
+This is the simple form. Nothing is saved, and everything ends with the session. It has `start` with `prompt`,
+`persist`?, `auth`? and `limits`?, and `stop` with `run`, and one run at a time. Every question stands for itself. A
+host that wants saved conversations says so in `hello`:
 
 ```text
 → {"v":1,"op":"hello","id":"h1","capabilities":["durable","attach","history","usage"]}
 ← {"v":1,"event":"ready","id":"h1","demo":false,"durable":true,"auth_methods":["api_key"],"capabilities":["start","stop","shutdown","durable","attach","history","usage","control","cost_limit"]}
 ```
 
+`durable` alone brings `attach`, `history`, `usage`, `control` (`pause`, `steer` and the like) and `cost_limit` with it.
 Such a host can add `recovery`. Then a run that a failure or a limit would have ended waits instead, see
 [below](#going-on-after-a-failure). `ready` repeats it among the capabilities. Without it everything stays as it was.
+
+`ready` lists what holds in this session. Names that Lemma does not know are left out there and do no harm. So is what
+lacks something that it needs, such as `edits` without `workspace`. What a host cannot do without, it says in `requires`
+in the same way. If anything of that is missing, the answer is `unsupported_capability`, the session is not open, and
+the host can say `hello` again with less. This is about what Lemma can do, not about whether the file with the
+conversations can be opened right now. Any other `v` than 1 is `unsupported_version`.
 
 If conversations cannot be saved, `ready` says `"durable":false` and gives the reason in `code`. Lemma then refuses
 everything but `shutdown` with the same code. It never goes on without saving when a host has asked for that.
@@ -42,30 +83,48 @@ The rest of this page is about saved conversations.
 
 | Command | Fields | Reply |
 | --- | --- | --- |
-| `start` | `prompt`, `conversation`?, `persist`?, `limits`?, `auth`? | `accepted` with `run`, `conversation` |
-| `queue` | `conversation`, `prompt`, `persist`?, `limits`? | `ack`: `queued` or `held` |
+| `start` | `prompt`, `conversation`?, `persist`?, `limits`?, `auth`? (`api_key`), `model`?, `effort`?, `workspace`?, `payer`? | `accepted` with `run`, `conversation` |
+| `queue` | `conversation`, `prompt`, `persist`?, `limits`? | `ack` with `run`: `queued` or `held` |
 | `list` | `before`? (a conversation), `limit`? (1–200, usually 50) | `list`, the latest first |
 | `history` | `conversation`, `before`? (`{run, seq}`), `limit`? (1–500, usually 100) | `history`, one page |
 | `attach` | `run`, `after_seq`? (usually 0) | `attached`, then the events after that one |
 | `status` | `run` | `run` |
 | `usage` | `conversation` or `run` | `usage` |
 | `stop` | `run` | `ack`: `stopping` or `finished` |
-| `pause` | `run` | `ack`: `pausing` |
-| `resume` | `run`, with `recovery` also `limits`? | `ack`: `active` |
+| `pause` | `run` | `ack`: `pausing`, or the state of the run if nobody works on it |
+| `resume` | `run`, with `recovery` also `limits`?, `workspace`? | `ack`: `active` |
 | `provisional` | `run`, only with `recovery` | `provisional` |
 | `steer` | `run`, `prompt` | `ack`: `amended` |
 | `set_persist` | `run`, `on` | `ack` with the state of the run |
 | `presence` | `present` | `ack`: `present` or `absent` |
 | `allow_background` | `run`, `seconds` (1–86400) | `ack`: `allowed` |
 | `revoke_background` | `run` | `ack`: `revoked` |
+| `models` | only with `models` | `models` |
+| `approve`, `reject` | `run`, `approval`, `trusted`? | `ack`: `active` |
+| `set_permission` | `run`, `permission`, `trusted`? | `ack`: `active` |
+| `result` | `run`, `operation`, `outcome`, `code`?, `result`? | `ack`: `received` |
 | `shutdown` | | `ack`: `closing` |
 
-A field that is `null` counts as left out.
+A field that is `null` counts as left out. These are the replies that have more in them:
 
-A command for a run that is over changes nothing. Its `ack` says `finished` and why.
+- `list` has `conversations` and `more`, which says whether there are older ones. Each has `id`, `title`, `model`,
+  `updated`, `revision` (a number that grows with every change), the `payer` of its last question and the `project` of
+  that, if it had one. The `payer` next to `conversations` is the key that is there now. It is missing if there is none.
+- `history` has `events`, the oldest first, `more`, and `open` with the `run`, `state` and `code` of what is not over.
+  The events in there have no `v`. The page before this one is `before` the first event of it. A page can be shorter
+  than `limit`, so only `more` says whether there is another one.
+- `run` has `conversation`, `state`, `reason`?, `code`?, `seq`, `prompt`, `persist`, `limits`, `amendments` (how often
+  the user has added something), `deadline`?, `background_until`? and `payer`.
+- `attached` has `conversation`, `state` and the `seq` of the last event so far.
+- `models` has `models` with `model`, `name`, `efforts` and `persist`. `usage` is [explained below](#usage).
+
+A command for a run that is over changes nothing. Its `ack` says `finished` and why. `steer` and `set_permission` are
+refused then. No command deletes a conversation.
+
+A question from `queue` begins by itself, and its events come without `attach`. The first one is `accepted`.
 
 `limits` is `{"requests": N, "seconds": N, "dollars": "0.50"}`, all of them optional. Without them a run gets 24
-requests, and with `persist` also 15 minutes. All times are milliseconds since 1970.
+requests, and with `persist` also 15 minutes. `seconds` is a length, and every other time is in milliseconds since 1970.
 
 `dollars` is text with up to four decimal places. Before each request Lemma adds up what the run has cost, what requests
 without a known cost could have cost, and the most that this one could. If that is more than the limit, the request does
@@ -135,8 +194,9 @@ another attempt has added nothing new. None of these says that an answer is righ
   how much. Without `persist` an ordinary answer covers what was added. What earlier runs left open is not counted.
 - After a process has ended unexpectedly, `attempt`, `amended`, `condensed` and `withheld` can come once more for the
   same thing.
-- With `recovery`, `paused` and `finished` have `provisional` if there is work but no answer, and `paused` has the
-  `reason` that would have ended the run. `resumed` has the new `limits` if `resume` has added to them.
+- With `recovery`, `paused` and `finished` have `provisional` if there is work but no answer. `paused` has the `reason`
+  that would have ended the run, if there was one, and no `requests`, `checks` and `attempts` after a process has ended
+  unexpectedly. `resumed` has the new `limits` if `resume` has added to them.
 - With a limit in dollars, `paused` and `finished` also have `dollars`: what the run has cost or may still have cost.
   It is missing if nobody can say that.
 - There can be more kinds of events later. A host skips those that it does not know.
@@ -148,8 +208,9 @@ seen anything that a later process does not know. The session that starts or res
 `attach`. The `accepted` reply to `start` stands for event 1.
 
 `attach` sends everything after `after_seq` and then goes on live, also while another process works on the run. A cursor
-beyond the last event is refused with `invalid_cursor`. After `paused`, more follows only once the run is resumed or
-stopped. If the key of the profile changes, an `error` with the `id` of the `attach` ends the events.
+beyond the last event is refused with `invalid_cursor`. After `paused`, more follows only once this session resumes or
+stops the run. If another session does that, a new `attach` brings it. That needs no key, and it goes on if the key of
+the profile changes.
 
 Replies can overtake events, except for `attached`: every event of that run after it belongs to this `attach`.
 
@@ -158,21 +219,22 @@ An error is `{"v":1,"event":"error","id":…,"code":…,"retryable":…}`.
 ## Coming back
 
 Send a command again with the same `id` if its reply was lost, also from a new process. A repeated `start` returns the
-run that it led to, with its `state`, and sends nothing. A repeated `stop`, `pause`, `resume`, `steer`, `set_persist` or
-`allow_background` returns the first reply. The same `id` with anything else in it is a `conflict`. The same prompt
-under a new `id` is a new question.
+run that it led to, with its `state`, and sends nothing. A repeated `stop`, `pause`, `resume`, `steer`, `set_persist`,
+`allow_background`, `approve`, `reject` or `set_permission` returns the first reply. That says what was true then, and
+it brings no events and makes nothing go on. `status` says what is true now, and `attach` brings the events. The same
+`id` with anything else in it is a `conflict`. The same prompt under a new `id` is a new question.
 
 If a process ends in the middle of a run, the next one that looks at it finds one of two states:
 
-- `paused` with `interrupted`: nothing was on its way. `resume` goes on from there, and finished checks are not
-  repeated.
-- `finished` with `interrupted` and `request_unresolved`: a request may have reached the provider, and nobody knows what
-  became of it. Lemma never sends it again. It counts as one unresolved request. The provider may have declined to work
-  on this, so nothing goes on with the run, with or without `recovery`. `provisional` still has its work. After an
-  orderly `shutdown` during a request, Lemma knows that it has cut the reply itself. Then the run is `paused` with the
-  same reason and code if the host has `recovery`.
+- `paused` with the code `interrupted`, or `action_unresolved` if a change had begun: no request was on its way.
+  `resume` goes on from there, and finished checks are not repeated.
+- `finished` with the reason `interrupted` and the code `request_unresolved`: a request may have reached the provider,
+  and nobody knows what became of it. Lemma never sends it again. It counts as one unresolved request. The provider may
+  have declined to work on this, so nothing goes on with the run, with or without `recovery`. `provisional` still has
+  its work. After an orderly `shutdown` during a request, Lemma knows that it has cut the reply itself. Then the run is
+  `paused` with the same reason and code if the host has `recovery`.
 
-Looking at conversations, repeating a command and attaching never send a request.
+Looking at conversations, repeating a command and attaching never send a request. None of that needs a key.
 
 A run that ends with `interrupted` and one of the codes `connection_silent`, `stream_ended` or `connection_lost` had a
 request on its way. It may have cost something, and Lemma never sends it again.
@@ -206,16 +268,432 @@ leaves. What happens to that request does not change it.
   run without such a limit answers with `no_such_limit`. While a run is not paused, the code is `not_paused`, and
   nothing is added. The same `id` never adds twice.
 - **Something else.** A run that waits blocks a new `start` with `run_open`. `stop` ends it. Its work can still be read.
-- **Who pays.** Only the key that the run began with can go on with it. Any other gets `payer_changed`.
+- **Who pays.** Only the key that the run began with can go on with it. Any other gets `payer_changed`, see
+  [below](#another-key).
 
 If a host without `recovery` works on the same profile, its rules hold for the runs that it finds or resumes.
+
+## Another key
+
+Who may read a conversation, who has paid for it and who pays next are three things.
+
+- **Reading** belongs to the profile. `list`, `history`, `attach`, `status`, `usage` and `provisional` show everything
+  that was asked in this profile with this provider, whichever key has paid, and without any key as well. No other
+  profile and no other program sees it. Lemma does not know who sits in front of the host and which of its projects they
+  may open. `list` names the `project` of each conversation, and the host shows only what this user may see.
+- **What was paid** stays with the key that has paid, for good. That includes requests without a known end and what is
+  set aside for them.
+- **What comes next** is never paid by a key that nobody has agreed to.
+
+Each saved key has a `payer`, a random name that says nothing about the key or its owner. To save a key that is there
+already changes nothing. Every other key gets a new name, even if it is of the same account or was there before. The
+same holds for the same key with another `--workspace`, or without one.
+
+```text
+→ {"v":1,"op":"start","id":"n2","prompt":"And t^3?","conversation":"c1"}
+← {"v":1,"event":"error","id":"n2","code":"payer_changed","retryable":false}
+→ {"v":1,"op":"list","id":"n3"}
+← {"v":1,"event":"list","id":"n3","payer":"k2","conversations":[{"id":"c1","title":"What is t^2 modulo t^2?","model":"gpt-6.2-sol","updated":1790000000000,"revision":3,"payer":"k1"}],"more":false}
+→ {"v":1,"op":"start","id":"n4","prompt":"And t^3?","conversation":"c1","payer":"k2"}
+← {"v":1,"event":"accepted","id":"n4","run":"r2","conversation":"c1","seq":1,"auth":"api_key"}
+```
+
+- A `start` in a conversation whose last question another key has paid is refused with `payer_changed`. So is `resume`,
+  `approve`, `reject`, `steer`, `set_persist`, `allow_background` and `queue`. `stop`, `pause`, `revoke_background` and
+  a lower permission always work.
+- To go on, the host asks the user and names the key that they have agreed to as `payer` in `start`. **The question has
+  to say two things:** the new key pays from here on, and its account gets to see what was said in this conversation so
+  far, including passages of documents. If the key that is there is not the one they were asked about, nothing is sent,
+  and the code is `payer_changed` again.
+- That begins a new question in the same conversation. The model gets a record of what was said, in words, with long
+  passages shortened, and can look up the rest of them. What the provider has sealed for the earlier account, such as
+  its reasoning, stays out. After that, `start` needs no `payer`.
+- A question that is not over belongs to the key that it began with. Nobody else can go on with it, approve anything
+  in it or take it over. It blocks a new one with `run_open` until `stop` ends it. Its work can still be read.
+- With `payer`, a `start` without a conversation is also refused if another key is there by now.
+
+A provider is no key: a conversation with models of OpenAI goes on only with those. In a process with the other
+provider it is not in the `list`, and the code is `payer_changed`.
+
+## Which model answers
+
+This is for hosts that have asked for `models` besides `recovery`. `models` lists what Lemma knows about the models of
+this provider, with the `efforts` that each accepts and whether it can work with `persist`. It sends no request, so it
+cannot say whether the key may use them.
+
+`start` takes one of them as `model` and an `effort`. Without them, Lemma and the provider choose. A conversation keeps
+its model, and to name another one for it is `model_changed`. It also keeps its effort until a question names another
+one. What Lemma does not know is `model_unsupported` or `effort_unsupported`. Nothing is ever put in the place of what a
+host has asked for.
+
+## Working in a project
+
+A host can let the model work in what is open there. Lemma decides what the model may ask for and when. The host knows
+its documents, checks every request again, and is the only one that touches them. Lemma opens none of its files.
+
+All of this takes `durable`, `recovery` and `workspace`. Everything else is up to the host:
+
+| Capability | What the host does then |
+| --- | --- |
+| `workspace` | `list_documents`, `read_document` |
+| `selection` | `read_selection` |
+| `changes` | `read_changes` |
+| `approvals` | It asks the user, for the permission `ask` |
+| `edits` | `edit_document` |
+| `builds` | `build_document`, `read_build` |
+| `lean` | `read_lean` |
+| `notebooks`, `notebook_edits` | `read_notebook`, `edit_notebook` |
+| `artifacts` | `read_artifact` |
+
+Four things have to come together before anything happens, and none stands for another: the host **can** do it
+(`capabilities`), the user **trusts** the project (`trusted`), the user **allows** it (`permission`), and the host finds
+right before it acts that all of this **still holds** for exactly this document. To offer something gives nobody
+permission to use it.
+
+A question offers the model only tools that the host has and the user allows. What an earlier question or an earlier
+permission has offered stays in what the provider gets until Lemma sums the conversation up, because nothing in there
+changes afterwards. If the model asks for something that is not there or not allowed, Lemma turns that down, and
+the host gets no request.
+
+This version cannot run code from a notebook, whatever a host offers.
+
+### Where, and what is allowed
+
+```text
+→ {"v":1,"op":"start","id":"n1","prompt":"Correct the formula.","workspace":{"project":"p-synthetic","permission":"ask","trusted":true}}
+← {"v":1,"event":"accepted","id":"n1","run":"r1","conversation":"c1","seq":1,"auth":"api_key"}
+```
+
+`project` is a name of up to 200 bytes that the host gives to what the user has open. Every request repeats it. The
+names of documents, notebooks, cells, builds and artifacts come from the host as well. They are no paths, and the host
+accepts only those that it has given out for this project.
+
+| Permission | Reading | Building | Changing |
+| --- | --- | --- | --- |
+| `auto` | yes | yes | yes |
+| `ask` | yes | yes | once somebody has agreed |
+| `read_only` | yes | no | no |
+
+`trusted` says that the user has decided to trust this project. It is a decision of the user and never a guess of the
+host: whoever has not been asked, or has not answered, does not trust it. It stands in the `workspace` of `start` and
+`resume`, and in `set_permission`, `approve` and `reject`, and is true only for the command that says it. Without
+`permission`, a trusted project gets `auto` and every other one `read_only`. `auto` or `ask` without `"trusted":true` is
+refused with `trust_required`, and nothing begins. `ask` is for users who choose it.
+
+`read_only` means that nothing of the user's changes and nothing runs, neither directly nor by way of a build, a
+notebook or Lean. The host may go on keeping its own books, such as an index or what it has shown.
+
+A question without `workspace` gets no tools of the host. A question from `queue` has the project and the permission of
+the one before it.
+
+`set_permission` changes the permission of an active run at once: after its `ack`, no request arrives that is not
+allowed any more. To allow more, it needs `"trusted":true` and the key that pays for the run. If a request has arrived
+before that and is still open, Lemma sends `withdraw` for it, and the host says how it ended:
+
+```text
+→ {"v":1,"op":"set_permission","id":"n4","run":"r1","permission":"read_only"}
+← {"v":1,"event":"withdraw","run":"r1","operation":"r1.1"}
+← {"v":1,"event":"ack","id":"n4","run":"r1","state":"active"}
+→ {"v":1,"op":"result","id":"n5","run":"r1","operation":"r1.1","outcome":"refused","code":"cancelled"}
+← {"v":1,"event":"ack","id":"n5","run":"r1","state":"received"}
+← {"v":1,"event":"tool","run":"r1","seq":3,"tool":"edit_document","operation":"r1.1","outcome":"cancelled"}
+```
+
+The same `withdraw` comes after `stop` and at the end of the time. After the `ack` of `pause` and `steer`, no request
+arrives that changes something, and what has arrived by then comes to its end. A `reconcile` is a question and is never
+withdrawn. The permission is not saved: `resume` has to say `workspace` again, with the same project. If a
+`set_permission` comes a second time to a later process, it only counts if it allows less. If Lemma cannot save one, the
+`error` says so, but it counts for this run all the same.
+
+What the model has read of a project also counts for later questions of the same conversation, in any process, because
+the model still sees it. Lemma asks what has changed since then. A host that cannot tell any more says `"reset":true`.
+If a later question is about another project or none, nobody asks, and the model reads once that nobody here can tell.
+
+### Requests
+
+```text
+← {"v":1,"event":"request","run":"r1","operation":"q1","tool":"read_document","project":"p-synthetic","arguments":{"document":"main.tex","start":0},"most_bytes":32768}
+→ {"v":1,"op":"result","id":"n2","run":"r1","operation":"q1","outcome":"completed","result":{"document":"main.tex","kind":"tex","revision":"r1.0","start":0,"end":35,"line":1,"total":35,"text":"Let $x^2=0$.\nThen $(1+x)^2=1+x^2$.\n"}}
+← {"v":1,"event":"ack","id":"n2","run":"r1","state":"received"}
+← {"v":1,"event":"tool","run":"r1","seq":2,"tool":"read_document","operation":"q1","outcome":"completed","about":{"document":"main.tex","kind":"tex","revision":"r1.0","start":0,"end":35,"line":1,"total":35}}
+```
+
+There is one request at a time. `request`, `reconcile` and `withdraw` have no `seq`. They are not saved and never come
+again with `attach`. Names like `q1` are for requests that change nothing, and every process counts them from 1. `tool`
+is saved. It says what has become of a request, without any text of a document. If the host has refused, `outcome` is
+its `code`, and there is no `about`. The `request` for an edit has `"approval":null` if nobody had to agree. After a
+crash, `tool`, `approval_required` and `findings` can say once more what an earlier event has said.
+
+| `outcome` | Meaning |
+| --- | --- |
+| `completed` | Done, with `result` |
+| `refused` | Nothing has happened, and nothing will. `code` says why |
+| `pending` | The host is still on it. Lemma goes on waiting |
+| `unknown` | Not even the host knows whether it has happened. The run waits with `action_unresolved` |
+
+The first answer to a request counts. The same again changes nothing, and another one is a `conflict`. `received` means
+that Lemma has it, not that it is saved: if the process ends then, the next one asks again. A result that does not fit
+what was asked for is `invalid_result`, and a `code` that is not listed here or a field too many is `invalid_request`.
+Lemma goes on waiting for a better one then. Fields in `result` that it does not know are ignored. Lemma waits
+as long as the run may take, so a host answers everything. Only for something that changes nothing Lemma waits no longer
+after `stop` or at the end of the time. A late answer is `unknown_operation` then, which does no harm.
+
+A result can have up to 128 KiB as JSON, and within that:
+
+| What | At most |
+| --- | --- |
+| Names, and `after` and `next` | 200 bytes without control characters. `name` of a document 400 bytes |
+| `text` of a document, a selection or an artifact, `source` of a cell | 32 KiB |
+| A `message` | 4 KiB |
+| `text` of a goal or an output, `type` | 8 KiB |
+| `documents`, `changes` of `read_changes` | 200 |
+| `diagnostics`, `messages` | 100 |
+| `cells` | 64 |
+| `goals`, changes of one edit | 32 |
+| `outputs` of a cell | 16 |
+
+The host leaves out what does not fit and says so with `more` or `next`. It never shortens the `source` of a cell. If
+one is too long, it answers `too_large`. With too many `changes` it puts neighbours together or says `reset`.
+
+These are the codes of `refused`. The model gets a sentence of Lemma about each and never the words of a host.
+
+`conflict`, `no_match`, `ambiguous`, `not_found`, `not_allowed`, `manual` (the user decides when to build), `outdated`,
+`unavailable`, `unsupported`, `too_large`, `invalid`, `cancelled`. With `conflict`, `result` can have the `revision`,
+`start` and `end` of where that text is now. A `start` beyond the end or inside a character is `invalid`. For
+`read_build`, no build yet is `not_found`, and one that is still going on is `pending` until it is done.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `list_documents` | `after` | `documents`: `document`, `name`, `kind`, `main`?, `active`?. `next`? |
+| `read_document` | `document`, `start` | `document`, `kind`, `revision`, `start`, `end`, `line`, `total`, `text` |
+| `read_selection` | | The same. If `text` is empty, this is where the cursor is |
+| `edit_document` | `document`, `revision`, `changes`: `old`, `new` | `document`, `revision`, `changes`: `start`, `end` |
+| `build_document`, `read_build` | `document` | `document`, `revision`, `build`, `state`, `current`, `diagnostics`, `more`?, `last_good`?, `artifact`? |
+| `read_lean` | `document`, `revision`, `start` | These three, `session`, `goals`: `text`. `messages`, `type`?, `more`? |
+| `read_notebook` | `notebook`, `after` | `notebook`, `revision`, `session`?, `cells`: `cell`, `kind`, `source`, `current`?, `execution`?, `outputs`?. `next`? |
+| `edit_notebook` | `notebook`, `revision`, `changes`: `cell`, `after`, `kind`, `source` | `notebook`, `revision`, `cells`: `cell` |
+| `read_artifact` | `artifact`, `start` | `artifact`, `media`, `from`, `revision`?, `start`, `end`, `total`, `text`? |
+| `read_changes` | `document`, `revision` | `document`, `revision`, `reset`?, `session`?, `changes`: `start`, `end`, `length`, `own`? |
+
+`diagnostics` and `messages` have `severity` (`error`, `warning`, `information`), `message`, and `document`, `start` and
+`line` if they are known. `outputs` have `kind` (`text`, `error`, `image`, `other`), `text`?, `artifact`? and `more`?.
+`state` is `succeeded` or `failed`. The `kind` of a document is a word of the host, such as `tex`, `typst` or
+`markdown`. Only `lean` means something to Lemma: everything that Lean reads or runs has a `kind` that begins with it.
+That includes the `lakefile`, the `lean-toolchain` and every file that a Lean file includes. The `kind` of a cell is
+`code` or `text`. `more` means that something was left out.
+
+### Positions and revisions
+
+A position counts UTF-8 bytes from 0 in the text that the host gives out. A byte order mark is no part of that, and line
+endings are as they are given. `line` counts from 1. `end` is the position after the last byte. Without `text`, as for
+an artifact that is no text, it is the same as `start`. The host never cuts a character in two, so a piece can be a
+little shorter than `most_bytes`. If `end` is less than `total`, there is more, and the model can read on from there.
+Only a selection can end after the `text` that comes with it.
+
+A revision is a name that the host gives to one state of one document, with everything that has not been saved. It never
+gives the same name to another state, not even to one with the same text, and not after the document was closed and
+opened again.
+
+### Changes
+
+```text
+← {"v":1,"event":"request","run":"r1","operation":"r1.1","tool":"edit_document","project":"p-synthetic","arguments":{"document":"main.tex","revision":"r1.0","changes":[{"old":"=1+x^2$","new":"=1+2x$"}]},"approval":"a2","group":{"amendments":0,"request":3}}
+→ {"v":1,"op":"result","id":"n10","run":"r1","operation":"r1.1","outcome":"refused","code":"conflict"}
+← {"v":1,"event":"request","run":"r1","operation":"r1.2","tool":"edit_document","project":"p-synthetic","arguments":{"document":"main.tex","revision":"r1.1","changes":[{"old":"=1+x^2.$","new":"=1+2x.$"}]},"approval":"a3","group":{"amendments":0,"request":5}}
+```
+
+- `old` is text that occurs exactly once in that revision, else the code is `no_match` or `ambiguous`. The host finds it
+  there and follows it to where it is now. If somebody has changed anything of it since, that is a `conflict`, even if
+  it reads the same again.
+- All changes of one request happen together, or none does. None of them may overlap. `changes` in the result says where
+  the new texts are, in the same order and in the new revision.
+- The host never overwrites what somebody else has done, and never looks for another place that would fit.
+- A line ending in `new` is one of the model. If the host turns it into that of the document, `start` and `end` say so.
+- The `operation` of a change is its name for good. No two changes ever share one, and one run can have many. What the
+  host keeps about each is [below](#what-the-host-keeps-about-a-change).
+- A request that the host has not begun when its run ends, or when `withdraw` comes, never begins later. That also holds
+  for a `withdraw` of a name that it has never heard.
+- `group` says what belongs together for whoever undoes it: `request` counts the answers of the model in this run, and
+  `amendments` what the user had added by then. Whatever is the same in `run` and `amendments` answers one question. An
+  undo keeps what somebody has done later, and does nothing if it cannot tell the two apart.
+
+For a new cell of a notebook, `cell` is empty and `after` names the one before it, or is empty for the beginning. For an
+earlier cell, `cell` is its name. To write a cell runs nothing. Lemma does not ask what others have changed in a
+notebook. If anything in it has changed since `revision`, the host answers `conflict`.
+
+### What the host keeps about a change
+
+A run can make many changes, and each can have several places. So one entry for each run is not enough. For every
+`operation` the host keeps at least:
+
+| What | From where |
+| --- | --- |
+| `operation` and `run` | `request` |
+| `project`, the document or notebook, and the `revision` that the change was planned for | `request` |
+| `approval` and `group` | `request` |
+| The `changes`, or a hash of them | `request` |
+| Where it is: begun, `completed` or `refused` | the host |
+| The `result` or the `code`, word for word as Lemma got it | the host |
+| What it takes to undo it, and the new revision | the host |
+
+- The entry is saved as begun before anything changes. How it has ended is saved together with the change itself, in one
+  step that a crash cannot cut in two. If the text and the entry are in different places, the host saves enough with
+  `begun` to find out later whether the change is in the text, and it looks before it does anything else.
+- A `request` with a name that is there already is answered from its entry. So are `reconcile` and `withdraw`. None of
+  them ever makes a change, and what the user allows by now, the project that is open and the revision play no part in
+  the answer. If the arguments are not those of the entry, the answer is `invalid`. That can happen after somebody has
+  put an old copy of `conversations.db` in its place.
+- A `reconcile` or `withdraw` with a name that is not there makes an entry: `refused` with `cancelled`. From then on a
+  request with that name does nothing. The host may say so only if it knows that it has kept every entry of this run.
+  Otherwise the answer is `unknown`. All of this is about names like `r1.1`. A name like `q1` has no entry, and the
+  host forgets it with the session.
+- An entry that says begun, and of which the host cannot find out the rest, is `unknown`. It stays `unknown` until the
+  host knows, and the host never guesses. A user who has looked can decide that in the host.
+- What somebody types later belongs to nobody's `operation`. It does not alter an entry, and `completed` stays
+  `completed` even if the user has changed or undone all of it since.
+- The host keeps an entry for as long as Lemma keeps the conversation, and at the very least until the run has
+  `finished`. For a name that is older than what it has kept, it answers `unknown` and not `cancelled`.
+
+For each of the two there is only so much that it can promise:
+
+| Lemma | Host |
+| --- | --- |
+| Saves the `operation` with its arguments before the request leaves | Saves the change and its entry in one step |
+| Sends the request for an `operation` at most once | Never carries out the same `operation` twice |
+| Asks with `reconcile` after a lost answer, and lets the model go on only when it knows | Answers that from what it has saved, or with `unknown` |
+| Checks permission, trust and approval right before the request leaves | Checks revision, project and permission right before it changes something |
+
+If both keep to this, a change happens at most once, and the entry says whether it has happened. After `stop` or a lost
+answer, Lemma can end a run without knowing, and then only the host can say. The conversation and the document are in
+two files that nobody can save in one step. So if the host loses its entries, or saves them apart from the text, Lemma
+cannot make up for that.
+
+### What others have changed
+
+```text
+← {"v":1,"event":"request","run":"r1","operation":"q7","tool":"read_changes","project":"p-synthetic","arguments":{"document":"main.tex","revision":"r1.0"}}
+→ {"v":1,"op":"result","id":"n11","run":"r1","operation":"q7","outcome":"completed","result":{"document":"main.tex","revision":"r1.1","changes":[{"start":26,"end":33,"length":8,"own":false}]}}
+```
+
+A host does not report every key that somebody presses. Before each request to the provider, Lemma asks about the
+documents in which the model relies on something. Each change replaces `start` to `end` of the revision that Lemma has
+named by `length` bytes. They are in order, do not overlap, and changes next to each other can be one. `own` means that
+all of it comes from an `edit_document` of this run. An undo is never `own`. If the host cannot tell any more, it says
+`"reset":true` and leaves out `changes`. For a Lean document there is also `session`, the one that Lean is in now. Lean
+can be offered only together with `changes`.
+
+What stands before or behind a passage only moves it, and the model does not hear of new text there. There is one
+exception: if it has read one part before that text was there and the part next to it afterwards, it has to read both
+again. Lemma sometimes has it read once more than it takes, for example after `stop` right behind a change of its own.
+It never does the opposite. If something in a passage has changed, the model hears once which revision is out of date.
+It cannot change anything with that one or with those that its own edits have made of it before it has read again. It
+also hears once which builds and which answers of Lean are out of date. Nothing else is read or sent again. Without
+`changes`, only the host notices what others do, with `conflict`. A later question then begins with being told that
+whatever was read before has to be read again.
+
+### Somebody has to agree
+
+```text
+← {"v":1,"event":"approval_required","run":"r1","seq":4,"approval":"a1","project":"p-synthetic","amendments":0,"operations":[{"tool":"edit_document","arguments":{"document":"main.tex","revision":"r1.0","changes":[{"old":"=1+x^2$","new":"=1$"}]}}]}
+← {"v":1,"event":"paused","run":"r1","seq":5,"code":"approval_required","requests":2,"checks":0,"attempts":1}
+→ {"v":1,"op":"reject","id":"n5","run":"r1","approval":"a1","trusted":true}
+← {"v":1,"event":"ack","id":"n5","run":"r1","state":"active"}
+← {"v":1,"event":"resumed","run":"r1","seq":6}
+```
+
+The run waits, also for days and for another process. `approve` and `reject` go on with it. After `reject` the model
+reads that somebody has said no to exactly this. `approve` without `"trusted":true` is `trust_required`, and the run
+goes on waiting. `reject` works without it as well, and then the run goes on as `read_only`. An approval is for all of
+`operations`, which can be several changes of one answer, and for nothing else: not for other arguments, not after
+`steer`, another permission or a plain `resume`, and once given, not for another process than the one that got it.
+`approve` with another `id` is `approval_outdated` while the first one still holds. It is used up once the calls have
+their results. Then the code is `approval_outdated`, or Lemma asks again with a new name. A passage that somebody has
+changed in the meantime has to be read again even after `approve`.
+
+### Stop, pause, and an earlier version
+
+- After `stop`, no further request leaves. For one that has already left, Lemma sends `withdraw`. The host answers it as
+  usual: `completed` if it was in time and `refused` with `cancelled` if it was not. For a change, Lemma waits up to
+  five seconds for that. Without an answer the run is `stopped` with `action_unresolved`. The end of the time does the
+  same, only that the run is `paused` with that code then and goes on asking after `resume`. A stopped run with that
+  code has a change of which nobody knows whether it has happened, whenever that was.
+- The `ack` of `pause` says `pausing`, which is not yet a promise. `paused` follows, or `finished` if that was the last
+  step. If the `ack` says `paused` or `finished` itself, nobody works on the run, and no event follows. After that,
+  nothing of this run is on its way unless the code is `action_unresolved`. That is the moment to put an earlier version
+  of the project in place.
+- After that the run stays paused. `resume` goes on, Lemma asks for `read_changes` first, and the host answers with
+  `"reset":true`. Plans for the earlier text do nothing any more. To only look at an earlier version takes no pause.
+
+### An answer that got lost
+
+```text
+← {"v":1,"event":"run","id":"n1","run":"r1","conversation":"c1","state":"paused","code":"action_unresolved","reason":"paused","prompt":"Correct the formula.","persist":false,"limits":{"requests":24,"seconds":null},"amendments":0,"seq":15,"payer":"k1"}
+→ {"v":1,"op":"resume","id":"n2","run":"r1","workspace":{"project":"p-synthetic","permission":"ask","trusted":true}}
+← {"v":1,"event":"ack","id":"n2","run":"r1","state":"active"}
+← {"v":1,"event":"reconcile","run":"r1","operation":"r1.2","tool":"edit_document","project":"p-synthetic","arguments":{"document":"main.tex","revision":"r1.1","changes":[{"old":"=1+x^2.$","new":"=1+2x.$"}]}}
+→ {"v":1,"op":"result","id":"n4","run":"r1","operation":"r1.2","outcome":"completed","result":{"document":"main.tex","revision":"r1.2","changes":[{"start":26,"end":33}]}}
+```
+
+A change is saved before it leaves. If a process ends before the answer is there, nobody knows whether it has happened.
+The next one asks with `reconcile` as soon as somebody resumes the run. That takes a host that offers what the change
+was made with, such as `edits`, else `resume` is `capability_missing`. This is a question and never an order: the host
+looks up the `operation` and says what has become of it. If it has never heard of it, it says `refused` with `cancelled`
+and remembers that, so that it cannot happen later either. If it says `unknown`, the run waits again, as often as it
+takes. No new question begins in this conversation until then or until `stop`, and the model does not get to hear a
+guess. Lemma asks even if the time of the run is over, and then waits at least five seconds. It never sends a change a
+second time.
+
+What had not left yet when the process ended is still only a plan. With `ask`, somebody has to agree to it again,
+because an approval ends with its process. If the user has changed the passage meanwhile, the model has to read it
+again and think again.
+
+### Builds, Lean, notebooks and artifacts
+
+- **Builds.** `build_document` builds the text as it is now. If there is a build of the same text, the host gives that
+  one. The same text means everything that the build has read: the document, whatever it includes, and what it takes
+  from other files. `current` says whether all of that is as it was, so it is false as soon as an included chapter
+  changes. Lemma asks with `read_build` before each request to the provider for as long as it takes a build for current.
+  `last_good` names the last one that has worked. There are no options and no command lines, and Lemma has no tool for
+  any. Where the user decides when to build, the code is `manual`. **A build must not run what a document says**,
+  because the document can be the model's: no commands out of TeX (`\write18`, shell escape), no `latexmkrc`, hook,
+  plugin or package script out of the project, and nothing written outside the folder for the result. The settings of a
+  build are no document, so the host does not list them. If a host cannot keep to that, it does not offer `builds`.
+- **Lean.** `read_lean` asks what Lean has already said about one place in one revision. The host looks that up and
+  starts nothing for it. If Lean has nothing to say yet, the code is `unavailable`. If the text, anything that it
+  imports or the session has changed before the answer is there, the code is `outdated`. If `read_changes` names another
+  `session` or none, the earlier answers about that document are outdated. A host begins a new session when an import
+  changes. **To look at Lean code runs it:** `#eval` and macros do what they say while Lean reads a document. So nothing
+  that a model has written may get there. Lemma turns down every `edit_document` of a document whose `kind` begins with
+  `lean`, whatever the user allows, and asks `read_lean` only about those. The host turns down the same, and it gives
+  that `kind` to everything that Lean reads or runs, as [above](#requests). The model can still suggest code in its
+  answer, and the user can put it in. That Lean accepts something says nothing about a text in words.
+- **Notebooks.** To read, to change and to run are three things, and there is no tool for the last one in this version.
+  A host runs nothing because a cell has changed, not even cells that depend on it. A cell with `outputs` always has
+  `current`, which is false for outputs of a source that has changed since. `session` changes when a kernel begins anew.
+- **Artifacts.** Everything large has a name and is read piece by piece. `from` names what it comes from. An artifact
+  never changes under its name. Without `text` it is something that nobody can read as text.
+
+Before a run is over, there is an event with what the host has worked out for it, if there is anything:
+
+```text
+← {"v":1,"event":"findings","run":"r1","seq":14,"findings":[{"kind":"build","name":"b1","source":"main.tex","revision":"r1.1","ok":false,"outdated":true},{"kind":"build","name":"b2","source":"main.tex","revision":"r1.2","ok":true,"outdated":false}]}
+← {"v":1,"event":"finished","run":"r1","seq":15,"reason":"answered","requests":6,"checks":0,"attempts":1}
+```
+
+`kind` is `build` or `lean`, and `name` is the `build` or the `session`. `paused` has no such event before it. What was
+worked out for an earlier question is there as well if it still held when this one began. `ok` says whether a build has
+succeeded. What Lean says has a `start` instead, because an open goal or a `sorry` is neither good nor bad by itself.
+What is `outdated` is about text that has changed since, as far as Lemma knew at its last request to the provider. A
+host that shows this later compares the revisions. Lemma counts none of this as evidence: `supported` needs a check of
+its own, and what the model says about its work stays what the model says.
 
 ## Usage
 
 ```text
 {"v":1,"event":"usage","id":"u1","conversation":"c…","auth":"api_key","runs":2,"requests":3,"attempts":2,"checks":0,
  "active_ms":5120,"tokens":{"input":900,"cached":300,"cache_written":0,"output":120,"reasoning":40},
- "unknown":{"requests":1,"cached":1,"cache_written":2,"reasoning":1},"unresolved":1}
+ "unknown":{"requests":1,"cached":1,"cache_written":2,"reasoning":1},"unresolved":1,
+ "payers":[{"payer":"k…","runs":2,"requests":3,"unresolved":1}]}
 ```
 
 This is one line in reality. `tokens` adds up what the provider has reported. `input` is everything the model has
@@ -223,25 +701,49 @@ read. `cached` is the part of it that came from a cache, `cache_written` the par
 part of `output`. `unknown.requests` counts the requests of which nobody knows any numbers. The other three count
 those that reported their tokens without this part. A sum is a lower bound unless both numbers are 0.
 
-If anything has a price, there is also `"dollars":{"spent":"0.0312","reserved":"0.00"}`. `spent` is what
-the reported tokens cost at list prices, and `reserved` the most that requests under a limit in dollars may have cost if
-nobody knows. Requests without such a limit reserve nothing. If nobody knows what some of them have cost, for example
-because they were served at another tier, `unpriced` says how many, and the other two numbers are without them.
+`payers` says which key has paid for what of this, in the order in which they began. A request without a known end stays
+with the key that it was sent with. A question that was stopped before it began has cost nobody anything, so it can be
+missing there.
+
+If anything has a price, there is also `"dollars":{"spent":"0.0312","reserved":"0.00"}`. `spent` is what the reported
+tokens cost at list prices, and `reserved` the most that requests under a limit in dollars may have cost if nobody
+knows. Requests without such a limit reserve nothing. If nobody knows what some of them have cost, for example because
+they were served at another tier, `unpriced` says how many, and the other two numbers are without them. Each of `payers`
+has its own `dollars`.
 
 ## Codes
 
 | Code | Meaning |
 | --- | --- |
+| `hello_required`, `already_open` | The session begins with `hello`, once |
+| `malformed`, `frame_too_large` | The line is no JSON object, or it is too long. There is no `id` then |
+| `closing`, `internal` | The session is about to end, or something is wrong in Lemma. Begin a new session |
 | `busy`, `conversation_busy`, `history_busy` | Something else is going on: here, in another process, or in the file. Try again |
 | `run_open` | An earlier question of this conversation is not over. Nobody knows how long that takes, so `retryable` is false |
-| `not_active` | The run is over or has not begun |
+| `not_active` | Nobody works on the run right now. It is over, has not begun, or is paused, and then `resume` can say what `set_permission` would have |
 | `not_paused` | Only a run that is paused can get more |
 | `no_such_limit` | The run has no limit of this kind, so there is nothing to add to |
 | `no_attempt` | There is no work without an answer |
-| `conflict` | This `id` was used for something else |
+| `conflict` | This `id` was used for something else, or this request has another answer already |
+| `session_full` | Without saved conversations, a session has room for only so many runs. Begin a new one |
 | `invalid_cursor`, `invalid_request` | The command makes no sense |
+| `unsupported_version`, `unsupported_capability`, `unsupported_operation` | This version or this session does not have that |
+| `capability_missing` | `ask` takes a host that offers `approvals`, and an open change one that offers what it was made with |
+| `model_unsupported`, `effort_unsupported`, `model_changed` | See [above](#which-model-answers). Nothing was sent |
+| `trust_required` | `auto`, `ask` and `approve` take a project that the user trusts, see [above](#where-and-what-is-allowed) |
+| `project_required`, `project_changed`, `no_workspace` | `resume` has to name the project that the run began with, or none if it had none. For a question that was held, that is the project of the run before it. If the host has that no more, only `stop` ends it |
+| `workspace_required` | The key of Anthropic needs to know where it pays, see [above](#the-key-of-a-host) |
+| `approval_required` | The run waits for `approve` or `reject` |
+| `approval_outdated` | That was about something else, or somebody has decided already |
+| `action_unresolved` | Nobody knows whether a change has happened. A paused run asks again after `resume` |
+| `host_unavailable` | A request could not go to the host just then. It has not left, and the run waits |
+| `unknown_operation`, `invalid_result` | No request waits for this answer, or it does not fit |
+| `run_finished` | The run is over, so `set_permission` has nothing to change |
 | `unknown_run`, `unknown_conversation` | There is none with this name |
-| `payer_changed` | It belongs to another key or provider. Put that key back, or begin a new conversation |
+| `payer_changed` | Another key has paid for this so far, or the one that the user has agreed to is not there any more, see [above](#another-key) |
+| `connection_changed` | The key was replaced while the run was active, or what is saved is no key |
+| `storage_unavailable` | The protected storage of this computer cannot be read right now |
+| `persist_unsupported` | This model cannot work with `persist` |
 | `api_key_required`, `auth_not_allowed` | There is no key for this profile and provider, or the host may not use this way to pay |
 | `history_newer`, `history_damaged`, `history_unavailable`, `history_full` | The file is from a newer version, damaged, out of reach, or the disk is full. Lemma leaves it as it is |
 | `context_full` | What cannot be left out is too long for the model. The run is paused, and nothing is lost |
@@ -251,20 +753,47 @@ because they were served at another tier, `unpriced` says how many, and the othe
 | `connection_lost` | The connection was cut. It can have been the provider, the network or this computer |
 | `request_timeout` | The provider says that the request took too long |
 | `unknown` | The provider has reported a failure without a code that Lemma knows. `detail` says in which form |
-| `time` | The time limit of the run is over |
+| `requests`, `time`, `cost` | This limit of the run is used up |
+| `held` | The run is paused because the host has asked for that |
+| `interrupted` | The process that worked on the run has ended. No request was on its way |
+| `request_unresolved` | One was on its way, see [above](#coming-back) |
+| `empty_response` | The model has sent no words. That can have cost something |
+| `unreadable_response`, `response_too_large` | What the provider has sent is no answer that Lemma can read. That can have cost something |
+| `refusal` | The model has declined to answer |
+| `unreachable`, `untrusted` | There was no connection to the provider, or it was not the provider. Nothing was sent |
+| `invalid_api_key`, `rate_limit_exceeded`, `insufficient_quota` and others | What the provider has said about a request, as `code` of `paused` or `finished`. There are many, and new ones come. A host shows a sentence of its own for those that it knows. Any other only means that the question got no further |
 | `cost_unknown`, `cost_uncounted` | The run waits: this model, or an earlier request of the run, has no known price |
 
 ## Where it is
 
 Conversations are in `host-NAME\conversations.db` below `%LOCALAPPDATA%\Lemma`, or below `LEMMA_HOME` if the host sets
 that to the full path of another folder. The file and those that SQLite keeps next to it are not encrypted, and Lemma
-does not check who may open the folder. It should belong to the user alone and be on a disk of this computer. A host
-that deletes these files also deletes what Lemma knows about earlier commands and requests without a known end. If it
-then sends one of those commands again, that is a new request.
+does not check who may open the folder. They also contain every passage of a document that a model has read or changed.
+It should belong to the user alone and be on a disk of this computer. Only one version of Lemma works with a profile at
+a time: an update ends the old process before it starts the new one. A host that deletes these files also deletes what
+Lemma knows about earlier commands and requests without a known end. If it then sends one of those commands again, that
+is a new request.
 
 ## What a host has to do
 
+- Start Lemma by its full path, from where it was installed with the host. A bare `lemma` can be another program.
+- Tie the life of the process to its own, for example with a job object. One process serves one profile and provider and
+  works on one run at a time. It needs no console and starts nothing itself.
+- A window that closes is no reason to end anything. The program that has started Lemma has to stay for that. If it ends
+  or the pipe breaks, the run is saved and waits for `resume`. To stop a run is always a command of its own.
+- Know who sits in front of it, and show a conversation only to somebody who may see its profile and its project.
+- Ask the user before a project is trusted, before a changed key pays for an earlier conversation, and before anything
+  of `approval_required` happens. A host that cannot ask uses `read_only`. It shows what `operations` says, not what the
+  model says about it.
+- Answer every `request`. For a `request` whose `operation` has no entry yet, check right before anything happens
+  whether it still holds: the project is open, trusted and named by this run, the permission allows it, and the revision
+  is what it says. Answer `reconcile`, `withdraw` and every name that has an entry from that entry, whatever is allowed
+  by now.
+- [Keep its entries](#what-the-host-keeps-about-a-change) with its documents, and offer `edits` only if it can.
 - Read all the time. Lemma holds back up to 256 KiB of events and then waits. A host that takes no reply for five
   seconds is taken for dead.
-- Close standard input when it is done. Lemma then saves the run as described above and exits.
+- Before an earlier version of the project comes back: `pause`, wait until the run is `paused` or `finished`, and look
+  at the code. With `action_unresolved`, find out first what has become of that change.
+- Close standard input when it is done, or send `shutdown`. Lemma then saves the run as described above and exits with
+  the status 0. It is 1 if the host has gone away or something is wrong in Lemma.
 - Accept lines somewhat longer than 1 MiB, because `accepted` repeats the prompt.

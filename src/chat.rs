@@ -589,6 +589,7 @@ impl Transcript {
                 self.paper.note(screen::ROLLED);
                 self.wait();
             }
+            Event::Hosted(_) => {}
             Event::Withheld => {
                 self.end_line();
                 self.paper.note(screen::WITHHELD);

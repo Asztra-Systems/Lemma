@@ -380,6 +380,8 @@ fn conversations_stay_with_their_provider() {
             json!({"op": "history", "id": "x1", "conversation": other["conversation"]}),
             json!({"op": "usage", "id": "x2", "conversation": other["conversation"]}),
             json!({"op": "start", "id": "x3", "conversation": other["conversation"], "prompt": "hello"}),
+            json!({"op": "start", "id": "x9", "conversation": other["conversation"], "prompt": "hello", "payer": list["payer"]}),
+            json!({"op": "stop", "id": "x10", "run": other["run"]}),
             json!({"op": "queue", "id": "x4", "conversation": other["conversation"], "prompt": "hello"}),
             json!({"op": "attach", "id": "x5", "run": other["run"]}),
             json!({"op": "resume", "id": "x6", "run": other["run"]}),

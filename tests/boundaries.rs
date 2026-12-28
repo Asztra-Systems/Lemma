@@ -140,7 +140,9 @@ fn serve() -> i32 {
         demo: true,
         auth_methods: &[],
         provider: None,
-        open: Box::new(move |_, _| Ok(connection(late_by.clone()))),
+        vendor: None,
+        executes: Box::new(|| false),
+        open: Box::new(move |_| Ok(connection(late_by.clone()))),
         party: Box::new(|| lemma::connect::demo().party.ok_or("internal")),
         store: Box::new(|| {
             let home = std::path::PathBuf::from(std::env::var_os("LEMMA_HOME").unwrap());

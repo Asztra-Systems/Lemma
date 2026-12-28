@@ -13,7 +13,7 @@ use lemma::cancel::Cancel;
 use lemma::context::{NOTE, Room};
 use lemma::engine::{
     self, Call, Checked, Checker, Control, Conversation, Entry, Event, Failure, Fate, Item, Job, Journal, Limits,
-    Outcome, Provider, REPORT, Request, Sample, Tool, Usage, Work,
+    Outcome, Provider, REPORT, Request, Sample, Tool, Tools, Usage, Work,
 };
 use lemma::price::{Rates, Tariff};
 use lemma::record::{Bell, Recorder};
@@ -218,7 +218,7 @@ impl World {
         let (saved, run, owned, history, work) = self.accept(&mut store, to, prompt, persist).unwrap();
         let outcome = self.work(store, owned, history, work, persist, Vec::new(), i64::MAX);
         let store = self.open();
-        (store.find(&saved.id, ADA).unwrap(), store.run(&run.id, ADA).unwrap(), outcome)
+        (store.find(&saved.id).unwrap(), store.run(&run.id).unwrap(), outcome)
     }
 
     /// What a run has shown, without the pieces that text came in.
@@ -293,7 +293,7 @@ fn a_run_goes_on_wherever_it_was_cut_off() {
 
         let mut store = world.open();
         recover(&mut store, &saved).unwrap();
-        let left = store.run(&run.id, ADA).unwrap();
+        let left = store.run(&run.id).unwrap();
         assert_eq!((world.script.seen.len(), world.checker.0.load(Ordering::SeqCst)), (sent, checks));
         match (left.status, left.code.as_deref()) {
             (Status::Paused, Some("interrupted")) => {
@@ -328,7 +328,7 @@ fn a_run_goes_on_wherever_it_was_cut_off() {
 }
 
 fn store_run(world: &World, run: &Run) -> Run {
-    world.open().run(&run.id, ADA).unwrap()
+    world.open().run(&run.id).unwrap()
 }
 
 #[test]
@@ -388,20 +388,21 @@ fn an_owner_that_was_replaced_changes_nothing() {
 }
 
 #[test]
-fn another_payer_learns_nothing() {
+fn another_application_learns_nothing() {
     let mut world = World::new(vec![say("Hello.")]);
     let (saved, run, _) = world.ask(None, "a private question", false);
     let store = world.open();
-    let submission: String = world.look().query_row("SELECT submission FROM run", [], |row| row.get(0)).unwrap();
-    assert_eq!(store.find(&saved.id, "payer-eve").err(), Some("payer_changed"));
-    assert_eq!(store.run(&run.id, "payer-eve").err(), Some("payer_changed"));
-    assert_eq!(store.submitted(&submission, "payer-eve").err(), Some("payer_changed"));
-    assert_eq!(store.list(Some("payer-eve"), None, 10).unwrap().len(), 0);
-    assert_eq!(store.list(Some(ADA), None, 10).unwrap().len(), 1);
+    // What belongs to whom is there for everybody who has to decide about it.
+    assert_eq!(
+        (store.find(&saved.id).unwrap().party.payer, store.run(&run.id).unwrap().payer),
+        (ADA.into(), ADA.into())
+    );
+    assert_eq!(store.list(Some("somebody"), None, 10).unwrap().len(), 0);
+    assert_eq!(store.list(Some(&saved.party.provider), None, 10).unwrap().len(), 1);
     // Another application has another file, and nobody can pass this one off as theirs.
     let wall = store::wall();
     let other = Store::open(&world.home(), "host-exposition", wall.clone()).unwrap();
-    assert_eq!(other.any(&saved.id).err(), Some("unknown_conversation"));
+    assert_eq!(other.find(&saved.id).err(), Some("unknown_conversation"));
     assert_eq!(other.list(None, None, 10).unwrap().len(), 0);
     drop((store, other));
     fs::create_dir_all(world.home().join("host-other")).unwrap();
@@ -473,8 +474,8 @@ fn what_is_deleted_leaves_no_place_for_others() {
     assert_eq!(store.events(&first, 0, 1_000).unwrap(), []);
     recover(&mut store, &gone).unwrap();
     store.delete(&gone, true).unwrap();
-    assert_eq!(store.run(&second.id, ADA).unwrap().status, Status::Active);
-    assert_eq!(store.find(&next.id, ADA).unwrap().title, "another private question");
+    assert_eq!(store.run(&second.id).unwrap().status, Status::Active);
+    assert_eq!(store.find(&next.id).unwrap().title, "another private question");
 }
 
 #[test]
@@ -501,7 +502,7 @@ fn what_nobody_knows_outlives_its_conversation() {
         assert_eq!((count("run"), count("remnant")), (1, 0));
         assert_eq!(store.delete(&saved, true), Ok(1));
         assert_eq!(["conversation", "run", "item", "event", "dispatch"].map(count), [0; 5]);
-        assert_eq!((store.remnants(), store.any(&saved.id).err()), (Ok(1), Some("unknown_conversation")));
+        assert_eq!((store.remnants(), store.find(&saved.id).err()), (Ok(1), Some("unknown_conversation")));
         let left = "SELECT payer || reserved FROM remnant WHERE submission = ?1";
         let left: String = world.look().query_row(left, [&submission], |row| row.get(0)).unwrap();
         assert_eq!(left, format!("{ADA}{reserved}"));
@@ -595,7 +596,7 @@ fn priced(cap: i64, tariff: Option<Tariff>, replies: Vec<Result<Sample, Failure>
     let (held, bell) = (store.hold(&saved.id).unwrap(), Arc::<Bell>::default());
     let recorder = Recorder::new(Arc::new(Mutex::new(store)), owned, &held, Arc::new(Instant::now), bell);
     let control = recorder.control(true, &Limits { cost: Some(cap), ..LIMITS }, Vec::new());
-    let (provider, checker) = (&mut world.script, Some(&world.checker as &dyn Checker));
+    let (provider, checker) = (&mut world.script, Some(&world.checker as &dyn Tools));
     let job = Job { provider, checker, control: &control, journal: Some(&recorder) };
     let outcome = engine::go_on(&mut history, work, job, &mut |event| recorder.show(&event, control.cancel()));
     let spent = world.spent(&saved, None);
@@ -1041,7 +1042,7 @@ fn an_earlier_version_of_the_file_is_brought_up_to_date() {
         )
         .unwrap();
         drop(old);
-        let saved = world.open().find("c1", ADA).unwrap();
+        let saved = world.open().find("c1").unwrap();
         assert_eq!(saved.title, "before");
         world.ask(Some(&saved), "after", false);
         assert!(world.script.seen[0].iter().any(|item| item.contains("before")));
@@ -1124,15 +1125,15 @@ fn what_version_3_has_saved_goes_on_unchanged() {
     old.execute("INSERT INTO item VALUES (?1, ?2, ?3, ?4, ?5)", params![key, 999, "result", "c9", "late"]).unwrap();
     old.execute("INSERT INTO event VALUES (?1, ?2, ?3)", params![1, 999, "{}"]).unwrap();
     old.execute_batch("ROLLBACK").unwrap();
-    let found = store.find(&saved.id, ADA).unwrap();
+    let found = store.find(&saved.id).unwrap();
     assert_eq!((&found.party.provider, &found.party.traits), (&"openai".to_owned(), &None));
-    assert_eq!(store.find(&saved.id, "payer-bob").err(), Some("payer_changed"));
+    assert_eq!((&*found.party.payer, &found.project), (ADA, &None));
     assert_eq!(store.spent(&found, None).unwrap(), spent);
     assert_eq!((spent.requests, spent.unresolved), (3, 1));
     // The same submission still means the same run.
-    assert_eq!(store.submitted(&first.submission, ADA).unwrap().map(|run| run.id), Some(first.id));
+    assert_eq!(store.submitted(&first.submission).unwrap().map(|run| run.id), Some(first.id));
     // The check has run, and it does not run again.
-    let run = store.run(&open.id, ADA).unwrap();
+    let run = store.run(&open.id).unwrap();
     let reopened =
         store.extend(&run, &found, Some(world.checker.tool()), Some("high"), None, &More::default()).unwrap();
     let outcome = world.work(store, reopened.owned, reopened.conversation, reopened.work, true, Vec::new(), i64::MAX);
@@ -1141,7 +1142,7 @@ fn what_version_3_has_saved_goes_on_unchanged() {
     let sql = "SELECT group_concat(coalesce(effort, '-')) FROM dispatch WHERE run = (SELECT max(run) FROM dispatch)";
     let efforts: String = old.query_row(sql, [], |row| row.get(0)).unwrap();
     assert_eq!(efforts, "-,-,high");
-    assert_eq!(world.open().find(&saved.id, ADA).unwrap().effort.as_deref(), Some("high"));
+    assert_eq!(world.open().find(&saved.id).unwrap().effort.as_deref(), Some("high"));
 }
 
 #[test]
@@ -1206,8 +1207,8 @@ fn nothing_that_is_open_can_be_deleted() {
     store.end(&store_run(&world, &run), &saved, None).unwrap();
     assert_eq!(store_run(&world, &run).reason.as_deref(), Some("stopped"));
     store.delete(&saved, false).unwrap();
-    assert_eq!(store.any(&saved.id).err(), Some("unknown_conversation"));
-    assert_eq!(store.any(&kept.id).unwrap().title, "stay");
+    assert_eq!(store.find(&saved.id).err(), Some("unknown_conversation"));
+    assert_eq!(store.find(&kept.id).unwrap().title, "stay");
     let left: i64 = world
         .look()
         .query_row("SELECT (SELECT count(*) FROM run) + (SELECT count(*) FROM item) FROM scope", [], |row| row.get(0))

@@ -102,7 +102,8 @@ impl Report {
             Event::Check { .. } => self.rejected += 1,
             Event::Rolled(_) => self.condensed += 1,
             Event::Settled(settled, asked) => self.settled.push(((*settled).clone(), *asked)),
-            Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } | Event::Withheld | Event::Drafted(_) => {}
+            Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } | Event::Hosted(_) => {}
+            Event::Withheld | Event::Drafted(_) => {}
         }
     }
 

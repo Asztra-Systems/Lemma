@@ -173,7 +173,7 @@ pub fn delete(services: &Services, demo: bool, id: &str, insist: bool) -> i32 {
     let delete = || -> Result<String, Refusal> {
         let mut store = open(&services.home, demo)?;
         // Whether somebody else has left something undone there is nobody's business.
-        let saved = if insist { store.any(id)? } else { ours(services, &store, demo, id)? };
+        let saved = if insist { store.find(id)? } else { ours(services, &store, demo, id)? };
         let held = store.hold(&saved.id)?;
         store.recover(&saved, &held)?;
         let mut text = format!("Deleted {id}. No account or key was touched.\n");
@@ -212,7 +212,7 @@ fn open(home: &Path, demo: bool) -> Result<Store, Refusal> {
 
 /// The conversation, if whoever pays for it is still connected.
 fn ours(services: &Services, store: &Store, demo: bool, id: &str) -> Result<Saved, Refusal> {
-    let saved = store.any(id)?;
+    let saved = store.find(id)?;
     if demo || Payer::all(services).iter().any(|payer| payer.identity() == Some(&saved.party.payer)) {
         Ok(saved)
     } else {

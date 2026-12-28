@@ -179,7 +179,7 @@ mod tests {
             Event::Check { result, .. } => checks.push(result.accepted),
             Event::Attempt(_) | Event::Amended(_) => text.push('|'),
             Event::Left(_) | Event::Addressed { .. } | Event::Rolled(_) => {}
-            Event::Withheld | Event::Drafted(_) | Event::Settled(..) => {}
+            Event::Hosted(_) | Event::Withheld | Event::Drafted(_) | Event::Settled(..) => {}
         });
         (outcome, text, checks)
     }

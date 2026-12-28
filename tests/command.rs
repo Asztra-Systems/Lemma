@@ -57,6 +57,21 @@ fn the_executable_does_not_let_openai_work_by_itself() {
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "it has left something behind");
 }
 
+/// Somebody has copied it from another computer, or the disk has lost a part of it.
+#[cfg(windows)]
+#[test]
+fn a_key_that_nobody_can_open_can_be_deleted() {
+    let scratch = Scratch::new();
+    let key =
+        |act: &str| finish(lemma(&scratch).args(["key", act, "--profile", "studio", "--provider", "openai"]), b"");
+    let folder = scratch.path().join("home/host-studio");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("openai.secret"), b"this was never sealed").unwrap();
+    let status = key("status");
+    assert!(status.code() == 2 && status.stderr.contains("Save it again or remove it"), "{}", status.stderr);
+    assert_eq!((key("remove").code(), key("status").code(), key("remove").code()), (0, 1, 1));
+}
+
 #[test]
 fn a_limit_that_is_no_amount_is_refused_before_anything_is_sent() {
     for amount in ["0", "-2", "2,00", "a lot"] {

@@ -386,3 +386,34 @@ mod demo {
         }
     }
 }
+
+#[test]
+fn a_host_that_needs_what_nobody_has_is_told_so_and_can_ask_for_less() {
+    let scratch = Scratch::new();
+    let mut host = Host::start(lemma(&scratch).args(["serve", "--stdio"]));
+    for requires in [
+        r#"["execution"]"#,
+        r#"["durable","recovery","workspace","execution"]"#,
+        r#"["durable","telepathy"]"#,
+        r#"["workspace"]"#,
+        r#""start""#,
+        "[1]",
+    ] {
+        host.send(&format!(r#"{{"v":1,"op":"hello","id":"h0","capabilities":["recovery"],"requires":{requires}}}"#));
+        assert_eq!(host.line(), error(Some("h0"), "unsupported_capability"), "{requires}");
+        host.send(r#"{"v":1,"op":"start","id":"s1","prompt":"hello"}"#);
+        assert_eq!(host.line(), error(Some("s1"), "hello_required"));
+    }
+    host.send(r#"{"v":1,"op":"hello","id":"h1","capabilities":["telepathy"],"requires":["start","stop"]}"#);
+    assert_eq!(
+        host.line(),
+        r#"{"v":1,"event":"ready","id":"h1","demo":false,"durable":false,"auth_methods":["api_key"],"capabilities":["start","stop","shutdown","cost_limit"]}"#
+    );
+    // Nothing for a project can be used without being asked for.
+    for op in ["models", "approve", "reject", "result", "set_permission"] {
+        host.send(&format!(r#"{{"v":1,"op":"{op}","id":"x1","run":"r1"}}"#));
+        assert_eq!(host.line(), error(Some("x1"), "unsupported_operation"), "{op}");
+    }
+    drop(host.stdin.take());
+    assert_eq!(host.end().0.code(), Some(0));
+}

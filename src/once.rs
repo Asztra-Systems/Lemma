@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::attempt::AttemptFile;
 use crate::connect::{Auth, Connection};
-use crate::engine::{self, Control, Conversation, Event, Job, Limits, Mode, Work};
+use crate::engine::{self, Control, Conversation, Event, Job, Limits, Mode, Tools, Work};
 use crate::os;
 use crate::report::Report;
 use crate::screen::{self, Escaper, Place};
@@ -38,8 +38,8 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
     let job =
         Job { provider: &mut *connection.provider, checker: connection.checker, control: &control, journal: None };
     let mut conversation = Conversation::default();
-    let tool = job.checker.map(|checker| checker.tool());
-    let work = Work::begin_as(&mut conversation, once.prompt, tool, once.mode, &*job.provider);
+    let tools = connection.checker.map(Tools::tools).unwrap_or_default();
+    let work = Work::begin_as(&mut conversation, once.prompt, tools, once.mode, &*job.provider);
     let outcome = engine::go_on(&mut conversation, work, job, &mut |event| {
         if let Some(report) = &mut once.report {
             report.take(&event);
@@ -178,6 +178,7 @@ impl Answer {
             // Nothing can add to the only question there is.
             Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } | Event::Drafted(_) | Event::Settled(..) => {}
             Event::Rolled(_) => note(screen::ROLLED),
+            Event::Hosted(_) => {}
             Event::Withheld => note(screen::WITHHELD),
             Event::Attempt(number) => {
                 let earlier = self.held.as_mut().map(std::mem::take).unwrap_or_default();
