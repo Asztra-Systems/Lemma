@@ -25,6 +25,7 @@ zero.
 | `asked` | The `model` and the `effort` of the requests. Without an effort the model decides |
 | `served` | The `models` and `efforts` that the provider says it has used. Not every provider says that |
 | `persist`, `limits` | How long the run could have gone on, as it was set at the beginning: `requests`, `seconds` and `dollars` |
+| `native` | `true` if OpenAI itself was to keep the model at the question, see [Native Persist](../README.md#native-persist). `asked.effort` is `null` then, because OpenAI manages it. Otherwise this field is missing |
 | `reason` | How it ended, as in [the table of outcomes](../README.md#scripts) |
 | `code` | Why it ended like that, if there is more to say. Some are in [the protocol](protocol.md#codes), and others name a limit, such as `requests`, or come from the provider, such as `rate_limit_exceeded` |
 | `detail` | What helps to find out more: the HTTP status, the provider's name for the request, how the provider has reported a failure, and when the reply broke off |
@@ -33,7 +34,7 @@ zero.
 | `waits` | Whether `/resume` can still go on with the question. `null` for `lemma run` |
 | `is_delivered` | Standard output has taken all of it, or there was nothing to take. `null` for a conversation |
 | `is_supported` | The answer cites evidence that a check has accepted |
-| `ms` | Milliseconds until the `first_text` came from the provider, and in `total`. With `--persist` standard output gets nothing before the end |
+| `ms` | Milliseconds until the `first_text` came from the provider, and in `total`. With `--persist` or `--native-persist` standard output gets nothing before the end |
 | `requests`, `attempts` | How many there were, with those that were turned away or never left. After `/resume` this counts the whole question, and so do `idle` and `dollars` |
 | `earlier_requests` | How many of them are from before this line. Everything else counts only the others |
 | `calls` | What the model has called: `notes`, `reports` on where it stands, `recalls` of earlier items, `checks`, `others`. Without the calls of replies that were not complete |

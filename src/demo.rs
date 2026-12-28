@@ -246,7 +246,7 @@ mod tests {
             if offered {
                 items.insert(0, Item::Offer(REPORT));
             }
-            let request = Request { items: &items, deadline: None, output: None, only_words: false };
+            let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
             Script.sample(&request, &Cancel::default(), &mut |_| {}).unwrap()
         };
         assert!(hello(false).calls.is_empty());
@@ -270,7 +270,7 @@ mod tests {
             Item::Model(Vec::new()),
             Item::Result { call: "call_2".into(), output: "{}".into(), failed: false },
         ];
-        let request = Request { items: &items, deadline: None, output: None, only_words: false };
+        let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
         let sample = Script.sample(&request, &Cancel::default(), &mut |_| {}).unwrap();
         assert!(sample.text.contains("no accepted witness"), "{}", sample.text);
     }

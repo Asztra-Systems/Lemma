@@ -9,6 +9,7 @@ pub mod issuer;
 pub mod server;
 #[cfg(windows)]
 pub mod terminal;
+pub mod timed;
 pub mod tls;
 pub mod vault;
 

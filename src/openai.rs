@@ -2,6 +2,10 @@
 //!
 //! A response counts once `response.completed` has arrived. Until then its text is on display and nothing more.
 
+mod native;
+
+pub use native::is_known_to as is_native;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,7 +20,9 @@ use serde_json::value::RawValue;
 use crate::cancel::Cancel;
 use crate::context::NOTE;
 use crate::context::Room;
-use crate::engine::{Call, Cause, Failure, Fate, Item, Naming, Provider, REPORT, Request, Sample, Served, Told, Usage};
+use crate::engine::{
+    Call, Cause, Failure, Fate, Item, Naming, Native, Provider, REPORT, Request, Rest, Sample, Served, Told, Usage,
+};
 use crate::http::{self, Client, Trouble, is_harmless};
 use crate::price::{Rates, Tariff};
 use crate::provider::{
@@ -84,6 +90,8 @@ pub struct OpenAi {
     pub credential: Box<dyn Credential>,
     /// Somebody wants to know what becomes of the model's thoughts.
     pub measures: bool,
+    /// Whether OpenAI may keep the model at a question by itself here.
+    pub native: bool,
 }
 
 impl Provider for OpenAi {
@@ -114,6 +122,14 @@ impl Provider for OpenAi {
     fn tariff(&self) -> Option<Tariff> {
         self.tariff
     }
+
+    fn native(&self) -> Option<Native> {
+        self.native.then_some(native::NATIVE)
+    }
+
+    fn is_timed(&self, items: &[Item]) -> bool {
+        native::is_timed(items)
+    }
 }
 
 impl OpenAi {
@@ -124,9 +140,12 @@ impl OpenAi {
         text: &mut dyn FnMut(&str),
         thoughts: Option<&mut Thoughts>,
     ) -> Result<Sample, Failure> {
+        let unsent = |failure| Failure { fate: Fate::Unsent, ..failure };
+        if request.is_native && !self.native {
+            return Err(unsent(Failure::new(Reason::Paused, "native_unsupported")));
+        }
         let body = body(&self.model, self.effort, self.instructions, request);
         let url = format!("{}/responses", self.api);
-        let unsent = |failure| Failure { fate: Fate::Unsent, ..failure };
         let bearer = self.credential.bearer(request.deadline, cancel).map_err(unsent)?;
         let body = Some(("application/json", body));
         let post = http::Request { url: &url, bearer: Some(&bearer), headers: &[], body };
@@ -138,7 +157,7 @@ impl OpenAi {
         if response.status != 200 {
             return Err(rejection(response, explain));
         }
-        let mut reply = Reply { thoughts, ..Reply::default() };
+        let mut reply = Reply { thoughts, is_native: request.is_native, ..Reply::default() };
         let result = receive(response, COMPLETED, text, &mut |event, text| reply.event(event, text));
         with_usage(result, reply.has_odd_usage)
     }
@@ -283,18 +302,49 @@ fn body(model: &str, effort: Option<&str>, instructions: &str, request: &Request
         /// The tools stay where they are, so everything that was read before can be found again.
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_choice: Option<&'a str>,
+        /// The rest is only for a question that OpenAI itself keeps the model at.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tools: Option<[Clock<'a>; 1]>,
+        /// OpenAI's guide for this asks for the thoughts by name, although they come without it as well.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        include: Option<[&'a str; 1]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_tool_calls: Option<u64>,
     }
     #[derive(Serialize)]
-    struct Reasoning<'a> {
-        effort: &'a str,
+    #[serde(untagged)]
+    enum Reasoning<'a> {
+        Fixed { effort: &'a str },
+        Native(&'a RawValue),
     }
-    let reasoning = effort.map(|effort| Reasoning { effort });
+    #[derive(Serialize)]
+    struct Clock<'a> {
+        r#type: &'a str,
+    }
+    let is_native = request.is_native;
+    let reasoning = match effort {
+        // The two exclude each other.
+        _ if is_native => Some(Reasoning::Native(serde_json::from_str(native::SETTINGS).expect("it is JSON"))),
+        effort => effort.map(|effort| Reasoning::Fixed { effort }),
+    };
     let (max_output_tokens, service_tier) = (request.output, request.output.map(|_| "default"));
     let input = Input { instructions, items: request.items };
     let has_tools = || request.items.iter().any(|item| matches!(item, Item::Offer(_)));
     let tool_choice = (request.only_words && has_tools()).then_some("none");
     let (store, stream) = (false, true);
-    let body = Body { model, input, store, stream, reasoning, max_output_tokens, service_tier, tool_choice };
+    let body = Body {
+        model,
+        input,
+        store,
+        stream,
+        reasoning,
+        max_output_tokens,
+        service_tier,
+        tool_choice,
+        tools: is_native.then_some([Clock { r#type: "clock" }]),
+        include: is_native.then_some(["reasoning.encrypted_content"]),
+        max_tool_calls: is_native.then_some(native::LOOKS),
+    };
     serde_json::to_vec(&body).expect("plain data")
 }
 
@@ -361,6 +411,7 @@ struct Reply<'a> {
     thoughts: Option<&'a mut Thoughts>,
     /// Like [`Course::has_odd_usage`].
     has_odd_usage: bool,
+    is_native: bool,
 }
 
 #[derive(Deserialize)]
@@ -375,6 +426,10 @@ enum Output {
         call_id: String,
         name: String,
         arguments: String,
+    },
+    ReasoningDeadline {
+        #[serde(default)]
+        deadline: Value,
     },
     #[serde(other)]
     Other,
@@ -469,7 +524,16 @@ impl Reply<'_> {
                 let (name, kind, parameter, cause) = (Some("response.incomplete"), None, None, None);
                 let told = Told { event: name, code: naming, kind, parameter, cause };
                 let failure = Failure::new(Reason::Incomplete, code);
-                return Err(ended(&event, Failure { told: Some(Box::new(told)), ..failure }));
+                // Hours of work can be complete although the response is not.
+                let goes_on = self.is_native && ["reasoning_deadline_exceeded", "max_output_tokens"].contains(&code);
+                if goes_on {
+                    self.catch_up(&event["response"]["output"], text);
+                }
+                let (rest, refused) = if goes_on { self.rest() } else { (None, false) };
+                // Whoever has declined does not get the same question again.
+                let failure = if refused { Failure::new(Reason::Refused, "refusal") } else { failure };
+                let rest = rest.map(Box::new);
+                return Err(ended(&event, Failure { told: Some(Box::new(told)), rest, ..failure }));
             }
             "response.failed" | "error" => {
                 let name = if kind == "error" { "error" } else { "response.failed" };
@@ -526,9 +590,49 @@ impl Reply<'_> {
         Ok(())
     }
 
+    /// Takes over what only the end of a response has. An item that does not say how far it has come may have broken off.
+    fn catch_up(&mut self, output: &Value, text: &mut dyn FnMut(&str)) {
+        for (index, item) in output.as_array().into_iter().flatten().enumerate() {
+            if item["status"].is_string()
+                && !self.items.contains_key(&index)
+                && let Ok(item) = serde_json::value::to_raw_value(item)
+            {
+                let _ = self.keep(index, item, text);
+            }
+        }
+    }
+
+    /// What is there of a response that is not complete, without anything that broke off, and whether it is a refusal.
+    fn rest(&mut self) -> (Option<Rest>, bool) {
+        #[derive(Deserialize)]
+        struct Part<'a> {
+            #[serde(borrow, default)]
+            status: Option<&'a RawValue>,
+        }
+        let has_declined = self.read().is_ok_and(|sample| sample.refused);
+        self.items.retain(|_, item| {
+            let part: Option<Part<'_>> = serde_json::from_str(item.get()).ok();
+            part.is_some_and(|part| part.status.is_none_or(|status| status.get() == "\"completed\""))
+        });
+        let replay: Vec<_> = self.items.values().map(|item| item.get().to_owned()).collect();
+        let Sample { calls, cutoff, refused, .. } = self.read().unwrap_or_default();
+        // Of a refusal that broke off, nothing goes back either.
+        let is_whole = refused || !has_declined;
+        (Some(Rest { replay, calls, cutoff }).filter(|rest| is_whole && !rest.replay.is_empty()), has_declined)
+    }
+
     fn finish(&mut self) -> Result<Sample, Failure> {
+        let sample = self.read()?;
+        if sample.text.is_empty() && sample.calls.is_empty() && !sample.refused {
+            return Err(Failure::new(Reason::Incomplete, "empty_response"));
+        }
+        Ok(Sample { replay: std::mem::take(&mut self.items).into_values().collect(), ..sample })
+    }
+
+    /// What the finished items say.
+    fn read(&self) -> Result<Sample, Failure> {
         let (mut answer, mut unmarked, mut remarks) = (String::new(), String::new(), String::new());
-        let (mut calls, mut refused) = (Vec::new(), false);
+        let (mut calls, mut refused, mut cutoff) = (Vec::new(), false, None);
         for item in self.items.values() {
             match parse(item.get().as_bytes())? {
                 Output::Message { phase, content } => {
@@ -546,6 +650,9 @@ impl Reply<'_> {
                     target.push_str(&words(&content));
                 }
                 Output::FunctionCall { call_id, name, arguments } => calls.push(Call { id: call_id, name, arguments }),
+                Output::ReasoningDeadline { deadline } => {
+                    cutoff = deadline.as_str().and_then(native::moment).or(cutoff)
+                }
                 Output::Other => {}
             }
         }
@@ -560,12 +667,8 @@ impl Reply<'_> {
         } else {
             remarks
         };
-        if text.is_empty() && calls.is_empty() && !refused {
-            return Err(Failure::new(Reason::Incomplete, "empty_response"));
-        }
-        let replay = std::mem::take(&mut self.items).into_values().collect();
         let remarks = said - text.len();
-        Ok(Sample { text, refused, remarks, calls, replay, ..Sample::default() })
+        Ok(Sample { text, refused, remarks, calls, cutoff, ..Sample::default() })
     }
 }
 
@@ -749,22 +852,27 @@ fn meant(code: &str) -> Option<&'static str> {
 /// Whether this is the name of a field in Lemma's requests, such as `input[1].tools`. That includes what is in the items of
 /// a model, because those go back with every request.
 fn is_field(name: &str) -> bool {
-    const FIELDS: [&str; 28] = [
+    const FIELDS: [&str; 33] = [
         "annotations",
         "arguments",
         "call_id",
         "content",
+        "deadline",
         "description",
         "effort",
         "encrypted_content",
+        "experimental",
         "id",
+        "include",
         "input",
         "logprobs",
         "max_output_tokens",
+        "max_tool_calls",
         "model",
         "name",
         "output",
         "parameters",
+        "persistent",
         "phase",
         "reasoning",
         "role",
@@ -814,7 +922,7 @@ mod tests {
     }
 
     fn request(items: &[Item]) -> Request<'_> {
-        Request { items, deadline: None, output: None, only_words: false }
+        Request { items, deadline: None, output: None, only_words: false, is_native: false }
     }
 
     /// The words are the ones that users have reported. Nothing but the verdict is left of them.
@@ -897,7 +1005,8 @@ mod tests {
         // The items of the model go back as they are, so an error can also be about what is in those.
         let of_the_model =
             ["input[8].encrypted_content", "input[9].phase", "input[9].content[0].annotations", "input[9].id"];
-        for name in own.into_iter().chain(of_the_model) {
+        let native = ["reasoning.experimental.persistent.deadline", "include[0]", "max_tool_calls", "tools[0].type"];
+        for name in own.into_iter().chain(of_the_model).chain(native) {
             assert!(is_field(name), "{name}");
         }
         let others = [
@@ -969,6 +1078,61 @@ mod tests {
         assert_eq!(bound, format!(r#"{},"tool_choice":"none"}}"#, free.strip_suffix('}').unwrap()));
         // Without any tools there is nothing to choose from.
         assert_eq!(send(&items[..1], true), send(&items[..1], false));
+    }
+
+    #[test]
+    fn a_native_request_says_so_and_leaves_the_effort_to_the_model() {
+        let tool = Tool { name: "check", about: "Checks.", schema: r#"{"type":"object","properties":{}}"# };
+        let items = [Item::Offer(tool), Item::User("prove it".into())];
+        let send = |effort, is_native| {
+            let request = Request { is_native, output: Some(30_000), ..request(&items) };
+            serde_json::from_slice::<Value>(&body("gpt-6.3-astra", effort, "be brief", &request)).unwrap()
+        };
+        let (usual, native) = (send(None, false), send(Some("high"), true));
+        let mut expected = usual.clone();
+        expected["reasoning"] = json!({"experimental": {"persistent": {"deadline": "24h"}}});
+        expected["tools"] = json!([{"type": "clock"}]);
+        expected["include"] = json!(["reasoning.encrypted_content"]);
+        expected["max_tool_calls"] = json!(2);
+        assert_eq!(native, expected);
+        // Nothing else asks for any of this, whatever the effort is.
+        for effort in [None, Some("high")] {
+            let usual = send(effort, false).to_string();
+            for word in ["experimental", "persistent", "24h", "clock", "include", "max_tool_calls", "background"] {
+                assert!(!usual.contains(word), "{word}");
+            }
+        }
+    }
+
+    #[test]
+    fn items_about_time_stay_in_their_places_and_the_last_deadline_counts() {
+        let deadline = |id: &str, deadline: Value| json!({"type": "reasoning_deadline", "id": id, "deadline": deadline, "reason": "updated"});
+        let look = json!({"type": "clock_call", "id": "cc_1", "call_id": "call_1"});
+        let time =
+            json!({"type": "clock_call_output", "id": "cco_1", "call_id": "call_1", "output": "2026-12-07T14:20:00Z"});
+        let thought = json!({"type": "reasoning", "id": "rs", "summary": [], "encrypted_content": "sealed=="});
+        let answer = message(json!("final_answer"), "It holds.");
+        let output = [
+            deadline("rd_1", json!("2026-12-08T14:00:00Z")),
+            json!({"type": "current_time_reminder", "id": "ctr_1", "current_time": "2026-12-07T14:00:00Z"}),
+            thought,
+            look,
+            time,
+            deadline("rd_2", json!("2026-12-08T15:00:00Z")),
+            answer,
+        ];
+        let sample = play(&[completed(&output)]).0.unwrap().unwrap();
+        let replay: Vec<Value> = sample.replay.iter().map(|item| serde_json::from_str(item.get()).unwrap()).collect();
+        assert_eq!(replay, output);
+        // The clock is OpenAI's, so nobody here has to answer it.
+        assert_eq!((sample.calls.len(), sample.text.as_str()), (0, "It holds."));
+        assert_eq!(sample.cutoff, native::moment("2026-12-08T15:00:00Z"));
+        // Whatever cannot be read says nothing, and is no reason to give up an answer.
+        for odd in [json!(null), json!(7), json!("24h"), json!({"at": "2026-12-08T14:00:00Z"})] {
+            let output = [deadline("rd_1", odd), message(json!(null), "Yes.")];
+            assert_eq!(play(&[completed(&output)]).0.unwrap().unwrap().cutoff, None);
+        }
+        assert_eq!(play(&[completed(&[message(json!(null), "Yes.")])]).0.unwrap().unwrap().cutoff, None);
     }
 
     #[test]
@@ -1169,6 +1333,11 @@ mod tests {
         let reason = incomplete(json!({"reason": "max_output_tokens"}));
         assert_eq!(failure(reason), (Reason::Incomplete, "max_output_tokens".into()));
         assert_eq!(failure(incomplete(json!(null))), (Reason::Incomplete, "unknown".into()));
+        // Without its end, only what OpenAI itself keeps the model at is worth something to it.
+        let item = json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning"}});
+        let response = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}});
+        let end = json!({"type": "response.incomplete", "response": response});
+        assert_eq!(play(&[item, end]).0.unwrap().unwrap_err().rest, None);
     }
 
     #[test]

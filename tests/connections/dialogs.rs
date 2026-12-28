@@ -814,7 +814,7 @@ fn what_persist_may_use_is_shown_and_kept() {
     let database = rusqlite::Connection::open(world.home().join("cli/conversations.db")).unwrap();
     let limits: String = database.query_row(limits, [], |row| row.get(0)).unwrap();
     assert_eq!(limits, "40-5000000000000-0,24-none-1");
-    holds(&desk.enter("/usage"), &["What nobody knows may have cost up to $1."]);
+    holds(&desk.enter("/usage"), &["For what nobody knows, Lemma has set $1."]);
     desk.leave();
     let mut desk = Desk::at(&world);
     desk.ready();

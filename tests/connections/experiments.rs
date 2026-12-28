@@ -537,7 +537,7 @@ fn whoever_answered_and_what_nobody_knows_is_said() {
     let run = ["run", "--auth", "api-key", "--persist", "--usage", "--report", "r.json", "hello"];
     let done = finish(&mut world.lemma(&run), b"");
     assert_eq!(done.code(), 0, "{}", done.stderr);
-    let cost = "Cost: that amount at most. Nobody has said how much 1 response used.";
+    let cost = "Cost: that amount has what Lemma set aside in it. Nobody has said how much 1 response used.";
     for expected in ["Model: gpt-6.2-sol, which has answered as gpt-other. ", cost, "Input: at least 10 tokens"] {
         assert!(done.stderr.contains(expected), "{expected} is not in {}", done.stderr);
     }

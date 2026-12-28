@@ -4,8 +4,8 @@
 use std::sync::Mutex;
 
 pub use system::{
-    Modes, cursor, end_line, forget_typed, is_console, is_held, more_pasted, open_sealed, pressed, random, read_line,
-    seal, styles, take_line, wide_blocks,
+    Modes, cursor, end_line, forget_typed, is_console, is_held, more_pasted, move_new, open_sealed, pressed, random,
+    read_line, seal, styles, take_line, wide_blocks,
 };
 
 use crate::cancel::lock;
@@ -77,7 +77,9 @@ mod system {
     use std::io::{self, Read};
     use std::iter::repeat_n;
     use std::mem::{ManuallyDrop, zeroed};
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
+    use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, Once};
     use std::thread::sleep;
@@ -87,6 +89,7 @@ mod system {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData, ProcessPrng,
     };
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     use windows_sys::Win32::System::Console::{
         CONSOLE_READCONSOLE_CONTROL, CTRL_BREAK_EVENT, CTRL_C_EVENT, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
         ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
@@ -279,6 +282,16 @@ mod system {
     pub fn wide_blocks() -> bool {
         // SAFETY: no arguments and no memory.
         matches!(unsafe { GetConsoleOutputCP() }, 932 | 936 | 949 | 950)
+    }
+
+    /// Moves a file or a folder within a disk, but only to a name that nothing has.
+    pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+        let [from, to] = [from, to].map(|path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>());
+        // SAFETY: both end with a zero and stay where they are until this returns.
+        match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
     }
 
     /// Whether somebody types at a console. Other terminals show everything that is typed.
@@ -537,6 +550,7 @@ mod system {
 #[cfg(not(windows))]
 mod system {
     use std::io;
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use zeroize::Zeroizing;
@@ -584,6 +598,10 @@ mod system {
 
     pub fn wide_blocks() -> bool {
         false
+    }
+
+    pub fn move_new(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     pub fn is_console() -> bool {

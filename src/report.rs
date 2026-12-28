@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::connect::Auth;
-use crate::engine::{Asked, Cause, Event, Fate, Limits, Naming, Outcome, Settled, Told, Usage};
+use crate::engine::{Asked, Cause, Event, Fate, Limits, Mode, Naming, Outcome, Settled, Told, Usage};
 use crate::http::Course;
 use crate::provider::{self, REMOVED, Removals, Thoughts};
 use crate::screen::{count, grouped};
@@ -23,7 +23,7 @@ pub struct Plan {
     pub auth: Option<Auth>,
     pub model: Option<String>,
     pub effort: Option<&'static str>,
-    pub persist: bool,
+    pub mode: Mode,
     pub limits: Limits,
 }
 
@@ -142,7 +142,7 @@ impl Report {
 
     /// `is_delivered` is missing if there is a person who sees for themselves.
     fn json(&self, outcome: &Outcome, total: Duration, is_delivered: Option<bool>, place: Place<'_>) -> Value {
-        let Plan { auth, model, effort, persist, limits } = &self.plan;
+        let Plan { auth, model, mode, limits, .. } = &self.plan;
         let mut calls = Asked::default();
         self.settled.iter().for_each(|(_, asked)| calls.add(asked));
         let used = self.used();
@@ -155,7 +155,7 @@ impl Report {
             true => "part",
         };
         let idle = outcome.idle;
-        json!({
+        let mut report = json!({
             "version": 1,
             "lemma": env!("CARGO_PKG_VERSION"),
             "began": self.began,
@@ -165,12 +165,12 @@ impl Report {
             "waits": place.conversation.map(|_| outcome.is_open),
             "auth": auth.map(Auth::word),
             "provider": auth.map(|auth| auth.vendor().facts().word),
-            "asked": {"model": model, "effort": effort},
+            "asked": {"model": model, "effort": self.effort()},
             "served": {
                 "models": self.served(|settled| &settled.model),
                 "efforts": self.served(|settled| &settled.effort),
             },
-            "persist": persist,
+            "persist": *mode == Mode::Persist,
             "limits": {
                 "requests": limits.requests,
                 "seconds": limits.time.map(|time| time.as_secs()),
@@ -204,7 +204,16 @@ impl Report {
             "dollars": self.cost(outcome).filter(|_| outcome.cost.is_some() || place.earlier.is_none()).map(price::bare),
             "reasoning_replay": self.left_out().map(|left_out| left_out.json()),
             "each": self.settled.iter().map(|one| self.one(one)).collect::<Vec<_>>(),
-        })
+        });
+        if *mode == Mode::Native {
+            report["native"] = true.into();
+        }
+        report
+    }
+
+    /// The effort that somebody has chosen for this. The provider itself manages that of a native question.
+    fn effort(&self) -> Option<&'static str> {
+        self.plan.effort.filter(|_| self.plan.mode != Mode::Native)
     }
 
     /// The same for a person, without what each request has used.
@@ -236,8 +245,8 @@ impl Report {
             if !models.is_empty() {
                 line += &format!(", which has answered as {models}");
             }
-            line += &format!(". Effort: {}", self.plan.effort.unwrap_or("left to the model"));
-            let efforts = others(|settled| &settled.effort, self.plan.effort);
+            line += &format!(". Effort: {}", self.effort().unwrap_or("left to the model"));
+            let efforts = others(|settled| &settled.effort, self.effort());
             if !efforts.is_empty() {
                 line += &format!(", and the provider says {efforts}");
             }
@@ -255,7 +264,9 @@ impl Report {
             None => lines.push("Cost: unknown.".into()),
             Some(_) if open > 0 => {
                 let open = count(open, "response");
-                lines.push(format!("Cost: that amount at most. Nobody has said how much {open} used."));
+                lines.push(format!(
+                    "Cost: that amount has what Lemma set aside in it. Nobody has said how much {open} used."
+                ));
             }
             Some(_) if used.cached.unknown + used.written.unknown > 0 => {
                 let why = "The provider has not said everything that the price depends on.";

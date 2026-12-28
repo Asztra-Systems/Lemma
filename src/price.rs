@@ -34,6 +34,11 @@ impl Rates {
         let (input, cached) = (input * PER_TOKEN, cached * PER_TOKEN);
         Self { input, cached, written: written * PER_TOKEN, output: output * PER_TOKEN }
     }
+
+    /// The most that reading a token can cost.
+    fn dearest(&self) -> i64 {
+        self.input.max(self.written).max(self.cached)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,11 +63,12 @@ impl Tariff {
     }
 
     /// The most that a request can cost if it reads and writes no more than this. Whatever a cache may save is not
-    /// counted on, and what it may cost is.
-    pub fn worst(&self, input: u64, output: u64) -> Option<i64> {
+    /// counted on, and what it may cost is. A provider that works on its own can read all of it so many times in a row, each
+    /// time with everything that the model has written by then.
+    pub fn worst(&self, input: u64, output: u64, reads: u64) -> Option<i64> {
+        let input = read(input, output, reads)?;
         let rates = self.at(input, true);
-        let dearest = rates.input.max(rates.written).max(rates.cached);
-        total(&[(input, dearest), (output, rates.output)])
+        total(&[(input, rates.dearest()), (output, rates.output)])
     }
 
     /// What a request has cost. Missing if the numbers contradict each other or if it was served in a way that has
@@ -84,12 +90,27 @@ impl Tariff {
         total(&[(plain, rates.input), (cached, rates.cached), (written, rates.written), (usage.output, rates.output)])
     }
 
-    /// How much a request may write if it reads this much and only so much is left. Missing if that is not worth it.
-    pub fn output(&self, left: i64, input: u64, most: u64) -> Option<u64> {
-        let rest = left.checked_sub(self.worst(input, 0)?)?;
-        let affordable = u64::try_from(rest).ok()?.checked_div(u64::try_from(self.at(input, true).output).ok()?)?;
-        Some(affordable.min(most)).filter(|output| *output >= LEAST_OUTPUT.min(most))
+    /// How much a request like that may write if only so much is left. Missing if that is not worth it.
+    pub fn output(&self, left: i64, input: u64, most: u64, reads: u64) -> Option<u64> {
+        let (least, more) = (input.checked_mul(reads)?, reads.checked_sub(1)?);
+        // If it writes up to so much, it can still not be dearer than at the prices for all that it can read then.
+        let affordable = |most: u64| {
+            let rates = self.at(read(input, most, reads)?, true);
+            let again = rates.dearest().checked_mul(i64::try_from(more).ok()?)?;
+            let rest = left.checked_sub(total(&[(least, rates.dearest())])?)?;
+            let price = u64::try_from(rates.output.checked_add(again)?).ok()?;
+            Some(u64::try_from(rest).ok()?.checked_div(price)?.min(most))
+        };
+        // Writing less can be what keeps it below the higher prices, and then it can be more in the end.
+        let short = self.long.and_then(|(above, _)| above.checked_sub(least)?.checked_div(more));
+        let output = affordable(most).max(short.and_then(|short| affordable(short.min(most))))?;
+        Some(output).filter(|output| *output >= LEAST_OUTPUT.min(most))
     }
+}
+
+/// How much is read if that happens so many times, also of what has been written.
+fn read(input: u64, output: u64, reads: u64) -> Option<u64> {
+    input.checked_mul(reads)?.checked_add(output.checked_mul(reads.checked_sub(1)?)?)
 }
 
 fn total(parts: &[(u64, i64)]) -> Option<i64> {
@@ -175,8 +196,8 @@ mod tests {
         // Tokens from a cache count toward the threshold as well.
         let cached = TARIFF.cost(&used(272_001, Some(272_001), Some(0), 0)).unwrap();
         assert_eq!(cached, 272_001 * 800_000);
-        assert_eq!(TARIFF.worst(272_000, 0), Some(272_000 * 10_000_000));
-        assert_eq!(TARIFF.worst(272_001, 0), Some(272_001 * 20_000_000));
+        assert_eq!(TARIFF.worst(272_000, 0, 1), Some(272_000 * 10_000_000));
+        assert_eq!(TARIFF.worst(272_001, 0, 1), Some(272_001 * 20_000_000));
     }
 
     #[test]
@@ -185,7 +206,7 @@ mod tests {
             for share in 0..=4 {
                 for more in 0..=4 - share {
                     let usage = used(input, Some(input * share / 4), Some(input * more / 4), 777);
-                    assert!(TARIFF.cost(&usage).unwrap() <= TARIFF.worst(input, 777).unwrap(), "{usage:?}");
+                    assert!(TARIFF.cost(&usage).unwrap() <= TARIFF.worst(input, 777, 1).unwrap(), "{usage:?}");
                 }
             }
         }
@@ -200,15 +221,17 @@ mod tests {
         assert_eq!((served(Served::Usual), served(Served::Regional)), (Some(usual), Some(usual / 10 * 11)));
         // At another speed it could cost anything.
         assert_eq!(served(Served::Otherwise), None);
-        assert_eq!(tariff.worst(1_000, 50).unwrap(), TARIFF.worst(1_000, 50).unwrap() / 10 * 11);
-        let output = tariff.output(DOLLAR, 1_000, 64_000).unwrap();
-        assert!(tariff.worst(1_000, output).unwrap() <= DOLLAR && tariff.worst(1_000, output + 1).unwrap() > DOLLAR);
+        assert_eq!(tariff.worst(1_000, 50, 1).unwrap(), TARIFF.worst(1_000, 50, 1).unwrap() / 10 * 11);
+        let output = tariff.output(DOLLAR, 1_000, 64_000, 1).unwrap();
+        assert!(
+            tariff.worst(1_000, output, 1).unwrap() <= DOLLAR && tariff.worst(1_000, output + 1, 1).unwrap() > DOLLAR
+        );
     }
 
     #[test]
     fn numbers_that_do_not_fit_are_no_price() {
-        assert_eq!(TARIFF.worst(u64::MAX, 0), None);
-        assert_eq!(TARIFF.worst(1 << 50, 1 << 50), None);
+        assert_eq!(TARIFF.worst(u64::MAX, 0, 1), None);
+        assert_eq!(TARIFF.worst(1 << 50, 1 << 50, 1), None);
         assert_eq!(TARIFF.cost(&used(u64::MAX, None, None, 0)), None);
     }
 
@@ -216,16 +239,39 @@ mod tests {
     fn a_request_may_write_as_much_as_the_rest_pays_for() {
         let input = 1_000;
         let left = |output: i64| input as i64 * 10_000_000 + output * 40_000_000;
-        assert_eq!(TARIFF.output(left(50_000), input, 64_000), Some(50_000));
-        assert_eq!(TARIFF.output(left(90_000), input, 64_000), Some(64_000));
-        assert_eq!(TARIFF.output(left(4_096), input, 64_000), Some(4_096));
-        assert_eq!(TARIFF.output(left(4_096) - 1, input, 64_000), None);
-        assert_eq!(TARIFF.output(-1, 0, 64_000), None);
+        assert_eq!(TARIFF.output(left(50_000), input, 64_000, 1), Some(50_000));
+        assert_eq!(TARIFF.output(left(90_000), input, 64_000, 1), Some(64_000));
+        assert_eq!(TARIFF.output(left(4_096), input, 64_000, 1), Some(4_096));
+        assert_eq!(TARIFF.output(left(4_096) - 1, input, 64_000, 1), None);
+        assert_eq!(TARIFF.output(-1, 0, 64_000, 1), None);
         // Whatever comes out of this fits.
         for rest in [4_096, 5_001, 63_999] {
-            let output = TARIFF.output(left(rest) + 39_999_999, input, 64_000).unwrap();
-            assert!(TARIFF.worst(input, output).unwrap() <= left(rest) + 39_999_999);
+            let output = TARIFF.output(left(rest) + 39_999_999, input, 64_000, 1).unwrap();
+            assert!(TARIFF.worst(input, output, 1).unwrap() <= left(rest) + 39_999_999);
         }
+    }
+
+    #[test]
+    fn whatever_is_read_again_has_to_fit_as_well() {
+        // The model writes a third of it, reads everything, writes another third and so on.
+        for (reads, input, output) in [(1, 1_000, 30_000), (3, 1_000, 30_000), (3, 90_000, 6_000), (3, 0, 128_000)] {
+            let part = output / reads;
+            let read: u64 = (0..reads).map(|time| input + time * part).sum();
+            let cost = TARIFF.cost(&used(read, Some(0), None, output)).unwrap();
+            assert!(cost <= TARIFF.worst(input, output, reads).unwrap(), "{reads} {input} {output}");
+        }
+        for left in [DOLLAR / 2, DOLLAR, 2 * DOLLAR, 20 * DOLLAR] {
+            let output = TARIFF.output(left, 1_000, 64_000, 3).unwrap();
+            assert!(TARIFF.worst(1_000, output, 3).unwrap() <= left, "{left}");
+            assert!(output < TARIFF.output(left, 1_000, 64_000, 1).unwrap() || output == 64_000, "{left}");
+        }
+        assert_eq!(TARIFF.output(DOLLAR / 10, 1_000, 64_000, 3), None);
+        // Up to the most that it could write, this would be a long request. Up to what is affordable, it is not.
+        assert_eq!(TARIFF.output(3 * DOLLAR, 48_100, 64_000, 3), Some(25_950));
+        assert!(TARIFF.worst(48_100, 25_950, 3).unwrap() <= 3 * DOLLAR);
+        assert!(TARIFF.worst(48_100, 25_951, 3).unwrap() > 3 * DOLLAR);
+        assert_eq!(TARIFF.worst(u64::MAX, 1, 3), None);
+        assert_eq!(TARIFF.output(DOLLAR, u64::MAX, 64_000, 3), None);
     }
 
     #[test]

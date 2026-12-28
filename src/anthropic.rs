@@ -924,7 +924,7 @@ mod tests {
             tariff: None,
             credential: Box::new(Nobody),
         };
-        let request = Request { items, deadline: None, output: None, only_words };
+        let request = Request { items, deadline: None, output: None, only_words, is_native: false };
         String::from_utf8(provider.body(&request, "").unwrap()).unwrap()
     }
 

@@ -153,6 +153,11 @@ pub fn is_busy(error: &io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION))
 }
 
+/// Tries again for a moment as long as another program has the file.
+pub fn insist<T>(attempt: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    patiently(&[ACCESS_DENIED, SHARING_VIOLATION], attempt)
+}
+
 /// Tries again as long as Windows reports one of these errors, because another program has the file.
 fn patiently<T>(errors: &[i32], attempt: impl Fn() -> io::Result<T>) -> io::Result<T> {
     let start = Instant::now();

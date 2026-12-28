@@ -8,7 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/Asztra-Systems/Lemma"
 readme = "README.md"
 publish = false
-include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/tests/**/*.rs", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/THIRD-PARTY-NOTICES.txt"]
+include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/tests/**/*.rs", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/docs/report.md", "/THIRD-PARTY-NOTICES.txt"]
 
 [features]
 default = ["chatgpt"]
@@ -36,6 +36,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",

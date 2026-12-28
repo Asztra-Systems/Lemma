@@ -5,14 +5,14 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::vault;
+use crate::{os, vault};
 
 /// Whoever reads this file finds one whole attempt, also after this process has died. For a moment between two attempts
 /// there can be no file with this name. If the process dies just then, both attempts are next to it under names of their
 /// own. None of this says anything about a computer that loses its power.
 ///
 /// Nothing ever goes over a file that is there, not even one that somebody has only just put there: each step moves
-/// something to a name that nobody has.
+/// something to a name that nobody has. Only a file with exactly the same in it counts as this one.
 pub struct AttemptFile {
     path: PathBuf,
     /// What this has put there last.
@@ -21,6 +21,8 @@ pub struct AttemptFile {
     held: Option<File>,
     /// The latest attempt, as long as it could not be put in its place.
     spare: Option<PathBuf>,
+    /// What somebody else had put there and what could not go back, because somebody has put something there again.
+    stray: Option<PathBuf>,
 }
 
 impl AttemptFile {
@@ -31,7 +33,7 @@ impl AttemptFile {
         if !file.metadata()?.is_file() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let mut new = Self { path: path.to_owned(), text: String::new(), held: Some(file), spare: None };
+        let mut new = Self { path: path.to_owned(), text: String::new(), held: Some(file), spare: None, stray: None };
         // Not every place lets a file be replaced. Whoever pays for an attempt has to know that before.
         match new.replace("") {
             Ok(()) => Ok(new),
@@ -47,11 +49,15 @@ impl AttemptFile {
         self.spare.as_deref()
     }
 
+    /// Where a file of somebody else is by now that was in the place of this one.
+    pub fn stray(&self) -> Option<&Path> {
+        self.stray.as_deref()
+    }
+
     /// Replaces what is there. If that fails, it stays, and the new attempt is next to it.
     pub fn put(&mut self, text: &str) -> io::Result<()> {
-        if text != self.text || self.hold().is_err() {
-            return self.replace(text);
-        }
+        let Some(file) = self.hold().ok().filter(|_| text == self.text) else { return self.replace(text) };
+        self.held = Some(file);
         if let Some(spare) = self.spare.take() {
             let _ = fs::remove_file(spare);
         }
@@ -100,8 +106,9 @@ impl AttemptFile {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => drop(fs::remove_file(&old)),
             Err(_) => drop(give(&old, &self.path)),
         }
-        self.held = self.hold().ok();
-        put
+        // Only what nobody can take away any more is in its place.
+        self.held = Some(put.and_then(|()| vault::insist(|| self.hold()))?);
+        Ok(())
     }
 
     /// Gives the file another name if it still is what this has put there.
@@ -126,7 +133,11 @@ impl AttemptFile {
             }
         }
         // In that moment somebody could have put something else there.
-        self.own(old).map(drop).or_else(|error| give(old, &self.path).and(Err(error)))
+        self.own(old).map(drop).inspect_err(|_| {
+            if give(old, &self.path).is_err() {
+                self.stray = Some(old.to_owned());
+            }
+        })
     }
 
     /// Holds the file, but only if there is nothing else in it than what this has put there.
@@ -158,24 +169,11 @@ impl AttemptFile {
 /// Moves a file to a name that nothing has yet. If something has it, both stay as they are.
 fn give(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
-        Ok(()) => {}
+        Ok(()) => drop(fs::remove_file(from)),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(error),
-        // A folder has no second name, and nothing can be moved over one that is not empty.
-        Err(_) if fs::symlink_metadata(from).is_ok_and(|from| from.is_dir()) => {
-            return match fs::symlink_metadata(to) {
-                Err(error) if error.kind() == ErrorKind::NotFound => fs::rename(from, to),
-                _ => Err(ErrorKind::AlreadyExists.into()),
-            };
-        }
-        // Some file systems have no second names. Then whoever reads it at once can find only the beginning. If that is
-        // all there will ever be, it stays: by now it could be the file of somebody else.
-        Err(_) => {
-            let content = fs::read(from)?;
-            let mut file = File::create_new(to)?;
-            file.write_all(&content).and_then(|()| file.sync_all())?;
-        }
+        // A folder has no second name, and in some file systems nothing has.
+        Err(_) => vault::insist(|| os::move_new(from, to))?,
     }
-    let _ = fs::remove_file(from);
     Ok(())
 }
 
@@ -196,6 +194,53 @@ fn shared(options: &mut OpenOptions) -> &mut OpenOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder() -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("lemma-attempt-{}", vault::opaque().unwrap()));
+        fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_is_said_to_be_there_is_held() {
+        let folder = folder();
+        let path = folder.join("attempt.txt");
+        let mut file = AttemptFile::new(&path).unwrap();
+        file.put("First.\n").unwrap();
+        file.held = None;
+        // Nothing new, but nobody held it for a while.
+        file.put("First.\n").unwrap();
+        assert!(fs::write(&path, "theirs").is_err());
+        file.held = None;
+        fs::remove_file(&path).unwrap();
+        assert!(file.put("First.\n").is_err());
+        assert_eq!(fs::read_to_string(file.spare().unwrap()).unwrap(), "First.\n");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Like on a disk where no file has a second name.
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_moved_over_anything() {
+        let folder = folder();
+        let [from, to, inner] = ["from", "to", "inner"].map(|name| folder.join(name));
+        fs::write(&from, "ours").unwrap();
+        fs::write(&to, "").unwrap();
+        assert_eq!(os::move_new(&from, &to).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            (fs::read_to_string(&from).unwrap().as_str(), fs::read_to_string(&to).unwrap().as_str()),
+            ("ours", "")
+        );
+        fs::remove_file(&to).unwrap();
+        os::move_new(&from, &to).unwrap();
+        assert!(!from.exists() && fs::read_to_string(&to).unwrap() == "ours");
+        // An empty folder is something as well.
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&inner).unwrap();
+        assert!(os::move_new(&from, &inner).is_err() && from.exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     /// As if somebody had been there in the moment in which nobody holds it.
     #[test]

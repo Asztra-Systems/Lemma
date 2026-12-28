@@ -229,7 +229,7 @@ impl Recorder {
     /// What the user can change. The time that was set at the beginning is all there is, however often a run goes on.
     pub fn control(&self, persist: bool, limits: &Limits, amendments: Vec<String>) -> Control {
         let grant = Grant { cost: limits.cost, ..Grant::new(persist, limits.requests, self.deadline) };
-        Control::with(grant, amendments, self.clock.clone())
+        Control::with(grant, amendments, self.clock.clone(), (self.begun, self.owned.since))
     }
 
     /// Does what is left of a run, and keeps it all the while.

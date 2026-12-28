@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::cancel::{Cancel, lock};
 use crate::connect::{Auth, Connection, Services};
-use crate::engine::{Control, Conversation, Event, Failure, Limits};
+use crate::engine::{Control, Conversation, Event, Failure, Limits, Mode};
 use crate::history;
 use crate::once;
 use crate::os::{self, Cursor, Typed};
@@ -33,10 +33,13 @@ const BURST: Duration = Duration::from_millis(30);
 /// Once there are several lines it is a paste, and a busy computer may need longer for the rest of it.
 const PASTE: Duration = Duration::from_millis(200);
 const BUSY: &str = "Thinking. Ctrl+C stops.";
+const NATIVE_OFF: &str = "Native Persist is off again.";
 
 const HELP: &str = "\
 /persist       Keep working on the next question until it is settled
 /persist off   Go back to one answer per question
+/persist native
+               Not in this version: let OpenAI itself keep the model at it
 /limits        Show what Persist may use, or change it: /limits 30m 40 $5
 /stop          Stop the current answer, like Ctrl+C, or end what is paused
 /pause         Let the current step finish and then wait
@@ -78,7 +81,7 @@ pub fn run(
         open: None,
         is_stale: false,
         paper,
-        persist: false,
+        mode: Mode::Usual,
         preset: settings::Preset::default(),
         log,
     };
@@ -133,9 +136,9 @@ struct Chat {
     /// The store may know more about the conversation than this window, because something could not be saved.
     is_stale: bool,
     paper: Paper,
-    /// Persist applies to the next question only, or to a paused one if that goes on instead.
-    persist: bool,
-    /// What it may use then.
+    /// How to work on the next question. Persist also applies to a paused one if that goes on instead.
+    mode: Mode,
+    /// What it may use then, unless it is a usual one.
     preset: settings::Preset,
     /// Missing if nobody has asked for one.
     log: Option<Log>,
@@ -148,9 +151,9 @@ fn allowed(preset: &settings::Preset, connection: &Connection) -> Limits {
 }
 
 /// Who answers and who pays for that.
-fn who(connection: &Connection) -> String {
+fn who(connection: &Connection, mode: Mode) -> String {
     let billing = connection.auth.map(|auth| auth.billing()[0]);
-    std::iter::once(&*connection.name).chain(billing).collect::<Vec<_>>().join(" · ")
+    connection.answers(mode).into_iter().chain(billing).collect::<Vec<_>>().join(" · ")
 }
 
 /// The person wants to leave.
@@ -193,9 +196,13 @@ impl Chat {
             let (look, room) = (self.paper.look, self.paper.room());
             let rule = if look == Look::Plain { "-" } else { "─" };
             self.paper.aside(&(look.dim(&rule.repeat((room + 2).min(72))) + "\n"));
-            let persist = if self.persist { "Persist on" } else { "Persist off" };
-            let limits = if self.persist { screen::limits(&self.limits()) } else { Vec::new() };
-            let mut state = vec![&*connection.name, persist];
+            let limits = if self.mode == Mode::Usual { Vec::new() } else { screen::limits(&self.limits()) };
+            let mut state = connection.answers(self.mode);
+            state.extend(match self.mode {
+                Mode::Usual => Some("Persist off"),
+                Mode::Persist => Some("Persist on"),
+                Mode::Native => None,
+            });
             state.extend(limits.iter().map(String::as_str));
             state.push("/help");
             let billing = connection.auth.map_or(&[][..], Auth::billing);
@@ -235,9 +242,10 @@ impl Chat {
             Some(Command::Persist(true)) if self.connection.as_ref().is_some_and(|used| !used.traits.tools) => {
                 self.explain(&Failure::new(crate::turn::Reason::Paused, "persist_unsupported"), Place::Conversation);
             }
+            Some(Command::Native) => self.native(),
             Some(Command::Persist(on)) if self.persist_waiting(on, true) => {}
             Some(Command::Persist(true)) => {
-                self.persist = true;
+                self.mode = Mode::Persist;
                 self.note(&format!(
                     "Persist on for your next question, for up to {}. /persist off to cancel.{}",
                     screen::either(&screen::limits(&self.limits())),
@@ -245,7 +253,7 @@ impl Chat {
                 ));
             }
             Some(Command::Persist(false)) => {
-                self.persist = false;
+                self.mode = Mode::Usual;
                 self.note("Persist off.");
             }
             Some(Command::Stop) => self.give_up(),
@@ -272,6 +280,33 @@ impl Chat {
                 Ok(())
             }
         }
+    }
+
+    /// Goes back to one answer per question. Whoever has asked for what only a provider can do hears of it.
+    fn relax(&mut self) {
+        if std::mem::take(&mut self.mode) == Mode::Native {
+            self.note(NATIVE_OFF);
+        }
+    }
+
+    /// Lets the provider keep the model at the next question, if it can and if somebody knows what that may cost.
+    fn native(&mut self) {
+        let Some(connection) = &self.connection else { return };
+        let limits = self.preset.limits();
+        if let Err(code) = connection.supports(Mode::Native, &limits) {
+            self.explain(&Failure::new(crate::turn::Reason::Paused, code), Place::Conversation);
+            // What was asked for before is not what is wanted now, and nothing else takes its place.
+            if std::mem::take(&mut self.mode) != Mode::Usual {
+                self.note("Persist is off as well.");
+            }
+            return;
+        }
+        self.mode = Mode::Native;
+        self.note(&format!(
+            "Native Persist on for your next question, for up to {}. OpenAI manages the effort. This is an experiment, and \
+            one request can cost more than Lemma expects. /persist off to cancel.",
+            screen::either(&screen::limits(&limits))
+        ));
     }
 
     fn limits(&self) -> Limits {
@@ -311,12 +346,12 @@ impl Chat {
     fn status(&mut self) {
         let Some(connection) = &self.connection else { return self.note("Not connected. Type /account.") };
         let limits = screen::either(&screen::limits(&self.limits()));
-        let persist = if self.persist {
-            format!("Persist on for your next question, for up to {limits}.")
-        } else {
-            format!("Persist off. /persist gives your next question up to {limits}.")
+        let persist = match self.mode {
+            Mode::Usual => format!("Persist off. /persist gives your next question up to {limits}."),
+            Mode::Persist => format!("Persist on for your next question, for up to {limits}."),
+            Mode::Native => format!("Native Persist on for your next question, for up to {limits}."),
         };
-        let mut lines = vec![self.paper.look.own(&who(connection)), persist + &self.why_no_dollars()];
+        let mut lines = vec![self.paper.look.own(&who(connection, self.mode)), persist + &self.why_no_dollars()];
         lines.extend(self.standing());
         self.note(&lines.join("\n"));
     }
@@ -342,6 +377,7 @@ impl Chat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Persist(bool),
+    Native,
     Stop,
     Pause,
     /// What follows it is how much more the question may use.
@@ -376,6 +412,7 @@ impl Command {
         Some(match line.trim_end() {
             "/persist" | "/persist on" => Self::Persist(true),
             "/persist off" => Self::Persist(false),
+            "/persist native" => Self::Native,
             "/stop" => Self::Stop,
             "/pause" => Self::Pause,
             "/attempt" => Self::Attempt,
@@ -680,6 +717,7 @@ struct Running {
     recorder: Option<Arc<Recorder>>,
     /// The model can call tools, and Persist needs that.
     can_persist: bool,
+    is_native: bool,
     /// What Persist may use if somebody turns it on now.
     limits: Limits,
     /// Who answers and who pays.
@@ -1015,7 +1053,11 @@ fn during_a_run(run: &mut Running, message: String) -> Option<String> {
             let (attempt, _) = run.control.progress();
             let mut parts = vec![format!("Working, attempt {attempt}")];
             parts.extend(allowance(&run.control));
-            let persist = if run.control.grant().persist { "Persist on" } else { "Persist off" };
+            let persist = match run.control.grant().persist {
+                _ if run.is_native => "Native Persist on",
+                true => "Persist on",
+                false => "Persist off",
+            };
             let queued = match run.queued.len() {
                 0 => String::new(),
                 number => format!(", {number} queued"),
@@ -1055,6 +1097,10 @@ fn during_a_run(run: &mut Running, message: String) -> Option<String> {
             run.stop();
             return None;
         }
+        Some(Command::Persist(_) | Command::Native) if run.is_native => {
+            "OpenAI keeps the model at this question already. /stop ends it.".into()
+        }
+        Some(Command::Native) => "/persist native cannot change a question that is being answered.".into(),
         Some(Command::Persist(true)) if !run.can_persist => {
             screen::failure("persist_unsupported", None, None, Place::Menu)
         }
@@ -1109,6 +1155,7 @@ mod tests {
             transcript: Arc::new(Mutex::new(Transcript::begin(PAPER, None, None))),
             recorder: None,
             can_persist: true,
+            is_native: false,
             limits: Limits::standard(true),
             who: String::new(),
             queued: Vec::new(),
@@ -1206,6 +1253,8 @@ mod tests {
     fn a_command_is_one_line_with_a_slash() {
         assert_eq!(Command::of("/persist on  "), Some(Command::Persist(true)));
         assert_eq!(Command::of("/persist off"), Some(Command::Persist(false)));
+        assert_eq!(Command::of("/persist native"), Some(Command::Native));
+        assert_eq!(Command::of("/persist native 24h"), Some(Command::Unknown));
         assert_eq!(Command::of("/usr/bin"), Some(Command::Unknown));
         assert_eq!(Command::of("/steer only over ℚ"), Some(Command::Steer));
         assert_eq!(Command::of("/steering"), Some(Command::Unknown));

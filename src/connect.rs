@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::cancel::Cancel;
 #[cfg(feature = "chatgpt")]
 use crate::chatgpt::{ChatGpt, Plan};
-use crate::engine::{Checker, Failure, Limits, Provider};
+use crate::engine::{Checker, Failure, Limits, Mode, Provider};
 use crate::http::Client;
 use crate::price::{self, Tariff};
 use crate::provider::{Credential, EFFORTS, Listed, Traits, Vendor};
@@ -49,6 +49,8 @@ pub struct Services {
     pub anthropic: String,
     #[cfg(feature = "chatgpt")]
     pub chatgpt: Arc<ChatGpt>,
+    /// Whether OpenAI may keep a model at a question by itself.
+    pub native: bool,
 }
 
 impl Services {
@@ -69,6 +71,9 @@ impl Services {
             client: Arc::new(Client::new(true)),
             openai: openai::FACTS.api.into(),
             anthropic: anthropic::FACTS.api.into(),
+            // Such a response can go on for a day, and OpenAI does not say how often it reads everything again. So nobody
+            // can promise an amount that it keeps to. This stays off until somebody can.
+            native: false,
         })
     }
 
@@ -94,6 +99,7 @@ impl Services {
                     tariff,
                     credential,
                     measures: false,
+                    native: how.native,
                 })
             }
             Vendor::Anthropic => {
@@ -136,6 +142,8 @@ struct Use<'a> {
     instructions: &'static str,
     /// Missing if nobody can say what a request costs.
     tariff: Option<Tariff>,
+    /// Only for whoever has a key of their own for the command line.
+    native: bool,
 }
 
 fn home() -> io::Result<PathBuf> {
@@ -217,6 +225,8 @@ impl Auth {
 pub struct Connection {
     /// For the person using it.
     pub name: String,
+    /// The model without its effort.
+    pub label: String,
     /// `None` for the demo, which costs nothing.
     pub auth: Option<Auth>,
     /// Who pays, if the user of the command line can change that.
@@ -230,6 +240,8 @@ pub struct Connection {
     pub traits: Traits,
     /// Why there can be no limit in dollars, if there can be none.
     pub unpriced: Option<Refusal>,
+    /// Whether OpenAI can keep the model at a question by itself, and why not.
+    pub native: Result<(), Refusal>,
     /// Something to ask in an empty conversation.
     pub suggestion: &'static str,
     pub provider: Box<dyn Provider + Send>,
@@ -237,6 +249,25 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// What answers, and how. Effort is nothing that anybody else can choose where the provider does.
+    pub fn answers(&self, mode: Mode) -> Vec<&str> {
+        match mode {
+            Mode::Native => vec![&self.label, "Native Persist", "effort: OpenAI"],
+            _ => vec![&self.name],
+        }
+    }
+
+    /// Whether a question can be worked on like this within these limits.
+    pub fn supports(&self, mode: Mode, limits: &Limits) -> Result<(), Refusal> {
+        match mode {
+            Mode::Persist if !self.traits.tools => return Err("persist_unsupported"),
+            // Nobody has a plan for a day of work that has no end in dollars.
+            Mode::Native => self.native.and(limits.cost.map(drop).ok_or("native_uncapped"))?,
+            _ => {}
+        }
+        self.allows(limits)
+    }
+
     /// Whether this can keep to these limits. Nobody accepts a limit that could turn out to be none.
     pub fn allows(&self, limits: &Limits) -> Result<(), Refusal> {
         if limits.cost.is_none() {
@@ -422,21 +453,29 @@ pub fn connect(services: &Services, payer: Payer, choice: &Choice) -> Connection
     let traits = choice.traits(auth.vendor());
     let effort = EFFORTS.iter().find(|(effort, _)| choice.effort.as_deref() == Some(effort) && traits.accepts(effort));
     let tariff = auth.tariff(&choice.model);
+    let native = match auth {
+        _ if !services.native => Err("native_unavailable"),
+        Auth::ApiKey(Vendor::OpenAi) if openai::is_native(&choice.model) => Ok(()),
+        _ => Err("native_unsupported"),
+    };
     let how = Use {
         model: &choice.model,
         traits: traits.clone(),
         effort: effort.map(|(effort, _)| *effort),
         instructions: TERMINAL_INSTRUCTIONS,
         tariff: tariff.ok(),
+        native: native.is_ok(),
     };
     Connection {
         name: effort.map_or_else(|| choice.name.clone(), |(_, effort)| format!("{} · {effort}", choice.name)),
+        label: choice.name.clone(),
         auth: Some(auth),
         party: identity.map(|identity| party(identity, auth, choice)),
         effort: effort.map(|(effort, _)| *effort),
         rejected_effort: choice.effort.clone().filter(|_| effort.is_none()),
         traits,
         unpriced: tariff.err(),
+        native,
         suggestion: "Find a counterexample and check it",
         provider: services.provider(auth.vendor(), payer.workspace(), Box::new(payer.clone()), how),
         payer: Some(payer),
@@ -487,6 +526,7 @@ pub fn host<'a>(
         effort: None,
         instructions: INSTRUCTIONS,
         tariff: tariff.ok(),
+        native: false,
     };
     Ok(Connection {
         auth: Some(auth),
@@ -496,8 +536,10 @@ pub fn host<'a>(
         rejected_effort: None,
         traits,
         unpriced: tariff.err(),
+        native: Err("native_unavailable"),
         suggestion: "",
         provider: services.provider(host.vendor, key.saved.workspace.as_deref(), Box::new(key.clone()), how),
+        label: choice.name.clone(),
         name: choice.name,
         checker: None,
     })
@@ -669,6 +711,7 @@ pub fn demo() -> Connection {
     let traits = Traits { tools: true, ..Traits::default() };
     Connection {
         name: name(),
+        label: name(),
         auth: None,
         payer: None,
         party: Some(Party { payer, auth: None, provider, model, label: name(), traits: None }),
@@ -676,6 +719,7 @@ pub fn demo() -> Connection {
         rejected_effort: None,
         traits,
         unpriced: Some("cost_unsupported"),
+        native: Err("native_unavailable"),
         suggestion: crate::demo::QUESTION,
         provider: Box::new(crate::demo::Script),
         checker: Some(&crate::demo::SquareZero),

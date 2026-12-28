@@ -76,7 +76,7 @@ fn once(server: &Server) -> (Outcome, String) {
 /// What one request brings, without anybody who decides what it means.
 fn sample(server: &Server) -> (Result<Sample, Failure>, String) {
     let (items, mut shown) = ([Item::User("Hello".into())], String::new());
-    let request = Request { items: &items, deadline: None, output: None, only_words: false };
+    let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
     let sample = provider(server).sample(&request, &Cancel::default(), &mut |text| shown.push_str(text));
     (sample, shown)
 }
@@ -443,7 +443,7 @@ fn results_follow_their_calls_in_order_whenever_they_arrive() {
     items.push(Item::Guidance("More.".into()));
     let mut provider = provider(&server);
     let mut again = |items: &[Item]| {
-        let request = Request { items, deadline: None, output: None, only_words: false };
+        let request = Request { items, deadline: None, output: None, only_words: false, is_native: false };
         provider.sample(&request, &Cancel::default(), &mut |_| {}).map(|sample| sample.text)
     };
     assert_eq!(again(&items), Ok("Done.".into()));

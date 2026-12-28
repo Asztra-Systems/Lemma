@@ -14,6 +14,7 @@ use crate::context::{self, Finding, Frame, NOTE, RECALL, Recalled, Room, Task, n
 use crate::http::Course;
 use crate::price::{self, Tariff};
 use crate::provider::Thoughts;
+use crate::store;
 use crate::turn::{Bound, Grant, Hold, Idle, Next, Reason, Report, Step, Turn};
 
 pub const CUT_SHORT: &str = "Lemma note: work on the previous message ended early. \
@@ -39,6 +40,9 @@ pub const CUT_OFF: &str = "Lemma note: your last reply broke off before it was c
 /// Follows [`AMENDED`] if the model can report.
 const DEAL_WITH: &str = "Before you report the question as settled, deal with it, and say in the report how you did.";
 pub const NOT_RUN: &str = "Not run. The user's request ended first.";
+/// For a call that was finished in a reply that was not, once somebody can go on with the question.
+const BROKE_OFF: &str =
+    "Not run. Your reply broke off before it was complete. Ask for this again if you still need it.";
 const UNKNOWN_TOOL: &str = "There is no such tool.";
 const DENIED: &str = "Not run. This is not allowed.";
 const UNRESOLVED: &str = "Lemma was interrupted while this ran. Nobody has confirmed whether it took effect.";
@@ -58,6 +62,13 @@ const RECORDED: &str = "Recorded.";
 const ONLY_NOTED: &str = "Recorded. A note is not an attempt, so go on with the question now.";
 const NOT_NOW: &str =
     "Your notes are kept. But now the question needs words, so work on it in your reply, without a call.";
+/// What a provider says when the time that it keeps the model at a question is over, and what Lemma says itself.
+const OUT_OF_TIME: &str = "reasoning_deadline_exceeded";
+/// More than what the clock adds to a request, in bytes.
+const CLOCK: u64 = 200;
+/// How long before that time a request leaves at the latest, in milliseconds. The clocks differ, and the way takes a while.
+/// Whatever comes too late is turned down for good.
+const LEAD: i64 = 60_000;
 /// Whatever stands next to a call or a longer note is a remark about it, unless it has more bytes than this.
 const REMARK: usize = 400;
 /// Only what follows counts as the answer, so a reference to earlier words would not do.
@@ -162,6 +173,25 @@ impl Conversation {
         let from = from.saturating_sub(self.before + 1) as usize;
         let rest: u64 = self.items.get(from..).unwrap_or_default().iter().map(context::size).sum();
         rest + if is_counted { tokens } else { 0 }
+    }
+
+    /// Lets the provider's own time begin anew.
+    fn renew(&mut self, native: &Native) {
+        let renewal = RawValue::from_string(native.renewal.into()).expect("it is JSON");
+        self.items.push(Item::Model(vec![renewal]));
+    }
+
+    /// Takes over a response, and from its provider how many tokens there are now.
+    fn grow(&mut self, replay: Vec<Box<RawValue>>, usage: Option<Usage>, room: &Room, is_native: bool) {
+        let is_plausible = context::is_plausible(self, room);
+        // Such a response can have read all of it more than once, and that makes it no longer than it is.
+        let most = if is_native { self.weight() + room.base } else { u64::MAX };
+        self.items.push(Item::Model(replay));
+        let usage = usage.map(|usage| Usage { input: usage.input.min(most), ..usage });
+        if let Some(usage) = usage.filter(is_plausible) {
+            self.frame.tokens = usage.input.saturating_add(usage.output);
+            self.frame.counted = self.last();
+        }
     }
 
     /// What no [`Journal`] has yet.
@@ -271,6 +301,9 @@ pub struct Sample {
     pub course: Option<Course>,
     /// Missing if nobody has asked for it, or if this provider has nothing to say about it.
     pub thoughts: Option<Box<Thoughts>>,
+    /// Until when the provider lets the model work on this question, in milliseconds since 1970. Missing if it has not said
+    /// anything about that, and then what it has said before still counts.
+    pub cutoff: Option<i64>,
 }
 
 /// What one response has used, as its provider counts.
@@ -370,12 +403,24 @@ pub struct Failure {
     pub course: Option<Box<Course>>,
     /// Like [`Sample::thoughts`].
     pub thoughts: Option<Box<Thoughts>>,
+    /// What had been finished by then, if the provider takes that back.
+    pub rest: Option<Box<Rest>>,
+}
+
+/// The finished parts of a response that is not complete.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rest {
+    /// Like [`Sample::replay`].
+    pub replay: Vec<String>,
+    pub calls: Vec<Call>,
+    /// Like [`Sample::cutoff`].
+    pub cutoff: Option<i64>,
 }
 
 impl Failure {
     pub fn new(reason: Reason, code: impl Into<Cow<'static, str>>) -> Self {
         let (code, fate) = (code.into(), Fate::Unknown);
-        Self { reason, code, detail: None, told: None, fate, usage: None, course: None, thoughts: None }
+        Self { reason, code, detail: None, told: None, fate, usage: None, course: None, thoughts: None, rest: None }
     }
 }
 
@@ -395,6 +440,20 @@ pub struct Request<'a> {
     pub output: Option<u64>,
     /// The response has to be words. It may call no tool this time.
     pub only_words: bool,
+    /// The provider itself keeps the model at this question, as [`Provider::native`] says.
+    pub is_native: bool,
+}
+
+/// What it means that a provider keeps a model at one question by itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Native {
+    /// How long the provider allows for that. It says nothing about what the user allows.
+    pub term: Duration,
+    /// How often Lemma expects the model to read everything for one response, at most. The provider promises nothing about
+    /// that, so what is reserved for a request can turn out to be too little.
+    pub reads: u64,
+    /// The entry of a history that begins this time anew, in the words of the provider.
+    pub renewal: &'static str,
 }
 
 pub trait Provider {
@@ -413,6 +472,16 @@ pub trait Provider {
     /// What requests cost. Missing if they cost nothing for each token, or if nobody can say.
     fn tariff(&self) -> Option<Tariff> {
         None
+    }
+
+    /// Missing if this provider cannot keep the model at a question by itself, or not here.
+    fn native(&self) -> Option<Native> {
+        None
+    }
+
+    /// Whether these contain what only a request like that can take back.
+    fn is_timed(&self, _: &[Item]) -> bool {
+        false
     }
 }
 
@@ -563,6 +632,10 @@ pub struct Outcome {
     pub evidence: Option<String>,
     /// How many additions to the question nobody has dealt with.
     pub unaddressed: u32,
+    /// The last request has cost more than what was reserved for it.
+    pub is_overrun: bool,
+    /// Nobody knows how the last request has ended.
+    pub is_unresolved: bool,
     /// What it has cost or may still turn out to cost. Missing if there are no prices.
     pub cost: Option<i64>,
     pub requests: u32,
@@ -617,6 +690,9 @@ pub struct Work {
     /// A request has cost more than it could have. Then nobody knows what another one would cost.
     #[serde(default)]
     is_overrun: bool,
+    /// Only for whoever is there now.
+    #[serde(skip)]
+    is_unresolved: bool,
     /// Nobody knows what one of the requests has cost, and nothing is reserved for it either.
     #[serde(default)]
     is_uncounted: bool,
@@ -628,6 +704,20 @@ pub struct Work {
     /// The last reply has not come to its end, and the model has not been told.
     #[serde(default)]
     is_cut_off: bool,
+    /// The provider itself keeps the model at this question. That never changes.
+    #[serde(default, skip_serializing_if = "is_not")]
+    pub is_native: bool,
+    /// Until when it may do so, in milliseconds since 1970. Only what somebody asks for moves this further away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cutoff: Option<i64>,
+    /// Somebody has asked for more of this time after it was over.
+    #[serde(default, skip_serializing_if = "is_not")]
+    renews: bool,
+}
+
+/// What only a few questions need is not saved with all the others.
+fn is_not(value: &bool) -> bool {
+    !value
 }
 
 impl Work {
@@ -640,6 +730,24 @@ impl Work {
         let mut work = Self { question: conversation.last(), ..Self::default() };
         work.turn.take(Step::Submitted, persist);
         work
+    }
+
+    /// The same for any way of working. A question that the provider itself keeps the model at has one attempt, however
+    /// long that takes, and a time of its own.
+    pub fn begin_as(
+        conversation: &mut Conversation,
+        prompt: String,
+        tool: Option<Tool>,
+        mode: Mode,
+        provider: &dyn Provider,
+    ) -> Self {
+        // The provider begins it anew only after what it takes for a final answer, unless somebody says so.
+        if mode == Mode::Native
+            && let Some(native) = provider.native().filter(|_| provider.is_timed(conversation.active()))
+        {
+            conversation.renew(&native);
+        }
+        Self { is_native: mode == Mode::Native, ..Self::begin(conversation, prompt, tool, mode == Mode::Persist) }
     }
 
     /// Gives up what was left to do. Every recorded call keeps a result, or the next request would be malformed.
@@ -726,7 +834,13 @@ impl Work {
     }
 
     /// Books what a request has turned out to cost. Whatever nobody knows stays reserved.
+    /// Whatever the provider says about its time, it gets no longer than it was given.
+    fn shorten(&mut self, said: Option<i64>) {
+        self.cutoff = self.cutoff.map(|cutoff| said.map_or(cutoff, |said| said.min(cutoff)));
+    }
+
     fn settle(&mut self, settled: &Settled) {
+        self.is_unresolved = settled.fate == Some(Fate::Unknown);
         let reserved = std::mem::take(&mut self.reserved);
         match settled.cost {
             Some(cost) => {
@@ -824,6 +938,8 @@ impl Settled {
             Ok(sample) => (None, sample.usage, &sample.trace),
             Err(failure) => (Some(failure.fate), failure.usage.as_deref().copied(), &failure.detail),
         };
+        // Every response has read something, so this says nothing.
+        let usage = usage.filter(|usage| usage.input > 0);
         let sample = reply.as_ref().ok();
         let cost = match fate {
             Some(Fate::Unsent | Fate::Rejected) => Some(0),
@@ -861,6 +977,18 @@ pub struct Limits {
     pub cost: Option<i64>,
 }
 
+/// How a question is worked on. The two that take longer exclude each other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Until there is an answer.
+    #[default]
+    Usual,
+    /// Until the question is settled, as far as Lemma can tell.
+    Persist,
+    /// For as long as the provider itself keeps the model at it.
+    Native,
+}
+
 impl Limits {
     pub const PERSIST_TIME: Duration = Duration::from_secs(15 * 60);
 
@@ -878,10 +1006,15 @@ pub struct Control {
     requests: AtomicU32,
     attempts: AtomicU32,
     spent: AtomicI64,
+    /// One moment, and the time of day in milliseconds since 1970 that it had. Nothing that happens to the time of day
+    /// later changes how much time has passed.
+    began: (Instant, i64),
 }
 
 struct Hand {
     grant: Grant,
+    /// Persist stays off, because the provider does something like it.
+    is_native: bool,
     /// Additions to the question that no request contains yet.
     amendments: Vec<String>,
     /// Nothing can reach the run any more.
@@ -896,15 +1029,18 @@ impl Control {
     }
 
     pub fn with_clock(persist: bool, limits: Limits, clock: Clock) -> Self {
-        let deadline = limits.time.and_then(|time| clock().checked_add(time));
+        let now = clock();
+        let deadline = limits.time.and_then(|time| now.checked_add(time));
         let grant = Grant { cost: limits.cost, ..Grant::new(persist, limits.requests, deadline) };
-        Self::with(grant, Vec::new(), clock)
+        Self::with(grant, Vec::new(), clock, (now, store::wall()()))
     }
 
-    /// Goes on with what was allowed before, and with what no request contained by then.
-    pub fn with(grant: Grant, amendments: Vec<String>, clock: Clock) -> Self {
-        let hand = Hand { grant, amendments, is_over: false, is_admitting: false };
+    /// Goes on with what was allowed before, and with what no request contained by then. The time of day counts from one
+    /// moment on.
+    pub fn with(grant: Grant, amendments: Vec<String>, clock: Clock, began: (Instant, i64)) -> Self {
+        let hand = Hand { grant, is_native: false, amendments, is_over: false, is_admitting: false };
         Self {
+            began,
             cancel: Cancel::default(),
             hand: Mutex::new(hand),
             admitted: Condvar::new(),
@@ -913,6 +1049,12 @@ impl Control {
             attempts: AtomicU32::new(1),
             spent: AtomicI64::new(0),
         }
+    }
+
+    /// The time of day, in milliseconds since 1970.
+    fn time(&self) -> i64 {
+        let passed = self.now().saturating_duration_since(self.began.0).as_millis();
+        self.began.1.saturating_add(i64::try_from(passed).unwrap_or(i64::MAX))
     }
 
     pub fn stop(&self) {
@@ -925,10 +1067,19 @@ impl Control {
         lock(&self.hand).grant.paused = true;
     }
 
+    /// Persist stays off from now on. The provider does something like it, and one inside the other would be no limit.
+    fn begin_native(&self) {
+        let mut hand = lock(&self.hand);
+        (hand.is_native, hand.grant.persist) = (true, false);
+    }
+
     /// Turns Persist on or off. The first time that it is on, the question gets these limits. They stay from then on, and
     /// only a lower amount of money counts later as well.
     pub fn set_persist(&self, on: bool, limits: &Limits) {
         let mut hand = lock(&self.hand);
+        if hand.is_native {
+            return;
+        }
         let grant = &mut hand.grant;
         grant.persist = on;
         if on && grant.deadline.is_none() {
@@ -1103,10 +1254,17 @@ pub fn go_on(
     if work.question == 0 {
         work.locate(conversation);
     }
+    let native = provider.native().filter(|_| work.is_native);
+    if work.is_native {
+        control.begin_native();
+    } else if provider.is_timed(conversation.active()) {
+        // Nobody says what becomes of such items in a usual request, so it begins a new window without them.
+        conversation.frame.spoil(conversation.last());
+    }
     // The request before which the last window began, and whether windows have to be smaller than usual.
     let (mut rolled, mut is_tight) = (0, false);
-    // Nobody has turned away a request yet that allowed no tools.
-    let mut can_withhold = true;
+    // Nobody has turned away a request yet that allowed no tools. A native one always has to allow the clock.
+    let mut can_withhold = !work.is_native;
     let is_too_long = |failure: &Failure| failure.fate == Fate::Rejected && failure.code == "context_length_exceeded";
     // Only a provider that names this field has turned it down. Whatever else is wrong would still be wrong without it.
     let is_turned_down = |failure: &Failure| {
@@ -1163,6 +1321,18 @@ pub fn go_on(
             Next::Sample | Next::Attempt => {
                 let admission = Admission(control);
                 let grant = control.grant();
+                let is_late = !work.renews && work.cutoff.is_some_and(|cutoff| cutoff - LEAD <= control.time());
+                if work.is_native && (native.is_none() || is_late) {
+                    work.turn.withdraw(next);
+                    control.give_back(amendments);
+                    is_open = recovers;
+                    if native.is_none() {
+                        break (Reason::Paused, Some("native_unsupported".into()));
+                    }
+                    // Whoever goes on after this has asked for more time.
+                    work.renews = true;
+                    break (Reason::Incomplete, Some(OUT_OF_TIME.into()));
+                }
                 let (number, attempt) = (work.turn.requests, work.turn.attempts);
                 let attempts_again = (next == Next::Attempt)
                     .then(|| another_attempt(&work.turn, &grant, control.now(), work.last_check.as_deref()));
@@ -1172,6 +1342,7 @@ pub fn go_on(
                 let owes_words = work.turn.owes_words();
                 coming += if owes_words { ONLY_WORDS.len() as u64 } else { 0 };
                 coming += if work.is_cut_off { CUT_OFF.len() as u64 } else { 0 };
+                coming += native.map_or(0, |native| native.renewal.len() as u64 + CLOCK);
                 if grant.persist {
                     coming += context::size(&Item::Offer(REPORT)) + context::size(&Item::Offer(NOTE));
                 }
@@ -1201,7 +1372,7 @@ pub fn go_on(
                     is_open = true;
                     break (Reason::Paused, Some("context_full".into()));
                 }
-                let mut quote = None;
+                let (mut quote, mut earlier) = (None, None);
                 if let Some(cap) = grant.cost {
                     if tariff.is_none() || work.is_uncounted {
                         work.turn.withdraw(next);
@@ -1212,10 +1383,12 @@ pub fn go_on(
                     }
                     let input = conversation.weight() + coming + room.base;
                     let left = cap.saturating_sub(work.spent);
-                    let output =
-                        tariff.filter(|_| !work.is_overrun).and_then(|tariff| tariff.output(left, input, room.output));
-                    quote =
-                        output.zip(tariff).and_then(|(output, tariff)| Some((output, tariff.worst(input, output)?)));
+                    let reads = native.map_or(1, |native| native.reads);
+                    let tariff = tariff.filter(|_| !work.is_overrun);
+                    let output = tariff.and_then(|tariff| tariff.output(left, input, room.output, reads));
+                    quote = output
+                        .zip(tariff)
+                        .and_then(|(output, tariff)| Some((output, tariff.worst(input, output, reads)?)));
                     if quote.is_none() {
                         control.give_back(amendments);
                         // No amount helps if nobody knows what a request can cost.
@@ -1262,6 +1435,18 @@ pub fn go_on(
                     work.begins = conversation.last();
                 }
                 work.must_say |= grant.persist && !work.unaddressed(conversation).is_empty();
+                if let Some(native) = native {
+                    // Without anything about time in this window, the provider begins again by itself.
+                    if std::mem::take(&mut work.renews) {
+                        work.cutoff = None;
+                        if provider.is_timed(conversation.active()) {
+                            conversation.renew(&native);
+                        }
+                    }
+                    earlier = work.cutoff;
+                    let term = i64::try_from(native.term.as_millis()).unwrap_or(i64::MAX);
+                    work.cutoff = work.cutoff.or(Some(control.time().saturating_add(term)));
+                }
                 for text in &amendments {
                     emit(Event::Amended(text));
                     work.spoken = false;
@@ -1283,6 +1468,7 @@ pub fn go_on(
                 if !control.still_lets_go(&work.turn) {
                     let unsent = Settled { has_rolled, attempt, ..Settled::unsent(number) };
                     work.settle(&unsent);
+                    work.cutoff = earlier;
                     control.spent.store(work.spent, Ordering::SeqCst);
                     emit(Event::Settled(&unsent, Asked::default()));
                     settled = Some(unsent);
@@ -1292,7 +1478,8 @@ pub fn go_on(
                 let output = quote.map(|(output, _)| output);
                 let deadline = control.grant().deadline;
                 let only_words = owes_words && can_withhold;
-                let request = Request { items: conversation.active(), deadline, output, only_words };
+                let is_native = work.is_native;
+                let request = Request { items: conversation.active(), deadline, output, only_words, is_native };
                 let has_tools = request.items.iter().any(|item| matches!(item, Item::Offer(_)));
                 let tools = has_tools.then_some(if only_words { "none" } else { "auto" });
                 let (mut fresh, spoken) = (true, &mut work.spoken);
@@ -1309,6 +1496,10 @@ pub fn go_on(
                 });
                 let ended = Settled { has_rolled, attempt, tools, ..Settled::of(number, &reply, tariff.as_ref()) };
                 work.settle(&ended);
+                if matches!(ended.fate, Some(Fate::Unsent | Fate::Rejected)) {
+                    // Nothing has begun with it, so no time has either.
+                    work.cutoff = earlier;
+                }
                 control.spent.store(work.spent, Ordering::SeqCst);
                 let calls = reply.as_ref().map_or(&[][..], |sample| &sample.calls);
                 emit(Event::Settled(&ended, Asked::of(calls, checker)));
@@ -1372,10 +1563,25 @@ pub fn go_on(
                             // Nothing that could change would let it go on.
                             failure.reason = Reason::Failed;
                         }
-                        work.is_cut_off |= goes_on && matches!(failure.fate, Fate::Ended | Fate::Unknown);
+                        let has_declined = failure.reason == Reason::Refused;
+                        let rest = failure.rest.take().filter(|_| goes_on || has_declined);
+                        conversation.mood.unanswered &= !has_declined || rest.is_none();
+                        work.is_cut_off |=
+                            goes_on && rest.is_none() && matches!(failure.fate, Fate::Ended | Fate::Unknown);
+                        if let Some(rest) = rest {
+                            work.shorten(rest.cutoff);
+                            let replay =
+                                rest.replay.into_iter().filter_map(|item| RawValue::from_string(item).ok()).collect();
+                            conversation.grow(replay, failure.usage.as_deref().copied(), &room, work.is_native);
+                            for call in rest.calls {
+                                conversation.result(call.id, BROKE_OFF, true);
+                            }
+                        }
+                        work.renews |= work.is_native && failure.code == OUT_OF_TIME;
                         break (failure.reason, Some(failure.code));
                     }
                 };
+                work.shorten(sample.cutoff);
                 if sample.refused {
                     // Without any words about that in the history, the question would look as if it were still open.
                     conversation.mood.unanswered = sample.replay.is_empty();
@@ -1433,12 +1639,7 @@ pub fn go_on(
                         emit(Event::Addressed { item, how: &how });
                     }
                 }
-                let is_plausible = context::is_plausible(conversation, &room);
-                conversation.items.push(Item::Model(sample.replay));
-                if let Some(usage) = sample.usage.filter(is_plausible) {
-                    conversation.frame.tokens = usage.input.saturating_add(usage.output);
-                    conversation.frame.counted = conversation.last();
-                }
+                conversation.grow(sample.replay, sample.usage, &room, work.is_native);
                 // Notes, and remarks about them, are nothing that a person could use. A finished attempt says more than
                 // one that has only begun.
                 let is_whole = !has_calls && !is_idle && said > 0;
@@ -1690,6 +1891,8 @@ fn finish(
         detail,
         evidence,
         unaddressed,
+        is_overrun: work.is_overrun,
+        is_unresolved: work.is_unresolved,
         cost: Some(work.spent).filter(|_| has_prices && !work.is_uncounted),
         requests,
         checks,

@@ -171,8 +171,24 @@ pub fn is_label(text: &str) -> bool {
 
 /// What to tell a person about how a run ended. A plain answer needs no comment.
 pub fn ending(outcome: &Outcome, vendor: Option<Vendor>, place: Place) -> Option<String> {
-    let ended = ended(outcome.reason, outcome.code.as_deref(), outcome.detail.as_deref(), vendor, place);
+    let mut ended = ended(outcome.reason, outcome.code.as_deref(), outcome.detail.as_deref(), vendor, place);
+    if let Some(overrun) = overrun(outcome) {
+        // The limit itself does not have to be reached then.
+        let earlier = ended.filter(|_| outcome.reason != Reason::Limit(Bound::Cost)).map(|ended| ended + " ");
+        ended = Some(earlier.unwrap_or_default() + &overrun);
+    }
     if outcome.is_open { ended } else { with_open(ended, outcome.unaddressed) }
+}
+
+/// Says that a request was dearer than anybody could have expected, if it was.
+pub fn overrun(outcome: &Outcome) -> Option<String> {
+    let why = "the last request has cost more than Lemma had reserved for it.";
+    let text = match outcome.reason {
+        Reason::Limit(Bound::Cost) => format!("Nothing more was sent, because {why}"),
+        _ => why.replacen('t', "T", 1),
+    };
+    let all = outcome.cost.map(|cost| format!(" This question has cost {} so far.", dollars(cost, true)));
+    outcome.is_overrun.then(|| text + &all.unwrap_or_default())
 }
 
 /// Also says that something which the user has added is still open.
@@ -226,7 +242,8 @@ pub fn ended(
             "The reply was cut short because this conversation is as long as the model can read.".into()
         }
         Reason::Incomplete if code() == "reasoning_deadline_exceeded" => {
-            "The reply was cut short because the model has thought for as long as its provider allows.".into()
+            let name = vendor.map_or("the provider", |vendor| vendor.facts().name);
+            format!("{name}'s time for this question is over, and there is no answer yet.")
         }
         Reason::Incomplete => {
             let more = detail.filter(|_| code() == "unknown").map(|detail| format!(", {detail}")).unwrap_or_default();
@@ -262,6 +279,10 @@ pub fn no_dollars(code: &str) -> &'static str {
         _ => "Lemma does not know what this model costs, so there is no limit in dollars.",
     }
 }
+
+/// What to say if nobody knows how a request has ended and the provider can go on with it for a day.
+pub const NOT_CONFIRMED: &str = "The connection is closed, but OpenAI does not confirm that it has stopped, so the last \
+    request can still cost something.";
 
 /// For example `15 minutes`, `24 requests` and `$2.00`.
 pub fn limits(limits: &Limits) -> Vec<String> {
@@ -333,8 +354,11 @@ pub fn spent(spent: &Spent) -> String {
     if spent.cost > 0 {
         let _ = write!(text, " At list prices that is {}.", dollars(spent.cost, true));
     }
+    if spent.overrun > 0 {
+        let _ = write!(text, " That is {} more than its limit.", dollars(spent.overrun, true));
+    }
     if spent.reserved > 0 {
-        let _ = write!(text, " What nobody knows may have cost up to {}.", dollars(spent.reserved, true));
+        let _ = write!(text, " For what nobody knows, Lemma has set {} aside.", dollars(spent.reserved, true));
     }
     // Where nothing has a price, nobody expects one.
     if spent.unpriced > 0 && spent.is_priced {
@@ -578,6 +602,22 @@ fn meaning(code: &str) -> Option<Meaning> {
         "persist_unsupported" => {
             ("Persist needs a model that is known to use tools, and nobody has said that about this one.", OTHER_MODEL)
         }
+        "native_unavailable" => (
+            "OpenAI's own persistent reasoning is an experiment, and nobody can say yet what one request with it costs at \
+                most. So this version of Lemma does not use it, and nothing was sent. Lemma's own Persist is /persist, or \
+                --persist for lemma run.",
+            None,
+        ),
+        "native_unsupported" => (
+            "OpenAI's own persistent reasoning needs an OpenAI API key and GPT-6.3 Astra, so nothing was sent. Lemma's own \
+                Persist is /persist, or --persist for lemma run.",
+            None,
+        ),
+        "native_uncapped" => (
+            "OpenAI's own persistent reasoning needs a limit in dollars, so nothing was sent. That is /limits $2, or \
+                --max-cost for lemma run.",
+            None,
+        ),
         "cost_of_plan" => (
             "A ChatGPT plan has no price for each request, so nothing can be limited in dollars. Limit the time or the \
                 requests instead.",
@@ -802,7 +842,7 @@ mod tests {
     use crate::turn::Idle;
 
     const OPENAI: Option<Vendor> = Some(Vendor::OpenAi);
-    const KEY_FAILURES: [&str; 58] = [
+    const KEY_FAILURES: [&str; 61] = [
         "bio_policy",
         "content_policy_violation",
         "cyber_policy",
@@ -814,6 +854,9 @@ mod tests {
         "ambiguous_connection",
         "effort_unsupported",
         "persist_unsupported",
+        "native_unavailable",
+        "native_unsupported",
+        "native_uncapped",
         "workspace_required",
         "action_unresolved",
         "authentication_error",
@@ -934,27 +977,46 @@ mod tests {
         );
     }
 
+    fn outcome(reason: Reason, code: Option<std::borrow::Cow<'static, str>>) -> Outcome {
+        Outcome {
+            reason,
+            answer: String::new(),
+            code,
+            detail: None,
+            evidence: None,
+            unaddressed: 0,
+            is_overrun: false,
+            is_unresolved: false,
+            cost: None,
+            requests: 1,
+            checks: 0,
+            attempts: 0,
+            is_open: false,
+            idle: Idle::default(),
+            draft: None,
+            is_lost: false,
+        }
+    }
+
+    /// The limit does not have to be reached for that.
+    #[test]
+    fn a_request_that_was_too_dear_is_the_reason_why_nothing_follows() {
+        let cost = Some(4 * crate::price::DOLLAR);
+        let end = |reason| {
+            let outcome = Outcome { is_overrun: true, cost, ..outcome(reason, None) };
+            ending(&outcome, OPENAI, Place::Conversation).unwrap()
+        };
+        let expected = "Nothing more was sent, because the last request has cost more than Lemma had reserved for it. \
+            This question has cost $4.00 so far.";
+        assert_eq!(end(Reason::Limit(Bound::Cost)), expected);
+        assert!(end(Reason::Limit(Bound::Time)).starts_with("Time limit reached. The last request has cost more"));
+        assert!(end(Reason::Answered).starts_with("The last request has cost more"));
+    }
+
     #[test]
     fn a_reply_without_text_is_not_called_a_cut_one() {
         let end = |code: &'static str| {
-            let (code, answer) = (Some(code.into()), String::new());
-            let reason = Reason::Incomplete;
-            let outcome = Outcome {
-                reason,
-                answer,
-                code,
-                detail: None,
-                evidence: None,
-                unaddressed: 0,
-                cost: None,
-                requests: 1,
-                checks: 0,
-                attempts: 0,
-                is_open: false,
-                idle: Idle::default(),
-                draft: None,
-                is_lost: false,
-            };
+            let outcome = outcome(Reason::Incomplete, Some(code.into()));
             ending(&outcome, OPENAI, Place::Conversation).unwrap()
         };
         assert_eq!(end("empty_response"), "The model sent no text. Ask again.");

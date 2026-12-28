@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::attempt::AttemptFile;
 use crate::chat;
 use crate::connect::{self, Auth, Connection, Services, Wish};
-use crate::engine::{Failure, Limits};
+use crate::engine::{Failure, Limits, Mode};
 use crate::history;
 use crate::http::{has_key, is_harmless};
 use crate::once::{self, Once, note};
@@ -68,7 +68,7 @@ enum Command {
 struct Options {
     demo: bool,
     wish: Wish,
-    persist: bool,
+    mode: Mode,
     requests: Option<u32>,
     time: Option<Duration>,
     /// See [`price::amount`].
@@ -172,6 +172,8 @@ Options for run:
 {PAYERS}  --persist                   Keep working until the question is settled, for
                               up to {minutes} minutes, {requests} requests and {dollars} with a
                               key, or what /limits has set instead
+  --native-persist            Not in this version: let OpenAI itself keep
+                              GPT-6.3 Astra at the question
   --model ID                  Use this model for this run only
   --effort LEVEL              Let it think low, medium, high, xhigh or max
   --time 15m                  End the run after this long (s, m, h, up to 24h)
@@ -231,7 +233,7 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
             }
         },
     };
-    let plan = Plan { auth: connection.auth, model, effort: connection.effort, persist: options.persist, limits };
+    let plan = Plan { auth: connection.auth, model, effort: connection.effort, mode: options.mode, limits };
     let path = options.attempt.as_deref();
     let Ok(attempt) = path.map(AttemptFile::new).transpose() else {
         note("The attempt needs a new file that can be replaced, in a folder that exists, so nothing was sent.");
@@ -249,9 +251,10 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
         }
     };
     if let Some(auth) = connection.auth {
-        note(&screen::Look::Plain.own(&format!("{} · {}", connection.name, auth.billing()[0])));
+        let answers = connection.answers(options.mode).join(" · ");
+        note(&screen::Look::Plain.own(&format!("{answers} · {}", auth.billing()[0])));
     }
-    let once = Once { prompt, persist: options.persist, limits, counts: options.demo, report, attempt };
+    let once = Once { prompt, mode: options.mode, limits, counts: options.demo, report, attempt };
     let status = once::run(once, connection);
     if let Some(services) = services {
         settle(&services);
@@ -302,7 +305,7 @@ struct Ready {
 /// The connection that was chosen before, with the model and the effort that this run is to have.
 fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<Ready, String> {
     let limits = |preset: Preset| {
-        let usual = if options.persist { preset.limits() } else { Limits::standard(false) };
+        let usual = if options.mode == Mode::Usual { Limits::standard(false) } else { preset.limits() };
         Limits {
             requests: options.requests.unwrap_or(usual.requests),
             time: options.time.or(usual.time),
@@ -315,6 +318,9 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
         return Ok(Ready { connection: connect::demo(), model: None, limits, services: None });
     }
     let services = shared(services().map_err(|_| NO_PLACE)?);
+    if options.mode == Mode::Native && !services.native {
+        return Err(screen::failure("native_unavailable", None, None, Place::Shell));
+    }
     let explain =
         |vendor, failure: Failure| screen::failure(&failure.code, failure.detail.as_deref(), vendor, Place::Shell);
     let (auth, choice) =
@@ -323,7 +329,7 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
     let choice = choice.with(auth.vendor(), options.model.as_deref(), options.effort);
     let connection = connect::open(&services, auth, &choice).map_err(|failure| explain(vendor, failure))?;
     let refused = |code| Err(screen::failure(code, None, vendor, Place::Shell));
-    if connection.rejected_effort.is_some() {
+    if connection.rejected_effort.is_some() && options.mode != Mode::Native {
         // Only whoever has named a model and no effort can have meant something else than what was saved.
         if options.model.is_none() || options.effort.is_some() {
             return refused("effort_unsupported");
@@ -333,12 +339,9 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
             "The effort that you usually use is not known to be available for {model}, so the model decides."
         ));
     }
-    if options.persist && !connection.traits.tools {
-        return refused("persist_unsupported");
-    }
     let mut limits = limits(settings::load(&services.home).persist);
-    if let Err(code) = connection.allows(&limits) {
-        if options.cost.is_some() {
+    if let Err(code) = connection.supports(options.mode, &limits) {
+        if options.cost.is_some() || options.mode == Mode::Native || code == "persist_unsupported" {
             return refused(code);
         }
         // Everybody knows that about a plan, but not about a model or about old prices.
@@ -561,7 +564,13 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
             "--" => literal = true,
             "--usage" => options.usage = true,
             "--demo" => options.demo = has_demo()?,
-            "--persist" => options.persist = true,
+            "--persist" | "--native-persist" => {
+                let mode = if name == "--persist" { Mode::Persist } else { Mode::Native };
+                if ![Mode::Usual, mode].contains(&options.mode) {
+                    return Err("A run takes --native-persist and --persist only one at a time.".into());
+                }
+                options.mode = mode;
+            }
             "-h" | "--help" => return Ok(Command::Help),
             _ => return Err(unexpected(&argument)),
         }
@@ -578,6 +587,12 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
         return Err(format!("A ChatGPT plan does not pay for {}. Use --auth api-key.", vendor.facts().name));
     }
     match prompt {
+        Some(_) if options.mode == Mode::Native && options.demo => {
+            Err("The demo is scripted, so it takes no --native-persist.".into())
+        }
+        Some(_) if options.mode == Mode::Native && options.effort.is_some() => {
+            Err("OpenAI manages the effort with --native-persist, so that takes no --effort.".into())
+        }
         Some(_) if options.demo && auth.is_some() => Err("The demo is free, so it takes no --auth.".into()),
         Some(_) if options.demo && vendor.is_some() => {
             Err("The demo has no provider, so it takes no --provider.".into())
@@ -640,7 +655,7 @@ mod tests {
     fn options_may_surround_the_prompt() {
         let expected = Command::Run {
             options: Options {
-                persist: true,
+                mode: Mode::Persist,
                 requests: Some(3),
                 time: Some(Duration::from_secs(900)),
                 ..Options::default()

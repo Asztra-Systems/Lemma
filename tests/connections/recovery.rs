@@ -9,11 +9,13 @@ use super::thoughts::items;
 use super::thoughts::{added, call};
 use super::thoughts::{completed, message, thought};
 use super::*;
+use std::process::Stdio;
 use support::dialect::{EVIDENCE, QUESTION, RING};
 
 pub const TESTS: &[(&str, fn())] = tests![
     a_script_gets_what_was_finished_before_a_failure,
     a_file_for_an_attempt_is_always_a_new_one,
+    an_answer_that_nobody_reads_does_not_empty_the_file,
     a_host_goes_on_after_a_failure,
     a_host_that_knows_nothing_of_it_sees_what_it_always_has,
     a_host_goes_on_after_a_crash,
@@ -126,6 +128,15 @@ fn a_script_gets_what_was_finished_before_a_failure() {
         assert!(!world.home().join("cli/conversations.db").exists());
         assert_eq!(world.questions().len(), 8);
     }
+}
+
+fn an_answer_that_nobody_reads_does_not_empty_the_file() {
+    let world = play(|number, _, reply| if number == 1 { say(reply, "a", FIRST) } else { settle(reply) });
+    let mut command = world.lemma(&["run", "--persist", "--attempt", "attempt.txt", "hello"]);
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    drop(child.stdout.take());
+    assert_eq!(support::wait(&mut child).code(), Some(1));
+    assert_eq!(fs::read_to_string(world.scratch.path().join("attempt.txt")).unwrap(), "It holds for every n.\n");
 }
 
 fn a_file_for_an_attempt_is_always_a_new_one() {

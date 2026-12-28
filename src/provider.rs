@@ -353,6 +353,7 @@ pub fn rejection(mut response: Response, explain: fn(u16, &Value) -> Meaning) ->
         usage: None,
         course: Some(Box::new(course)),
         thoughts: None,
+        rest: None,
     }
 }
 

@@ -118,6 +118,8 @@ pub struct Run {
     pub reason: Option<String>,
     pub code: Option<String>,
     pub persist: bool,
+    /// The provider itself keeps the model at it. Nothing is known about a question that has not begun.
+    pub is_native: bool,
     pub limits: Limits,
     pub seq: i64,
     pub amendments: u32,
@@ -307,7 +309,8 @@ fn saved(row: &Row<'_>) -> rusqlite::Result<Saved> {
 }
 
 const RUN: &str = "run.key, run.id, conversation.id, prompt, request, status, reason, code, persist, max_requests, \
-    max_time, seq, amendments, generation, payer, submission, deadline, cap FROM run JOIN conversation ON conversation.key = run.conversation";
+    max_time, seq, amendments, generation, payer, submission, deadline, cap, \
+    coalesce(CASE WHEN json_valid(work) THEN json_extract(work, '$.is_native') END, 0) FROM run JOIN conversation ON conversation.key = run.conversation";
 
 /// A run and who pays for it.
 fn run(row: &Row<'_>) -> rusqlite::Result<(Run, String)> {
@@ -330,6 +333,7 @@ fn run(row: &Row<'_>) -> rusqlite::Result<(Run, String)> {
         reason: row.get(6)?,
         code: row.get(7)?,
         persist: row.get(8)?,
+        is_native: row.get(18)?,
         limits: Limits { requests: row.get(9)?, time, cost: row.get(17)? },
         seq: row.get(11)?,
         amendments: row.get(12)?,
@@ -694,6 +698,13 @@ impl Store {
         let (transaction, now) = self.write()?;
         set_persist(&transaction, run.key, on, Some(limits).filter(|_| on), now)?;
         receive(&transaction, run.key, receipt)?;
+        transaction.commit().map_err(refusal)
+    }
+
+    /// Gives a question that has not begun these limits instead of the usual ones, without Persist.
+    pub fn limit(&mut self, run: &Run, limits: &Limits) -> Result<(), Refusal> {
+        let (transaction, now) = self.write()?;
+        set_persist(&transaction, run.key, false, Some(limits), now)?;
         transaction.commit().map_err(refusal)
     }
 

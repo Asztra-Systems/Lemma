@@ -43,6 +43,7 @@ fn provider(server: &Server) -> OpenAi {
         tariff: None,
         credential: Box::new(Fixed),
         measures: false,
+        native: false,
     }
 }
 
@@ -118,7 +119,7 @@ fn results_name_their_calls_in_whatever_order_they_arrive() {
     let mut sample = |items: &[Item]| {
         provider
             .sample(
-                &Request { items, deadline: None, output: None, only_words: false },
+                &Request { items, deadline: None, output: None, only_words: false, is_native: false },
                 &Cancel::default(),
                 &mut |_| {},
             )
@@ -205,7 +206,7 @@ fn only_a_refusal_counts_as_one() {
     for (status, body, fate) in cases.into_iter().chain(checked) {
         let server = Server::start(move |_, reply| reply.full(status, &[], body));
         let items = [Item::User("Hello".into())];
-        let request = Request { items: &items, deadline: None, output: None, only_words: false };
+        let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
         let failure = provider(&server).sample(&request, &Cancel::default(), &mut |_| {}).unwrap_err();
         assert_eq!(failure.fate, fate, "{status} {body}");
     }
@@ -224,7 +225,7 @@ fn thoughts_are_only_counted_for_whoever_wants_to_know() {
         reply.end();
     });
     let items = [Item::User("Hello".into()), Item::Model(vec![RawValue::from_string(thought.into()).unwrap()])];
-    let request = Request { items: &items, deadline: None, output: None, only_words: false };
+    let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
     let mut provider = provider(&server);
     let mut sample = |measures: bool| {
         if measures {
@@ -313,7 +314,7 @@ fn the_course_of_a_response_is_known() {
             reply.end();
         });
         let items = [Item::User("Hello".into())];
-        let request = Request { items: &items, deadline: None, output: None, only_words: false };
+        let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
         let reply = provider(&server).sample(&request, &Cancel::default(), &mut |_| {
             // Whoever reads is slow, and that is no silence.
             std::thread::sleep(8 * STEP);
@@ -339,7 +340,7 @@ fn the_course_of_a_response_is_known() {
     // Without any response there is only the time that it took.
     let server = Server::start(|_, reply| reply.hang_up());
     let items = [Item::User("Hello".into())];
-    let request = Request { items: &items, deadline: None, output: None, only_words: false };
+    let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
     let failure = provider(&server).sample(&request, &Cancel::default(), &mut |_| {}).unwrap_err();
     assert_eq!((&*failure.code, failure.fate), ("connection_lost", Fate::Unknown));
     let detail = failure.detail.unwrap();
@@ -478,4 +479,15 @@ fn a_list_is_asked_for_again_after_a_renewal_but_only_once() {
         assert_eq!(listed.is_ok(), works_with != "Bearer access-9");
         assert_eq!(server.received().len(), requests, "{works_with}");
     }
+}
+
+/// Whoever connects it has to say that it may. Without that, not even a wrong request gets out.
+#[test]
+fn nobody_gets_a_native_request_by_mistake() {
+    let server = Server::start(|request, _| panic!("{}", request.body));
+    let items = [Item::User("Hello".into())];
+    let request = Request { items: &items, deadline: None, output: Some(64_000), only_words: false, is_native: true };
+    let failure = provider(&server).sample(&request, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!((failure.reason, failure.fate, &*failure.code), (Reason::Paused, Fate::Unsent, "native_unsupported"));
+    assert_eq!(server.connections(), 0);
 }

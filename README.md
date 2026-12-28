@@ -48,6 +48,21 @@ changes that for your next questions. Then Persist turns itself off, and what yo
 The model can keep notes while it works. If three replies in a row only keep notes or call tools without getting any
 further, it has to go on without tools. If two such replies do not help either, the question ends there.
 
+### Native Persist
+
+OpenAI has an experimental mode of its own for GPT-6.3 Astra, in which the model works on one question for up to 24
+hours and chooses its effort itself. Lemma has the code for it, as `/persist native` and `lemma run --native-persist`,
+but **this version turns it down and sends nothing**. OpenAI does not say how often the model reads everything again
+within one request, so nobody can promise what a request costs at most, and closing the connection does not make sure
+that the work has ended. The code has only been tested against a server on the same computer that imitates OpenAI, never
+against OpenAI itself.
+
+It would need an OpenAI API key and a limit in dollars. It is no part of a ChatGPT plan, of Anthropic's models or of
+`lemma serve`. Lemma never puts anything else in its place, and its own limits would hold as well. When OpenAI's 24
+hours for a question are over, only `/resume` would begin new ones for it.
+
+### Long conversations
+
 A long conversation does not end when the model can read no more of it. Lemma then goes on with a record of it: your
 question word for word, what checks have found, what you have added and nobody has dealt with, the model's own notes and
 the latest exchanges. The model can look up everything else. The conversation on your computer stays complete, and
@@ -143,8 +158,7 @@ cannot get there, it stays in a file next to it such as `lemma-1a2b.tmp`, if the
 with the next attempt, and if that does not help either, it names the file at the end and exits with 1.
 
 If Lemma is killed while it writes, such a file and one such as `lemma-1a2b.old`, with the attempt before, can stay
-behind. Both are whole, unless the `.tmp` was still being written. Look at `attempt.txt` before you delete them. On a disk
-without hard links, such as many USB sticks, that one can be incomplete then, and also if the disk gets full.
+behind. Both are whole, unless the `.tmp` was still being written. Look at `attempt.txt` before you delete them.
 
 Without `--attempt`, nothing of a script's work is kept. `lemma run` cannot go on with it later.
 

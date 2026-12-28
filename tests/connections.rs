@@ -47,6 +47,8 @@ mod experiments;
 mod failures;
 #[path = "connections/hosts.rs"]
 mod hosts;
+#[path = "connections/native.rs"]
+mod native;
 #[cfg(windows)]
 #[path = "connections/payers.rs"]
 mod payers;
@@ -110,6 +112,7 @@ fn run_tests() -> i32 {
     tests.extend(experiments::TESTS);
     tests.extend(failures::TESTS);
     tests.extend(hosts::TESTS);
+    tests.extend(native::TESTS);
     tests.extend(providers::TESTS);
     tests.extend(thoughts::TESTS);
     tests.extend(recovery::TESTS);
@@ -121,7 +124,7 @@ fn run_tests() -> i32 {
     #[cfg(windows)]
     tests.extend(dialogs::TESTS.iter().chain(payers::TESTS).chain(executable::TESTS).chain(saved::TESTS));
     #[cfg(windows)]
-    tests.extend(recovery::windows::TESTS);
+    tests.extend(recovery::windows::TESTS.iter().chain(native::windows::TESTS));
     #[cfg(windows)]
     tests.extend(claude::TESTS);
     fixture::run(&tests)
@@ -152,6 +155,7 @@ fn services() -> io::Result<Services> {
         client: Arc::new(Client::new(false)),
         openai: format!("{server}/v1"),
         anthropic: format!("{server}/v1"),
+        native: std::env::var_os("NATIVE").is_some(),
     })
 }
 

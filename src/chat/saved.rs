@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::{Chat, Leave, Running, Transcript, allowed, who};
 use crate::cancel::lock;
 use crate::connect::{self, Auth, Payer};
-use crate::engine::{Checker, Draft, Event, Failure, Limits, Work};
+use crate::engine::{Checker, Draft, Event, Failure, Limits, Mode, Work};
 use crate::history::{self, Part};
 use crate::record::{Message, Recorder};
 use crate::report::{self, Plan, Report};
@@ -30,7 +30,7 @@ pub(super) struct Open {
 pub(super) struct Begun {
     owned: Owned,
     work: Work,
-    persist: bool,
+    mode: Mode,
     limits: Limits,
     amendments: Vec<String>,
     /// How many requests there were before, if it had begun.
@@ -220,7 +220,9 @@ impl Chat {
             Ok(_) => return false,
             Err(failure) => {
                 // Persist was meant for this question and this payer.
-                self.persist &= self.check().is_ok();
+                if self.check().is_err() {
+                    self.relax();
+                }
                 self.explain(&failure, Place::Conversation);
             }
         }
@@ -249,14 +251,17 @@ impl Chat {
     /// Turns Persist on or off for a question that is paused. Returns false if there is none.
     pub(super) fn persist_waiting(&mut self, on: bool, or_next: bool) -> bool {
         // Off means off, for whatever is sent next. It only ever leads to less, so nobody has to pay for it.
-        self.persist &= on;
+        if !on || self.mode == Mode::Native {
+            self.mode = Mode::Usual;
+        }
         let paused = if on { self.paused() } else { self.runs().map(first_paused) };
         let changed = paused.and_then(|run| {
-            let Some(run) = run else { return Ok(false) };
+            // One that its provider keeps the model at stays like that, so only the next one can be meant.
+            let Some(run) = run.filter(|run| !run.is_native) else { return Ok(false) };
             let store = self.store()?;
             lock(&store).set_persist(&run, on, &self.limits(), None).map_err(refused)?;
             // Nobody knows yet which of the two comes next.
-            self.persist = on && or_next && gives_way(&run);
+            self.mode = if on && or_next && gives_way(&run) { Mode::Persist } else { Mode::Usual };
             Ok(true)
         });
         match changed {
@@ -267,7 +272,7 @@ impl Chat {
                 // What it has got before can be less than what the next question would get.
                 let limits = self.paused().ok().flatten().map(|run| screen::either(&screen::limits(&run.limits)));
                 let limits = limits.map(|limits| format!(", for up to {limits} in all")).unwrap_or_default();
-                let next = if self.persist { " A new question gets it instead." } else { "" };
+                let next = if self.mode == Mode::Persist { " A new question gets it instead." } else { "" };
                 self.note(&format!("Persist on for the question that is paused{limits}.{next}"));
             }
             Ok(true) => self.note("Persist off for the question that is paused."),
@@ -290,7 +295,16 @@ impl Chat {
     }
 
     /// Saves a question before anything about it is sent.
-    fn accept(&mut self, message: &Message, persist: bool) -> Result<Begun, Failure> {
+    fn accept(&mut self, message: &Message, mode: Mode) -> Result<Begun, Failure> {
+        let limits = match mode {
+            Mode::Usual => Limits::standard(false),
+            Mode::Persist => self.limits(),
+            // It has every limit that there is, or it does not begin.
+            Mode::Native => self.preset.limits(),
+        };
+        if let (Mode::Native, Some(connection)) = (mode, &self.connection) {
+            connection.supports(mode, &limits).map_err(refused)?;
+        }
         let runs = self.unfinished()?;
         let store = self.store()?;
         let mut store = lock(&store);
@@ -315,16 +329,19 @@ impl Chat {
         let connection = self.connection.as_ref().expect("somebody pays");
         let mood = self.conversation.mood;
         let tool = connection.checker.map(Checker::tool);
-        let work = Work::begin(&mut self.conversation, message.text.clone(), tool, persist);
-        let limits = if persist { self.limits() } else { Limits::standard(false) };
+        let work = Work::begin_as(&mut self.conversation, message.text.clone(), tool, mode, &*connection.provider);
+        let persist = mode == Mode::Persist;
         let (question, effort) = (message.question(persist, limits), connection.effort);
         let queued = runs.iter().find(|run| run.submission == message.submission);
         let conversation = &self.conversation;
         let accepted = match (&self.open, queued) {
             (Some(_), Some(run)) => {
                 // What counts is what the person has said since this was queued. Turning it on comes with its limits.
-                let is_same = persist == run.persist;
-                let change = if is_same { Ok(()) } else { store.set_persist(run, persist, &limits, None) };
+                let change = match mode {
+                    Mode::Native => store.limit(run, &limits),
+                    _ if persist == run.persist => Ok(()),
+                    _ => store.set_persist(run, persist, &limits, None),
+                };
                 change.and_then(|()| store.begin(run, effort, conversation, &work, None)).map(|owned| (None, owned))
             }
             (Some(open), None) => store
@@ -340,7 +357,7 @@ impl Chat {
             Ok((open, owned)) => {
                 self.conversation.keep();
                 self.open = open.or(self.open.take());
-                Ok(Begun { owned, work, persist, limits: question.limits, amendments: Vec::new(), earlier: None })
+                Ok(Begun { owned, work, mode, limits: question.limits, amendments: Vec::new(), earlier: None })
             }
             Err(refusal) => {
                 self.conversation.revert(mood);
@@ -353,8 +370,7 @@ impl Chat {
     pub(super) fn send(&mut self, mut waiting: Vec<Message>) -> Result<(), Leave> {
         while !waiting.is_empty() {
             let message = waiting.remove(0);
-            let persist = self.persist;
-            let begun = match self.accept(&message, persist) {
+            let begun = match self.accept(&message, self.mode) {
                 Ok(begun) => begun,
                 Err(failure) => {
                     self.explain(&failure, Place::Conversation);
@@ -363,7 +379,7 @@ impl Chat {
                     return Ok(());
                 }
             };
-            self.persist = false;
+            self.mode = Mode::Usual;
             let (is_answered, queued) = self.work(begun)?;
             waiting.extend(queued);
             if !is_answered {
@@ -402,7 +418,8 @@ impl Chat {
     /// Works until the question is finished or has to wait. Returns whether there is an answer, and what was asked in the
     /// meantime.
     fn work(&mut self, begun: Begun) -> Result<(bool, Vec<Message>), Leave> {
-        let Begun { owned, work, persist, limits, amendments, earlier } = begun;
+        let Begun { owned, work, mode, limits, amendments, earlier } = begun;
+        let persist = mode == Mode::Persist;
         let store = self.store.clone().expect("the question is in there");
         let connection = self.connection.as_mut().expect("somebody pays");
         let held = &self.open.as_ref().expect("the question is in there").held;
@@ -415,13 +432,14 @@ impl Chat {
             transcript: transcript.clone(),
             recorder: Some(recorder.clone()),
             can_persist: connection.traits.tools,
+            is_native: mode == Mode::Native,
             limits: allowed(&self.preset, connection),
-            who: who(connection),
+            who: who(connection, mode),
             queued: Vec::new(),
             leave: false,
         });
         let model = self.used.as_ref().map(|(_, choice)| choice.model.clone());
-        let plan = Plan { auth: connection.auth, model, effort: connection.effort, persist, limits };
+        let plan = Plan { auth: connection.auth, model, effort: connection.effort, mode, limits };
         let mut report = self.log.is_some().then(|| Report::of(plan));
         if report.is_some() {
             connection.provider.measure();
@@ -462,6 +480,9 @@ impl Chat {
             let work = if outcome.requests > 1 { format!(" {}.", screen::work(&outcome)) } else { String::new() };
             let ending = format!("{ending}{work}");
             if is_answer { self.note(&ending) } else { self.paper.say(&ending) }
+        }
+        if mode == Mode::Native && outcome.is_unresolved {
+            self.note(screen::NOT_CONFIRMED);
         }
         if outcome.is_lost {
             if !outcome.is_open {
@@ -516,7 +537,7 @@ impl Chat {
         };
         match self.reopen(run, &more) {
             Ok(begun) => {
-                self.persist = false;
+                self.relax();
                 let (is_answered, queued) = self.work(begun)?;
                 if is_answered {
                     return self.send(queued);
@@ -548,13 +569,19 @@ impl Chat {
         {
             return Err(refused("payer_changed"));
         }
-        connection.allows(&run.limits).map_err(refused)?;
+        let mode = match run.persist {
+            _ if run.is_native => Mode::Native,
+            true => Mode::Persist,
+            false => Mode::Usual,
+        };
+        if run.is_native { connection.supports(mode, &run.limits) } else { connection.allows(&run.limits) }
+            .map_err(refused)?;
         let tool = connection.checker.map(Checker::tool);
         let reopened = store.extend(run, &open.saved, tool, connection.effort, None, more).map_err(refused)?;
         self.conversation = reopened.conversation;
         let Reopened { owned, work, limits, amendments, .. } = reopened;
         let earlier = Some(work.counts().0);
-        Ok(Begun { owned, work, persist: run.persist, limits, amendments, earlier })
+        Ok(Begun { owned, work, mode, limits, amendments, earlier })
     }
 
     /// Ends the questions that are saved as paused, and says how many there were. This adds to the history. Whoever does
@@ -662,6 +689,9 @@ fn more_of(code: Option<&str>) -> Option<&'static str> {
         "time" => "Type, for example, /resume 15m to give this question 15 more minutes.",
         "requests" => "Type, for example, /resume 10 to give this question 10 more requests.",
         "cost" => "Type, for example, /resume $1 to give this question $1.00 more.",
+        "reasoning_deadline_exceeded" => {
+            "Type /resume to let OpenAI begin another 24 hours for it. Lemma's own limits stay as they are."
+        }
         _ => return None,
     })
 }

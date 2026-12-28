@@ -676,6 +676,8 @@ impl Session {
             detail: None,
             evidence: None,
             unaddressed: 0,
+            is_overrun: false,
+            is_unresolved: false,
             cost: None,
             requests: control.requests(),
             checks: 0,
@@ -834,6 +836,8 @@ mod tests {
     fn connection(provider: Box<dyn Provider + Send>) -> Connection {
         let traits = crate::provider::Traits { tools: true, ..Default::default() };
         Connection {
+            label: String::new(),
+            native: Err("native_unavailable"),
             name: String::new(),
             auth: None,
             payer: None,

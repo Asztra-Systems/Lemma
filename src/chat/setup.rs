@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use super::{Ask, Chat, Command, Leave};
+use super::{Ask, Chat, Command, Leave, NATIVE_OFF};
 use crate::anthropic::is_workspace;
 #[cfg(feature = "chatgpt")]
 use crate::chatgpt::{Account, State};
 use crate::connect::{self, Auth, Payer, Removal, SavedKey, Services, Wish};
-use crate::engine::{Conversation, Failure};
+use crate::engine::{Conversation, Failure, Mode};
 use crate::http::{has_key, is_harmless};
 use crate::os::{self, Typed};
 use crate::provider::{EFFORTS, Listed, Vendor};
@@ -152,6 +152,9 @@ impl Chat {
         if let Some(index) = self.choose("How much should the model think?", &names, current, BACK)? {
             let effort = offered.get(index).map(|(effort, _)| (*effort).to_owned());
             self.switch(&services, payer, Choice { effort, ..choice }, Place::Conversation);
+            if self.mode == Mode::Native {
+                self.note("OpenAI manages the effort of your next question. This choice counts after that.");
+            }
         }
         Ok(())
     }
@@ -190,7 +193,7 @@ impl Chat {
         let Some((services, payer, ..)) = self.current() else { return Ok(()) };
         #[cfg(not(feature = "chatgpt"))]
         let _ = services;
-        self.persist = false;
+        self.relax();
         match payer {
             #[cfg(feature = "chatgpt")]
             Payer::Plan(plan) => {
@@ -597,7 +600,7 @@ impl Chat {
     /// Explains why this payer cannot be used. If it was the one of this conversation, Persist must not wait for another.
     fn refuse(&mut self, payer: &Payer, failure: &Failure, place: Place) {
         if is_lost(failure) && self.payer() == Some(payer) {
-            self.persist = false;
+            self.relax();
         }
         self.explain_for(Some(payer.auth().vendor()), failure, place);
     }
@@ -610,7 +613,10 @@ impl Chat {
         let last = self.last(auth, choice.account.as_deref());
         let is_same_payer = last.is_some() && self.payer().is_none_or(|used| *used == payer);
         let is_same = is_same_payer && last.is_some_and(|last| last.model == choice.model);
-        self.persist &= is_same_payer;
+        let was_native = self.mode == Mode::Native;
+        if !is_same_payer {
+            self.mode = Mode::Usual;
+        }
         let is_new = !is_same && !self.conversation.items.is_empty();
         if is_new {
             self.conversation = Conversation::default();
@@ -627,7 +633,14 @@ impl Chat {
             }
         });
         let connection = connect::connect(services, payer, &choice);
-        self.persist &= connection.traits.tools;
+        let is_able = match self.mode {
+            Mode::Usual => true,
+            Mode::Persist => connection.traits.tools,
+            Mode::Native => connection.native.is_ok(),
+        };
+        if !is_able {
+            self.mode = Mode::Usual;
+        }
         self.connection = Some(connection);
         self.used = Some((auth, choice));
         drop(lock);
@@ -637,8 +650,11 @@ impl Chat {
         if saved.is_err() {
             self.note("This choice could not be saved, so it only applies until you leave.");
         }
+        if was_native && self.mode != Mode::Native {
+            self.note(NATIVE_OFF);
+        }
         let why = self.why_no_dollars();
-        if self.persist && !why.is_empty() {
+        if self.mode == Mode::Persist && !why.is_empty() {
             self.note(why.trim_start());
         }
     }

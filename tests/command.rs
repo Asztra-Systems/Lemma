@@ -47,6 +47,16 @@ fn unsupported_commands_explain_themselves_and_exit_2() {
     }
 }
 
+/// Nobody can promise what this costs at most, so no executable does it, and it does not even look for a key.
+#[test]
+fn the_executable_does_not_let_openai_work_by_itself() {
+    let scratch = Scratch::new();
+    let done = finish(lemma(&scratch).args(["run", "--native-persist", "hello"]), b"");
+    assert_eq!((done.code(), done.stdout.as_str()), (2, ""));
+    assert!(done.stderr.contains("nobody can say yet what one request with it costs at most"), "{}", done.stderr);
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "it has left something behind");
+}
+
 #[test]
 fn a_limit_that_is_no_amount_is_refused_before_anything_is_sent() {
     for amount in ["0", "-2", "2,00", "a lot"] {

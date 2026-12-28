@@ -36,6 +36,7 @@ fn services(scratch: &Scratch) -> (Services, Arc<Open>) {
         client: Arc::new(Client::new(false)),
         openai: "http://127.0.0.1:1".into(),
         anthropic: "http://127.0.0.1:1".into(),
+        native: false,
     };
     (services, vault)
 }

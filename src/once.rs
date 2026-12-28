@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::attempt::AttemptFile;
 use crate::connect::{Auth, Connection};
-use crate::engine::{self, Control, Conversation, Event, Job, Limits};
+use crate::engine::{self, Control, Conversation, Event, Job, Limits, Mode, Work};
 use crate::os;
 use crate::report::Report;
 use crate::screen::{self, Escaper, Place};
@@ -14,7 +14,7 @@ use crate::turn::Reason;
 
 pub struct Once {
     pub prompt: String,
-    pub persist: bool,
+    pub mode: Mode,
     pub limits: Limits,
     /// Report how much work was done even for a plain answer.
     pub counts: bool,
@@ -25,18 +25,22 @@ pub struct Once {
 }
 
 pub fn run(mut once: Once, mut connection: Connection) -> i32 {
-    let control = Arc::new(Control::new(once.persist, once.limits));
+    let control = Arc::new(Control::new(once.mode == Mode::Persist, once.limits));
     let stopper = control.clone();
     os::on_interrupt(Some(Box::new(move || stopper.stop())));
 
     if once.report.is_some() {
         connection.provider.measure();
     }
-    let mut answer = Answer { held: once.persist.then(String::new), ..Answer::default() };
-    let mut attempt = once.attempt.map(|file| Attempt { file, said: String::new(), is_kept: true });
+    let mut answer = Answer { held: (once.mode != Mode::Usual).then(String::new), ..Answer::default() };
+    let mut attempt =
+        once.attempt.map(|file| Attempt { file, said: String::new(), last: String::new(), is_kept: true });
     let job =
         Job { provider: &mut *connection.provider, checker: connection.checker, control: &control, journal: None };
-    let outcome = engine::run(&mut Conversation::default(), once.prompt, job, &mut |event| {
+    let mut conversation = Conversation::default();
+    let tool = job.checker.map(|checker| checker.tool());
+    let work = Work::begin_as(&mut conversation, once.prompt, tool, once.mode, &*job.provider);
+    let outcome = engine::go_on(&mut conversation, work, job, &mut |event| {
         if let Some(report) = &mut once.report {
             report.take(&event);
         }
@@ -49,21 +53,26 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
         }
     });
     let is_read = answer.finish(&outcome.answer).is_ok() && !answer.broken;
+    if let Some(attempt) = &mut attempt {
+        // Once more, because somebody can have been there since. Without anybody who has read the answer, this is all
+        // that is left.
+        let last = if is_read && outcome.draft.is_none() { String::new() } else { std::mem::take(&mut attempt.last) };
+        attempt.keep(last);
+    }
+    let misplaced = attempt.as_ref().filter(|attempt| !attempt.is_kept).map(Attempt::misplaced);
+    let unsettled = (once.mode == Mode::Native && outcome.is_unresolved).then_some(screen::NOT_CONFIRMED);
     let is_reported = || once.report.is_none_or(|report| report.close(&outcome, is_read).is_ok());
     if !is_read {
         is_reported();
+        unsettled.into_iter().chain(screen::overrun(&outcome).as_deref()).chain(misplaced.as_deref()).for_each(note);
         return 1;
-    }
-    if let Some(attempt) = &mut attempt
-        && outcome.draft.is_none()
-    {
-        attempt.keep("");
     }
     let vendor = connection.auth.map(Auth::vendor);
     let mut notes: Vec<String> = screen::ending(&outcome, vendor, Place::Shell).into_iter().collect();
     if once.counts || outcome.requests > 1 {
         notes.push(format!("{}.", screen::work(&outcome)));
     }
+    notes.extend(unsettled.map(str::to_owned));
     if let Some(draft) = outcome.draft {
         let place = match &attempt {
             Some(attempt) if attempt.is_kept => "It is in the file for it.",
@@ -75,18 +84,12 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
     if !notes.is_empty() {
         note(&notes.join(" "));
     }
+    misplaced.as_deref().into_iter().for_each(note);
     if !is_reported() {
         note("The report could not be written.");
         return 1;
     }
-    if let Some(attempt) = attempt.filter(|attempt| !attempt.is_kept) {
-        let instead = attempt.file.spare().and_then(Path::file_name).map(|name| name.to_string_lossy());
-        let instead = instead
-            .map(|name| format!(" The latest one that could be written is next to it in {name}."))
-            .unwrap_or_default();
-        note(&format!(
-            "The file for the attempt could not be brought up to date, so do not rely on what is in there.{instead}"
-        ));
+    if misplaced.is_some() {
         return 1;
     }
     match outcome.reason {
@@ -106,6 +109,8 @@ struct Attempt {
     file: AttemptFile,
     /// What the current attempt has said so far.
     said: String,
+    /// What the file should have.
+    last: String,
     is_kept: bool,
 }
 
@@ -115,14 +120,31 @@ impl Attempt {
             Event::Text(text) => self.said.push_str(text),
             Event::Attempt(_) => self.said.clear(),
             // From here on it is there, whatever happens to the next request or to this process.
-            Event::Drafted(_) => self.keep(&screen::escape(self.said.trim())),
+            Event::Drafted(_) => self.keep(screen::escape(self.said.trim())),
             _ => {}
         }
     }
 
-    fn keep(&mut self, text: &str) {
+    fn keep(&mut self, text: String) {
         let end = if text.is_empty() { "" } else { "\n" };
         self.is_kept = self.file.put(&format!("{text}{end}")).is_ok();
+        self.last = text;
+    }
+
+    /// What to say if the latest attempt is not where it should be.
+    fn misplaced(&self) -> String {
+        let name = |path: Option<&Path>| Some(path?.file_name()?.to_string_lossy().into_owned());
+        let mut text = match self.last.is_empty() {
+            true => "The file for the attempt could not be emptied.".to_owned(),
+            false => "The file for the attempt does not have the latest one.".to_owned(),
+        };
+        if let Some(name) = name(self.file.spare()) {
+            text += &format!(" The latest one that could be written is next to it in {name}.");
+        }
+        if let Some(name) = name(self.file.stray()) {
+            text += &format!(" What somebody else had put there is in {name}.");
+        }
+        text
     }
 }
 
@@ -136,7 +158,7 @@ fn parted<'a>(said: &'a str, answer: &str) -> (&'a str, &'a str) {
 
 #[derive(Default)]
 struct Answer {
-    /// With Persist, the current attempt. Whether it is the answer is only known once it has ended.
+    /// The current attempt, if it can say more than the answer. Which part that is shows once it has ended.
     held: Option<String>,
     escaper: Escaper,
     unfinished_line: bool,
@@ -191,6 +213,29 @@ impl Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another program has the file to itself for so long that nobody waits for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_not_as_it_should_be_is_named() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join(format!("lemma-once-{}", crate::vault::opaque().unwrap()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("attempt.txt");
+        let file = AttemptFile::new(&path).unwrap();
+        let mut attempt = Attempt { file, said: String::new(), last: String::new(), is_kept: true };
+        attempt.keep("First.".into());
+        assert!(attempt.is_kept);
+        let reader = std::fs::File::options().read(true).share_mode(1).open(&path).unwrap();
+        attempt.keep(String::new());
+        assert!(!attempt.is_kept);
+        assert_eq!(attempt.misplaced(), "The file for the attempt could not be emptied.");
+        attempt.keep("Second.".into());
+        let told = attempt.misplaced();
+        assert!(told.contains("does not have the latest one") && told.contains("next to it in lemma-"), "{told}");
+        drop((reader, attempt));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn progress_is_kept_apart_from_the_answer() {
