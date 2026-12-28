@@ -4,8 +4,8 @@
 use std::sync::Mutex;
 
 pub use system::{
-    Modes, cursor, end_line, forget_typed, is_console, is_held, more_pasted, open_sealed, pressed, read_line, seal,
-    styles, take_line, wide_blocks,
+    Modes, cursor, end_line, forget_typed, is_console, is_held, more_pasted, open_sealed, pressed, random, read_line,
+    seal, styles, take_line, wide_blocks,
 };
 
 use crate::cancel::lock;
@@ -85,7 +85,7 @@ mod system {
 
     use windows_sys::Win32::Foundation::{ERROR_OPERATION_ABORTED, GetLastError, HANDLE, LocalFree, SetLastError};
     use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData, ProcessPrng,
     };
     use windows_sys::Win32::System::Console::{
         CONSOLE_READCONSOLE_CONTROL, CTRL_BREAK_EVENT, CTRL_C_EVENT, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
@@ -475,6 +475,13 @@ mod system {
         (character != 0 && (key.bKeyDown != 0 || key.wVirtualKeyCode == ALT)).then_some(character)
     }
 
+    /// Unpredictable bytes from the system. The first ones of the TLS library take 20 ms.
+    pub fn random(bytes: &mut [u8]) -> io::Result<()> {
+        // SAFETY: the buffer has this many bytes.
+        let is_filled = unsafe { ProcessPrng(bytes.as_mut_ptr(), bytes.len()) } != 0;
+        if is_filled { Ok(()) } else { Err(io::ErrorKind::Other.into()) }
+    }
+
     /// Encrypts for the current user on this computer. Opening it again takes the same `purpose`.
     pub fn seal(secret: &[u8], purpose: &str) -> io::Result<Vec<u8>> {
         let (secret, purpose) = (blob(secret)?, blob(purpose.as_bytes())?);
@@ -535,6 +542,11 @@ mod system {
     use zeroize::Zeroizing;
 
     use super::{Cursor, Typed};
+
+    /// Unpredictable bytes from the system.
+    pub fn random(bytes: &mut [u8]) -> io::Result<()> {
+        io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, bytes)
+    }
 
     /// The caller shows the address instead.
     #[cfg(feature = "chatgpt")]

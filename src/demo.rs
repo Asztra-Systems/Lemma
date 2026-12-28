@@ -119,7 +119,8 @@ impl Checker for SquareZero {
 
     fn check(&self, arguments: &str) -> Checked {
         let Ok(Candidate { a, b }) = serde_json::from_str(arguments) else {
-            return rejected("the candidate could not be read".into(), Value::Null);
+            let unread = rejected("the candidate could not be read".into(), Value::Null);
+            return Checked { failed: true, ..unread };
         };
         // (a + bx)² = a² + 2abx, because x² = 0.
         let square = a.checked_mul(a).zip(a.checked_mul(b).and_then(|ab| ab.checked_mul(2)));
@@ -133,6 +134,7 @@ impl Checker for SquareZero {
                     summary: format!("{} is nonzero and its square is 0", element(a, b)),
                     output: json!({"accepted": true, "square": [0, 0], "evidence": evidence}).to_string(),
                     evidence: Some(evidence),
+                    failed: false,
                 }
             }
             Some((c, d)) => {
@@ -144,7 +146,7 @@ impl Checker for SquareZero {
 
 fn rejected(summary: String, square: Value) -> Checked {
     let output = json!({"accepted": false, "square": square, "reason": summary}).to_string();
-    Checked { accepted: false, evidence: None, summary, output }
+    Checked { accepted: false, evidence: None, summary, output, failed: false }
 }
 
 fn element(a: i64, b: i64) -> String {
@@ -171,11 +173,13 @@ mod tests {
     fn ask(prompt: &str, persist: bool) -> (Outcome, String, Vec<bool>) {
         let control = Control::new(persist, Limits::standard(persist));
         let (mut text, mut checks) = (String::new(), Vec::new());
-        let job = Job { provider: &mut Script, checker: Some(&SquareZero), control: &control };
+        let job = Job { provider: &mut Script, checker: Some(&SquareZero), control: &control, journal: None };
         let outcome = engine::run(&mut Conversation::default(), prompt.into(), job, &mut |event| match event {
             Event::Text(more) => text.push_str(more),
             Event::Check { result, .. } => checks.push(result.accepted),
-            Event::Attempt(_) => text.push('|'),
+            Event::Attempt(_) | Event::Amended(_) => text.push('|'),
+            Event::Left(_) | Event::Addressed { .. } | Event::Rolled(_) => {}
+            Event::Withheld | Event::Drafted(_) | Event::Settled(..) => {}
         });
         (outcome, text, checks)
     }
@@ -242,7 +246,7 @@ mod tests {
             if offered {
                 items.insert(0, Item::Offer(REPORT));
             }
-            let request = Request { items: &items, deadline: None };
+            let request = Request { items: &items, deadline: None, output: None, only_words: false };
             Script.sample(&request, &Cancel::default(), &mut |_| {}).unwrap()
         };
         assert!(hello(false).calls.is_empty());
@@ -264,9 +268,9 @@ mod tests {
             Item::Model(Vec::new()),
             Item::Model(Vec::new()),
             Item::Model(Vec::new()),
-            Item::Result { call: "call_2".into(), output: "{}".into() },
+            Item::Result { call: "call_2".into(), output: "{}".into(), failed: false },
         ];
-        let request = Request { items: &items, deadline: None };
+        let request = Request { items: &items, deadline: None, output: None, only_words: false };
         let sample = Script.sample(&request, &Cancel::default(), &mut |_| {}).unwrap();
         assert!(sample.text.contains("no accepted witness"), "{}", sample.text);
     }
@@ -276,7 +280,7 @@ mod tests {
         for prompt in ["wait", "count"] {
             let control = Arc::new(Control::new(false, Limits::standard(false)));
             let stopper = control.clone();
-            let job = Job { provider: &mut Script, checker: None, control: &control };
+            let job = Job { provider: &mut Script, checker: None, control: &control, journal: None };
             let outcome = engine::run(&mut Conversation::default(), prompt.into(), job, &mut |_| stopper.stop());
             assert_eq!(outcome.reason, Reason::Stopped, "{prompt}");
         }

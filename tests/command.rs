@@ -48,11 +48,13 @@ fn unsupported_commands_explain_themselves_and_exit_2() {
 }
 
 #[test]
-fn a_cost_cap_is_refused_before_anything_is_sent() {
-    let scratch = Scratch::new();
-    let done = finish(lemma(&scratch).args(["run", "--max-cost", "2.00", "hello"]), b"");
-    assert_eq!((done.code(), done.stdout.as_str()), (2, ""));
-    assert!(done.stderr.contains("--max-requests"), "{}", done.stderr);
+fn a_limit_that_is_no_amount_is_refused_before_anything_is_sent() {
+    for amount in ["0", "-2", "2,00", "a lot"] {
+        let scratch = Scratch::new();
+        let done = finish(lemma(&scratch).args(["run", "--max-cost", amount, "hello"]), b"");
+        assert_eq!((done.code(), done.stdout.as_str()), (2, ""));
+        assert!(done.stderr.contains("an amount of dollars such as 0.50"), "{}", done.stderr);
+    }
 }
 
 #[test]

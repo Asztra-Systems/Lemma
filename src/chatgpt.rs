@@ -6,6 +6,7 @@
 pub mod callback;
 pub mod id_token;
 
+use std::borrow::Cow;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -22,11 +23,12 @@ use zeroize::Zeroizing;
 use crate::cancel::{Cancel, lock};
 use crate::engine::Failure;
 use crate::http::{Client, Request, Trouble, is_harmless};
-use crate::openai::{Credential, error_field, unanswered};
+use crate::openai::error_field;
+use crate::provider::{Credential, unanswered};
 use crate::turn::Reason;
 use crate::vault::{self, Locked, Secret, Vault};
 use callback::{Listener, Return};
-use id_token::{Expected, Flaw};
+use id_token::{Expected, Flaw, Original};
 
 /// Asks for a new registration. OpenAI answers with the client ID that counts from then on.
 const NEW_CLIENT: &str = "dynamic_agent_client";
@@ -93,8 +95,12 @@ pub enum State {
 
 #[derive(Serialize, Deserialize)]
 struct Record {
+    /// What saved conversations call this person with this registration. Records from before those have none yet.
+    identity: Option<String>,
     client_id: String,
     subject: String,
+    /// What the first ID token of this session said. Records from before this was kept have none until the next sign-in.
+    original: Option<Original>,
     email: Option<String>,
     label: String,
     host_id: String,
@@ -124,13 +130,14 @@ struct Session {
     is_replacement: bool,
 }
 
-/// What the token address returns. Once there is an answer, the old refresh token is used up, so nothing that could be
-/// guessed is a reason to refuse it.
+/// What the token address returns. Once there is an answer, the old refresh token is used up. So nothing that could be
+/// guessed is a reason to refuse it, only a wrong ID token is.
 #[derive(Deserialize)]
 struct Tokens {
     access_token: Token,
     refresh_token: Option<Token>,
-    id_token: Option<Token>,
+    /// A text, if the service does as it should. If it is there at all, it has to be right.
+    id_token: Option<Value>,
     token_type: Option<String>,
     /// A number, if the service does as it should.
     expires_in: Option<Value>,
@@ -184,10 +191,11 @@ impl ChatGpt {
         };
 
         let unverified = || Failure::new(Reason::Failed, "identity_unverified");
-        let expected = Expected { issuer: &self.issuer, client_id: &client_id, nonce: &nonce, now: now() };
-        let id_token = tokens.id_token.as_ref().ok_or_else(unverified)?;
+        let id_token = tokens.id_token.as_ref().and_then(Value::as_str).ok_or_else(unverified)?;
         let (status, keys) = self.ask("/.well-known/jwks.json", None, REQUEST, cancel)?;
-        let identity = id_token::verify(id_token, &accept(status, keys)?, &expected).map_err(|flaw| match flaw {
+        let expected = Expected { issuer: &self.issuer, client_id: &client_id, now: now() };
+        let identity = id_token::verify(id_token, &accept(status, keys)?, &expected, &nonce);
+        let identity = identity.map_err(|flaw| match flaw {
             Flaw::Time => Failure::new(Reason::Failed, "clock_wrong"),
             Flaw::Other => unverified(),
         })?;
@@ -207,6 +215,9 @@ impl ChatGpt {
             Some(known) if known.email == identity.email => known.label.clone(),
             _ => self.label(&name, identity.email.as_deref())?,
         };
+        // It is the same person with the same registration, so their conversations are still theirs.
+        let same = existing.as_ref().and_then(|known| known.identity.clone());
+        let own = same.map_or_else(vault::opaque, Ok).map_err(storage)?;
         // Nobody knows whether the end of an earlier session would also end the new one. So it waits for the sign-out.
         let leftovers = existing.map(|mut known| {
             known.retire(Standing::SignedOut);
@@ -214,8 +225,10 @@ impl ChatGpt {
         });
         let is_allowed = tokens.allow_plan_use() == Some(true);
         let mut record = Record {
+            identity: Some(own),
             client_id,
             subject: identity.subject,
+            original: Some(identity.original),
             email: identity.email,
             label,
             host_id,
@@ -393,16 +406,21 @@ impl ChatGpt {
             return Ok(session.access.clone());
         }
         let lock = lock.map_err(storage)?;
+        let mut flaw = None;
         match self.trade(&lock, &record, session.refresh.as_ref()) {
-            Ok(tokens) if tokens.are_for(&record, &self.issuer) => {
+            Ok(tokens) => {
                 let is_allowed = tokens.allow_plan_use() != Some(false);
+                flaw = tokens.confirm(&record, &self.issuer).err();
                 let session = tokens.into_session(session.refresh.clone(), rejected.is_some());
                 record.standing = Standing::SignedIn(session);
-                if !is_allowed {
+                if flaw.is_some() {
+                    // Nobody may use this session, so all that is left to do is to end it.
+                    record.retire(Standing::SignedOut);
+                } else if !is_allowed {
                     record.retire(Standing::PlanOff);
                 }
             }
-            Err(failure) if !is_over(&failure.code) => {
+            Err(failure) if !OVER.contains(&&*failure.code) => {
                 if rejected.is_none() && session.lasts(USABLE) {
                     return Ok(session.access.clone());
                 }
@@ -414,11 +432,14 @@ impl ChatGpt {
                     _ => Failure { detail: Some(cause(failure)), ..Failure::new(Reason::Paused, "renewal_failed") },
                 });
             }
-            // The session is over, or the answer is about somebody else.
-            _ => record.standing = Standing::SignedOut,
+            // The session is over.
+            Err(_) => record.standing = Standing::SignedOut,
         }
         // Nothing may come between the answer and this. The old refresh token is used up.
         self.write(&lock, &record)?;
+        if flaw == Some(Flaw::Time) {
+            return Err(Failure::new(Reason::Paused, "clock_wrong"));
+        }
         record.session_of(subject).map(|session| session.access.clone())
     }
 
@@ -455,7 +476,7 @@ impl ChatGpt {
     ) -> Result<(u16, Secret), Failure> {
         let url = if address.starts_with('/') { format!("{}{address}", self.issuer) } else { address.to_owned() };
         let body = form.map(|form| ("application/x-www-form-urlencoded", encode(form).into_bytes()));
-        let request = Request { url: &url, bearer: None, body };
+        let request = Request { url: &url, bearer: None, headers: &[], body };
         let answer = self.client.send(request, Some(Instant::now() + time), cancel);
         let answer = answer.and_then(|response| Ok((response.status, Zeroizing::new(response.bytes(ANSWER_BYTES)?))));
         answer.map_err(unanswered)
@@ -591,25 +612,82 @@ impl Tokens {
         }
     }
 
-    /// Whether a renewal is about the person who signed in. It need not say.
-    fn are_for(&self, record: &Record, issuer: &str) -> bool {
-        let token = self.id_token.as_ref();
-        token.is_none_or(|token| id_token::names(token, issuer, &record.client_id, &record.subject))
+    /// Checks that a renewal is about the person who signed in. It need not say. If it does, there has to be something to
+    /// compare that with.
+    fn confirm(&self, record: &Record, issuer: &str) -> Result<(), Flaw> {
+        let Some(token) = &self.id_token else { return Ok(()) };
+        let expected = Expected { issuer, client_id: &record.client_id, now: now() };
+        let (token, original) = token.as_str().zip(record.original.as_ref()).ok_or(Flaw::Other)?;
+        id_token::confirm(token, &expected, &record.subject, original)
     }
 }
 
 /// Lets a conversation use a plan. It stays with the person and registration it began with.
+#[derive(Clone)]
 pub struct Plan {
     service: Arc<ChatGpt>,
     id: String,
     subject: String,
+    identity: Option<String>,
 }
+
+impl PartialEq for Plan {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.id, &self.subject) == (&other.id, &other.subject)
+    }
+}
+
+impl Eq for Plan {}
 
 impl Plan {
     pub fn open(service: &Arc<ChatGpt>, id: &str) -> Result<Self, Failure> {
         let record = service.record(id)?;
         record.session_of(&record.subject)?;
-        Ok(Self { service: service.clone(), id: id.to_owned(), subject: record.subject })
+        Ok(Self { service: service.clone(), id: id.to_owned(), subject: record.subject, identity: record.identity })
+    }
+
+    /// The [`Account::id`] of the account.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn identity(&self) -> Option<&str> {
+        self.identity.as_deref()
+    }
+
+    /// See [`crate::connect::Payer::identify`]. There is none without a session.
+    pub fn identify(&mut self) -> Result<String, Failure> {
+        if let Some(identity) = &self.identity {
+            return Ok(identity.clone());
+        }
+        let lock = self.service.vault.lock(&format!("{APPLICATION}/{}", self.id), LOCKED).map_err(storage)?;
+        let mut record = self.record()?;
+        let identity = match &record.identity {
+            Some(identity) => identity.clone(),
+            None => {
+                let identity = vault::opaque().map_err(storage)?;
+                record.identity = Some(identity.clone());
+                self.service.write(&lock, &record)?;
+                identity
+            }
+        };
+        self.identity = Some(identity.clone());
+        Ok(identity)
+    }
+
+    /// Whether there is still a session for this. It asks nobody.
+    pub fn check(&self) -> Result<(), Failure> {
+        self.record().map(drop)
+    }
+
+    /// The record, if this can still be used.
+    fn record(&self) -> Result<Record, Failure> {
+        let record = self.service.record(&self.id)?;
+        if self.identity.is_some() && record.identity != self.identity {
+            return Err(Failure::new(Reason::Paused, "connection_changed"));
+        }
+        record.session_of(&self.subject)?;
+        Ok(record)
     }
 
     /// Stop and a time limit end the wait for a renewal, never the renewal itself.
@@ -629,7 +707,7 @@ impl Plan {
         match cancel.attend(deadline, work) {
             Ok(Some(result)) => result,
             _ if cancel.tripped() => Err(Trouble::Stopped.into()),
-            Ok(None) if deadline.is_some_and(|deadline| deadline <= Instant::now()) => Err(Trouble::Late.into()),
+            Ok(None) if deadline.is_some_and(|deadline| deadline <= Instant::now()) => Err(Trouble::TooLate.into()),
             _ => Err(Failure::new(Reason::Paused, "renewal_failed")),
         }
     }
@@ -637,7 +715,7 @@ impl Plan {
 
 impl Credential for Plan {
     fn bearer(&mut self, deadline: Option<Instant>, cancel: &Cancel) -> Result<Token, Failure> {
-        let record = self.service.record(&self.id)?;
+        let record = self.record()?;
         let session = record.session_of(&self.subject)?;
         if session.is_fresh() { Ok(session.access.clone()) } else { self.renew(None, deadline, cancel) }
     }
@@ -647,11 +725,16 @@ impl Credential for Plan {
         let is_replacement = self.service.record(&self.id).is_ok_and(|record| {
             record.session_of(&self.subject).is_ok_and(|session| session.is_replacement && *session.access == bearer)
         });
+        // The new code says what happened here. The one from the server still helps to trace it.
+        let is_named = !failure.code.starts_with("http_");
+        let detail = failure.detail.into_iter().chain(is_named.then(|| failure.code.to_string()));
+        let detail = Some(detail.collect::<Vec<_>>().join(", ")).filter(|detail| !detail.is_empty());
+        let failure = Failure { detail, ..failure };
         match self.renew(Some(bearer), deadline, cancel) {
             // The next new token would fare like the last one.
             Ok(_) if is_replacement => Failure { code: "account_rejected".into(), ..failure },
             Ok(_) => Failure { code: "sign_in_renewed".into(), ..failure },
-            Err(found) => Failure { detail: failure.detail, ..found },
+            Err(found) => Failure { detail: failure.detail, told: failure.told, course: failure.course, ..found },
         }
     }
 }
@@ -669,27 +752,38 @@ fn other_account() -> Failure {
     Failure::new(Reason::Failed, "other_account")
 }
 
-/// Whether a refresh token will never work again.
-fn is_over(code: &str) -> bool {
-    matches!(
-        code,
-        "invalid_grant"
-            | "invalid_refresh_token"
-            | "token_expired"
-            | "refresh_token_expired"
-            | "refresh_token_invalidated"
-            | "refresh_token_reused"
-    )
-}
+/// The codes after which a refresh token will never work again.
+const OVER: [&str; 6] = [
+    "invalid_grant",
+    "invalid_refresh_token",
+    "refresh_token_expired",
+    "refresh_token_invalidated",
+    "refresh_token_reused",
+    "token_expired",
+];
+/// The other codes of this service that are worth knowing.
+const TROUBLES: [&str; 9] = [
+    "invalid_client",
+    "invalid_request",
+    "invalid_scope",
+    "rate_limit_exceeded",
+    "server_error",
+    "slow_down",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_grant_type",
+];
 
-/// The content of a good answer. A bad one is reduced to its code, because the rest may repeat what was sent.
+/// The content of a good answer. A bad one is reduced to a code that Lemma knows, because the rest may repeat what was
+/// sent.
 fn accept(status: u16, content: Secret) -> Result<Secret, Failure> {
     if status == 200 {
         return Ok(content);
     }
     let error = serde_json::from_slice(&content).unwrap_or_default();
-    let code = error_field(&error, "code").or_else(|| error_field(&error, "error"));
-    let code = code.map_or_else(|| format!("http_{status}"), str::to_owned);
+    let code = error_field(&error, "code").or_else(|| error_field(&error, "error")).unwrap_or_default();
+    let known = OVER.iter().chain(&TROUBLES).find(|known| **known == code);
+    let code = known.map_or_else(|| format!("http_{status}").into(), |known| Cow::Borrowed(*known));
     Err(Failure { detail: Some(format!("HTTP {status}")), ..Failure::new(Reason::Failed, code) })
 }
 

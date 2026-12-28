@@ -25,7 +25,7 @@ pub const AUTHORIZE: &str = "/api/accounts/authorize";
 pub const TOKEN: &str = "/api/accounts/oauth/token";
 pub const REVOKE: &str = "/api/accounts/oauth/revoke";
 pub const DISCOVERY: &str = "/.well-known/openid-configuration";
-const KEYS: &str = "/.well-known/jwks.json";
+pub const KEYS: &str = "/.well-known/jwks.json";
 
 static KEY: LazyLock<KeyPair> = LazyLock::new(|| KeyPair::generate(KeySize::Rsa2048).unwrap());
 static FORGER: LazyLock<KeyPair> = LazyLock::new(|| KeyPair::generate(KeySize::Rsa2048).unwrap());
@@ -204,7 +204,7 @@ fn token(known: &mut State, issuer: &str, request: &Received) -> Result<Value, &
     let mut tokens = json!({"access_token": format!("access-{number}"), "token_type": "Bearer",
         "expires_in": person.expires_in, "scope": person.scope, "earliest_refresh_at": 0});
     if let Some(nonce) = nonce {
-        tokens["id_token"] = id_token(issuer, &person, &nonce).into();
+        tokens["id_token"] = id_token(issuer, &person, Some(&nonce)).into();
     }
     if person.scope.contains("offline_access") {
         tokens["refresh_token"] = format!("refresh-{number}").into();
@@ -213,11 +213,14 @@ fn token(known: &mut State, issuer: &str, request: &Received) -> Result<Value, &
     Ok(tokens)
 }
 
-/// What the service signs to say who somebody is.
-pub fn id_token(issuer: &str, person: &Person, nonce: &str) -> String {
+/// What the service signs to say who somebody is. With a renewal it usually leaves out the nonce.
+pub fn id_token(issuer: &str, person: &Person, nonce: Option<&str>) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let mut claims = json!({"iss": issuer, "sub": person.subject, "aud": [person.client_id], "nonce": nonce,
+    let mut claims = json!({"iss": issuer, "sub": person.subject, "aud": [person.client_id],
         "iat": now, "exp": now + 3600});
+    if let Some(nonce) = nonce {
+        claims["nonce"] = nonce.into();
+    }
     if let Some(email) = &person.email {
         claims["email"] = email.as_str().into();
     }

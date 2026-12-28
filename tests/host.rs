@@ -19,7 +19,7 @@ fn a_live_host_is_offered_api_keys_only() {
     host.send(r#"{"v":1,"op":"hello","id":"h1","client":"native-test","capabilities":[]}"#);
     assert_eq!(
         host.line(),
-        r#"{"v":1,"event":"ready","id":"h1","demo":false,"durable":false,"auth_methods":["api_key"],"capabilities":["start","stop","shutdown"]}"#
+        r#"{"v":1,"event":"ready","id":"h1","demo":false,"durable":false,"auth_methods":["api_key"],"capabilities":["start","stop","shutdown","cost_limit"]}"#
     );
     host.send(r#"{"v":1,"op":"start","id":"s2","prompt":"hello","auth":"chatgpt"}"#);
     assert_eq!(host.line(), error(Some("s2"), "auth_not_allowed"));
@@ -161,7 +161,7 @@ mod demo {
         host.send(r#"{"v":1,"op":"hello","id":"h1","client":"native-test","capabilities":[]}"#);
         assert_eq!(
             host.line(),
-            r#"{"v":1,"event":"ready","id":"h1","demo":true,"durable":false,"auth_methods":[],"capabilities":["start","stop","shutdown"]}"#
+            r#"{"v":1,"event":"ready","id":"h1","demo":true,"durable":false,"auth_methods":[],"capabilities":["start","stop","shutdown","cost_limit"]}"#
         );
         host.send(r#"{"v":1,"op":"start","id":"s1","prompt":"hello","persist":false}"#);
         assert_eq!(host.line(), r#"{"v":1,"event":"accepted","id":"s1","run":"r1","seq":1}"#);

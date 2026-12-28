@@ -19,25 +19,62 @@ use lemma::http::{Client, Request};
 use lemma::settings::{self, Choice, Settings};
 use lemma::vault::Vault;
 use serde_json::{Value, json};
+use support::dialect::{Dialect, Turn};
 use support::fixture::{self, child};
 #[cfg(feature = "chatgpt")]
 use support::issuer::{Issuer, Person, TOKEN, visit};
-use support::server::{Gate, Received, Reply, Server};
+use support::server::{Gate, REQUEST_ID, Received, Reply, Server};
 use support::tls::Trap;
 use support::vault::Open;
 use support::{Host, Scratch, finish, text};
 
+#[path = "connections/actions.rs"]
+mod actions;
+#[cfg(windows)]
+#[path = "connections/claude.rs"]
+mod claude;
+#[path = "connections/diagnostics.rs"]
+mod diagnostics;
 #[cfg(windows)]
 #[path = "connections/dialogs.rs"]
 mod dialogs;
 #[cfg(windows)]
 #[path = "connections/executable.rs"]
 mod executable;
+#[path = "connections/experiments.rs"]
+mod experiments;
+#[path = "connections/failures.rs"]
+mod failures;
+#[path = "connections/hosts.rs"]
+mod hosts;
+#[cfg(windows)]
+#[path = "connections/payers.rs"]
+mod payers;
+#[path = "connections/providers.rs"]
+mod providers;
+#[path = "connections/recovery.rs"]
+mod recovery;
+#[cfg(feature = "chatgpt")]
+#[path = "connections/replay.rs"]
+mod replay;
+#[path = "connections/research.rs"]
+mod research;
+#[path = "connections/ring.rs"]
+mod ring;
+#[cfg(feature = "chatgpt")]
+#[path = "connections/safeguard.rs"]
+mod safeguard;
+#[cfg(windows)]
+#[path = "connections/saved.rs"]
+mod saved;
+#[path = "connections/thoughts.rs"]
+mod thoughts;
 
 fn main() {
     std::process::exit(match fixture::role().as_deref() {
         Some("lemma") => lemma::cli::run(std::env::args_os().skip(3), services),
         Some("fetch") => fetch(),
+        Some("ring") => ring::serve(),
         #[cfg(windows)]
         Some("redirected") => dialogs::redirected(),
         #[cfg(windows)]
@@ -61,7 +98,7 @@ fn run_tests() -> i32 {
         a_one_shot_pays_with_what_was_chosen,
         a_one_shot_never_sets_anything_up,
         a_choice_that_no_longer_works_is_not_replaced,
-        a_dollar_limit_is_refused_before_anything_is_sent,
+        a_dollar_limit_that_nobody_can_keep_to_is_refused_before_anything_is_sent,
         a_key_that_has_run_out_ends_the_run,
         a_proxy_is_used_but_not_trusted,
         #[cfg(feature = "chatgpt")]
@@ -69,8 +106,24 @@ fn run_tests() -> i32 {
         #[cfg(feature = "chatgpt")]
         a_limit_never_changes_who_pays,
     ]);
+    tests.extend(diagnostics::TESTS);
+    tests.extend(experiments::TESTS);
+    tests.extend(failures::TESTS);
+    tests.extend(hosts::TESTS);
+    tests.extend(providers::TESTS);
+    tests.extend(thoughts::TESTS);
+    tests.extend(recovery::TESTS);
+    tests.extend(ring::TESTS.iter().chain(actions::TESTS).chain(research::TESTS));
+    #[cfg(feature = "chatgpt")]
+    tests.extend(replay::TESTS);
+    #[cfg(feature = "chatgpt")]
+    tests.extend(safeguard::TESTS);
     #[cfg(windows)]
-    tests.extend(dialogs::TESTS.iter().chain(executable::TESTS));
+    tests.extend(dialogs::TESTS.iter().chain(payers::TESTS).chain(executable::TESTS).chain(saved::TESTS));
+    #[cfg(windows)]
+    tests.extend(recovery::windows::TESTS);
+    #[cfg(windows)]
+    tests.extend(claude::TESTS);
     fixture::run(&tests)
 }
 
@@ -97,7 +150,8 @@ fn services() -> io::Result<Services> {
         home,
         vault,
         client: Arc::new(Client::new(false)),
-        api: format!("{server}/v1"),
+        openai: format!("{server}/v1"),
+        anthropic: format!("{server}/v1"),
     })
 }
 
@@ -171,6 +225,14 @@ impl World {
         support::vault::save(&self.vault(), name, secret.as_bytes());
     }
 
+    /// The key of a record, whatever else is in there.
+    #[cfg(windows)]
+    fn key(&self, name: &str) -> String {
+        let record = self.vault().read(name).unwrap().unwrap();
+        let known = serde_json::from_slice::<Value>(&record).ok().map(|record| record["key"].as_str().unwrap().into());
+        known.unwrap_or_else(|| String::from_utf8(record.to_vec()).unwrap())
+    }
+
     fn forget(&self, name: &str) {
         support::vault::forget(&self.vault(), name);
     }
@@ -237,7 +299,7 @@ impl World {
 }
 
 fn choice(model: &str, name: &str, effort: &str) -> Choice {
-    Choice { account: None, model: model.into(), name: name.into(), effort: Some(effort.into()) }
+    Choice { account: None, model: model.into(), name: name.into(), effort: Some(effort.into()), traits: None }
 }
 
 fn message(text: &str) -> Value {
@@ -267,7 +329,7 @@ fn error(id: &str, code: &str) -> String {
     format!(r#"{{"v":1,"event":"error","id":"{id}","code":"{code}","retryable":false}}"#)
 }
 
-const READY: &str = r#"{"v":1,"event":"ready","id":"h1","demo":false,"durable":false,"auth_methods":["api_key"],"capabilities":["start","stop","shutdown"]}"#;
+const READY: &str = r#"{"v":1,"event":"ready","id":"h1","demo":false,"durable":false,"auth_methods":["api_key"],"capabilities":["start","stop","shutdown","cost_limit"]}"#;
 
 /// Ends the session and returns what it wrote to standard error.
 fn shut_down(mut host: Host) -> String {
@@ -285,7 +347,7 @@ fn some_commands_need_nothing_from_outside() {
         (&["run", "--help"], 0),
         (&["--version"], 0),
         (&["--unknown"], 2),
-        (&["run", "--max-cost", "2", "hello"], 2),
+        (&["run", "--max-cost", "much", "hello"], 2),
         (&["serve", "--stdio"], 0),
     ];
     if cfg!(feature = "demo") {
@@ -368,7 +430,7 @@ fn a_host_run_uses_its_own_key_once() {
 fn a_rejected_host_key_has_no_replacement() {
     let world = World::new(|_, reply| {
         let error = json!({"code": "invalid_api_key", "message": format!("Incorrect API key provided: {HOST_KEY}")});
-        reply.full(401, &[("x-request-id", "req_9")], &json!({"error": error}).to_string());
+        reply.full(401, &[("x-request-id", REQUEST_ID)], &json!({"error": error}).to_string());
     });
     world.save("host-exposition/openai", HOST_KEY);
     let mut host = Host::start(&mut world.lemma(&["serve", "--stdio", "--profile", "exposition"]));
@@ -377,7 +439,8 @@ fn a_rejected_host_key_has_no_replacement() {
     assert_eq!(host.event()["event"], "accepted");
     assert_eq!(
         host.line(),
-        r#"{"v":1,"event":"finished","run":"r1","seq":2,"reason":"paused","code":"invalid_api_key","detail":"HTTP 401, request req_9"}"#
+        r#"{"v":1,"event":"finished","run":"r1","seq":2,"reason":"paused","code":"invalid_api_key","detail":"HTTP 401, request ID"}"#
+            .replace("ID", REQUEST_ID)
     );
     assert_eq!(world.questions().len(), 1);
     assert!(world.accesses().iter().all(|access| access == "read host-exposition/openai"));
@@ -491,11 +554,12 @@ fn model(request: &Received, reply: &mut Reply) {
             let last = input.iter().rfind(|item| item["role"] == "user").unwrap()["content"].as_str().unwrap();
             let refuse = |reply: &mut Reply, status, code: &str| {
                 let error = json!({"code": code, "message": "SECRET", "type": "error"});
-                reply.full(status, &[("x-request-id", "req_7")], &json!({"error": error}).to_string());
+                reply.full(status, &[("x-request-id", REQUEST_ID)], &json!({"error": error}).to_string());
             };
             match last {
                 "hello" => say(reply, "Hello from the model."),
                 "limit" => refuse(reply, 429, "subscription_sharing_usage_limit_exceeded"),
+                "unchecked" => refuse(reply, 503, "subscription_sharing_usage_unavailable"),
                 "late limit" => {
                     reply.stream();
                     reply.event(&json!({"type": "response.output_text.delta", "output_index": 0, "delta": "Half an"}));
@@ -609,17 +673,28 @@ fn a_choice_that_no_longer_works_is_not_replaced() {
     assert_eq!(world.questions().len(), 0);
 }
 
-fn a_dollar_limit_is_refused_before_anything_is_sent() {
+fn a_dollar_limit_that_nobody_can_keep_to_is_refused_before_anything_is_sent() {
     let world = World::new(model);
-    world.accesses();
-    let connections = world.connections();
-    for arguments in [&["run", "--max-cost", "2", "hello"][..], &["run", "--auth", "api-key", "--max-cost=2", "hello"]]
-    {
-        let done = finish(&mut world.lemma(arguments), b"");
-        assert_eq!((done.code(), done.stdout.as_str()), (2, ""));
-        assert!(done.stderr.contains("cannot enforce a cost limit"), "{}", done.stderr);
+    if cfg!(feature = "chatgpt") {
+        // Not even if the plan is only what was chosen last.
+        for arguments in
+            [&["run", "--max-cost", "2", "hello"][..], &["run", "--auth", "chatgpt", "--max-cost=2", "hello"]]
+        {
+            let done = finish(&mut world.lemma(arguments), b"");
+            assert_eq!((done.code(), done.stdout.as_str()), (2, ""));
+            assert!(done.stderr.contains("A ChatGPT plan has no price for each request"), "{}", done.stderr);
+        }
     }
-    assert_eq!((world.connections(), world.accesses().len()), (connections, 0));
+    world.choose("api_key", |settings| {
+        settings.api_key = Some(Choice { effort: None, ..choice("gpt-unpriced", "GPT Unpriced", "") })
+    });
+    for more in [&[][..], &["--persist"]] {
+        let arguments = [&["run", "--auth", "api-key", "--max-cost", "2", "hello"][..], more].concat();
+        let done = finish(&mut world.lemma(&arguments), b"");
+        assert_eq!((done.code(), done.stdout.as_str()), (2, ""));
+        assert!(done.stderr.contains("does not know what this model costs"), "{}", done.stderr);
+    }
+    assert_eq!(world.questions().len(), 0);
 }
 
 fn a_key_that_has_run_out_ends_the_run() {
@@ -628,7 +703,7 @@ fn a_key_that_has_run_out_ends_the_run() {
     let done = finish(&mut world.lemma(&["run", "--auth", "api-key", "--persist", "no credit"]), b"");
     assert_eq!((done.code(), done.stdout.as_str()), (1, ""));
     assert!(
-        done.stderr.contains("no credit left") && done.stderr.contains("HTTP 429, request req_7"),
+        done.stderr.contains("no credit left") && done.stderr.contains(&format!("HTTP 429, request {REQUEST_ID}")),
         "{}",
         done.stderr
     );
@@ -662,11 +737,11 @@ fn a_limit_never_changes_who_pays() {
     world.accesses();
     let usage = "Manage usage: https://chatgpt.com/settings/usage";
     for (question, stdout, expected, trace) in [
-        ("limit", "", usage, "HTTP 429, request req_7"),
-        ("late limit", "Half an\n", usage, "HTTP 200, request req_stream"),
-        ("not eligible", "", "does not allow", "HTTP 403, request req_7"),
+        ("limit", "", usage, "HTTP 429, request req_0"),
+        ("late limit", "Half an\n", usage, "HTTP 200, request req_0"),
+        ("not eligible", "", "does not allow", "HTTP 403, request req_0"),
         ("region", "", "from this account or region", "HTTP 403"),
-        ("unknown user", "", "OpenAI did not accept this", "HTTP 401, request req_7"),
+        ("unknown user", "", "OpenAI did not accept this", "HTTP 401, request req_0"),
     ] {
         for persist in [&[][..], &["--persist"]] {
             let before = world.questions().len();
@@ -703,7 +778,12 @@ fn a_limit_never_changes_who_pays() {
 /// A child that sends something with what the executable uses.
 fn fetch() -> i32 {
     let url = std::env::args().nth(3).unwrap();
-    let post = Request { url: &url, bearer: Some("synthetic-token"), body: Some(("application/json", b"{}".to_vec())) };
+    let post = Request {
+        url: &url,
+        bearer: Some("synthetic-token"),
+        headers: &[],
+        body: Some(("application/json", b"{}".to_vec())),
+    };
     let client = Services::real().unwrap().client;
     println!("{:?}", client.send(post, None, &Cancel::default()).map(|response| response.status));
     0

@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::catch_unwind;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use super::{PATIENCE, Scratch, isolate};
 
@@ -68,7 +69,17 @@ impl Gates {
 
     /// Waits until the child has arrived at this gate.
     pub fn reached(&self, name: &str) -> Held {
-        let (stream, _) = self.0.accept().unwrap();
+        // A child that has died will never come.
+        self.0.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let stream = loop {
+            match self.0.accept() {
+                Ok((stream, _)) => break stream,
+                Err(_) if start.elapsed() < PATIENCE => std::thread::sleep(Duration::from_millis(1)),
+                Err(error) => panic!("nobody has come to {name}: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();

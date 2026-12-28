@@ -1,11 +1,14 @@
 //! `lemma run`: one prompt, one answer. Standard output holds only the answer.
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 
-use crate::connect::Connection;
+use crate::attempt::AttemptFile;
+use crate::connect::{Auth, Connection};
 use crate::engine::{self, Control, Conversation, Event, Job, Limits};
 use crate::os;
+use crate::report::Report;
 use crate::screen::{self, Escaper, Place};
 use crate::turn::Reason;
 
@@ -15,30 +18,76 @@ pub struct Once {
     pub limits: Limits,
     /// Report how much work was done even for a plain answer.
     pub counts: bool,
+    /// Missing if nobody has asked for one.
+    pub report: Option<Report>,
+    /// Gets the last work that is no answer. An empty file, or missing if nobody has asked for one.
+    pub attempt: Option<AttemptFile>,
 }
 
-pub fn run(once: Once, mut connection: Connection) -> i32 {
+pub fn run(mut once: Once, mut connection: Connection) -> i32 {
     let control = Arc::new(Control::new(once.persist, once.limits));
     let stopper = control.clone();
     os::on_interrupt(Some(Box::new(move || stopper.stop())));
 
+    if once.report.is_some() {
+        connection.provider.measure();
+    }
     let mut answer = Answer { held: once.persist.then(String::new), ..Answer::default() };
-    let job = Job { provider: &mut *connection.provider, checker: connection.checker, control: &control };
+    let mut attempt = once.attempt.map(|file| Attempt { file, said: String::new(), is_kept: true });
+    let job =
+        Job { provider: &mut *connection.provider, checker: connection.checker, control: &control, journal: None };
     let outcome = engine::run(&mut Conversation::default(), once.prompt, job, &mut |event| {
+        if let Some(report) = &mut once.report {
+            report.take(&event);
+        }
+        if let Some(attempt) = &mut attempt {
+            attempt.take(&event);
+        }
         if answer.show(event).is_err() {
             answer.broken = true;
             control.stop();
         }
     });
-    if answer.finish(&outcome.answer).is_err() || answer.broken {
+    let is_read = answer.finish(&outcome.answer).is_ok() && !answer.broken;
+    let is_reported = || once.report.is_none_or(|report| report.close(&outcome, is_read).is_ok());
+    if !is_read {
+        is_reported();
         return 1;
     }
-    let mut notes: Vec<String> = screen::ending(&outcome, Place::Shell).into_iter().collect();
+    if let Some(attempt) = &mut attempt
+        && outcome.draft.is_none()
+    {
+        attempt.keep("");
+    }
+    let vendor = connection.auth.map(Auth::vendor);
+    let mut notes: Vec<String> = screen::ending(&outcome, vendor, Place::Shell).into_iter().collect();
     if once.counts || outcome.requests > 1 {
         notes.push(format!("{}.", screen::work(&outcome)));
     }
+    if let Some(draft) = outcome.draft {
+        let place = match &attempt {
+            Some(attempt) if attempt.is_kept => "It is in the file for it.",
+            Some(_) => "It is above.",
+            None => "It is above. --attempt keeps it.",
+        };
+        notes.push(format!("{} {place}", screen::drafted(draft)));
+    }
     if !notes.is_empty() {
         note(&notes.join(" "));
+    }
+    if !is_reported() {
+        note("The report could not be written.");
+        return 1;
+    }
+    if let Some(attempt) = attempt.filter(|attempt| !attempt.is_kept) {
+        let instead = attempt.file.spare().and_then(Path::file_name).map(|name| name.to_string_lossy());
+        let instead = instead
+            .map(|name| format!(" The latest one that could be written is next to it in {name}."))
+            .unwrap_or_default();
+        note(&format!(
+            "The file for the attempt could not be brought up to date, so do not rely on what is in there.{instead}"
+        ));
+        return 1;
     }
     match outcome.reason {
         Reason::Answered | Reason::Supported | Reason::Unverified => 0,
@@ -50,6 +99,31 @@ pub fn run(once: Once, mut connection: Connection) -> i32 {
 /// Writes a line to standard error. A closed standard error is not worth failing for.
 pub fn note(line: &str) {
     let _ = writeln!(io::stderr(), "lemma: {}", screen::escape(line));
+}
+
+/// Work that is no answer, in a file for whoever wants to have it anyway.
+struct Attempt {
+    file: AttemptFile,
+    /// What the current attempt has said so far.
+    said: String,
+    is_kept: bool,
+}
+
+impl Attempt {
+    fn take(&mut self, event: &Event<'_>) {
+        match event {
+            Event::Text(text) => self.said.push_str(text),
+            Event::Attempt(_) => self.said.clear(),
+            // From here on it is there, whatever happens to the next request or to this process.
+            Event::Drafted(_) => self.keep(&screen::escape(self.said.trim())),
+            _ => {}
+        }
+    }
+
+    fn keep(&mut self, text: &str) {
+        let end = if text.is_empty() { "" } else { "\n" };
+        self.is_kept = self.file.put(&format!("{text}{end}")).is_ok();
+    }
 }
 
 /// Splits what a finished attempt said into its progress and its answer.
@@ -79,6 +153,10 @@ impl Answer {
             Event::Check { result, .. } => {
                 note(&format!("{}: {}", if result.accepted { "accepted" } else { "rejected" }, result.summary));
             }
+            // Nothing can add to the only question there is.
+            Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } | Event::Drafted(_) | Event::Settled(..) => {}
+            Event::Rolled(_) => note(screen::ROLLED),
+            Event::Withheld => note(screen::WITHHELD),
             Event::Attempt(number) => {
                 let earlier = self.held.as_mut().map(std::mem::take).unwrap_or_default();
                 note(&format!("attempt {} was not the answer:\n{}", number - 1, earlier.trim_end()));

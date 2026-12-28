@@ -8,12 +8,15 @@
 //! the last events of its run. Only `finished` ends a run and tells how. A stop that comes after the last decision is
 //! acknowledged like any other, but the answer stands. A host that is done closes the input. If it closes nothing but
 //! the output, that is noticed when the next line is due.
+//!
+//! All of that ends with the session. A host that asks for more gets conversations that are saved, and then
+//! [`durable`] takes the commands.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +25,11 @@ use serde_json::Value;
 use crate::cancel::{Cancel, lock};
 use crate::connect::Connection;
 use crate::engine::{self, Clock, Control, Conversation, Event, Job, Limits, Outcome};
-use crate::turn::Reason;
+use crate::price;
+use crate::store::{Party, Refusal, Store, word};
+use crate::turn::{Idle, Reason};
+
+mod durable;
 
 const VERSION: u64 = 1;
 /// The longest accepted line, without its ending.
@@ -38,14 +45,21 @@ const RUNS: usize = 10_000;
 /// How long a host may take nothing at all, either while its commands go on or at the end of the session.
 const GRACE: Duration = Duration::from_secs(5);
 
-/// Finds the connection for a start, or the error code that explains why there is none.
-pub type Open = dyn Fn(&Start) -> Result<Connection, &'static str> + Send + Sync;
+/// Finds the connection for this way to pay and what a saved conversation was held with, or the error code that explains
+/// why there is none.
+pub type Open = dyn Fn(Option<&str>, Option<&Party>) -> Result<Connection, Refusal> + Send + Sync;
 
 pub struct Host {
     pub demo: bool,
     pub auth_methods: &'static [&'static str],
+    /// Whose models answer, if whoever started this has chosen. The others may not expect to be told.
+    pub provider: Option<&'static str>,
     /// Only called while no run is active.
     pub open: Box<Open>,
+    /// Finds out who pays for the saved conversations of this host.
+    pub party: Box<dyn Fn() -> Result<Party, Refusal> + Send + Sync>,
+    /// Opens them. Only called if the host asks for them.
+    pub store: Box<dyn Fn() -> Result<Store, Refusal> + Send + Sync>,
     pub clock: Clock,
     /// Ends the process when the host no longer takes output.
     pub give_up: fn(),
@@ -53,16 +67,16 @@ pub struct Host {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Start {
+struct Start {
     #[serde(rename = "v")]
     _v: u64,
     #[serde(rename = "op")]
     _op: String,
     id: String,
-    pub prompt: String,
+    prompt: String,
     #[serde(default)]
-    pub persist: bool,
-    pub auth: Option<String>,
+    persist: bool,
+    auth: Option<String>,
     limits: Option<Bounds>,
 }
 
@@ -71,24 +85,38 @@ pub struct Start {
 struct Bounds {
     requests: Option<u32>,
     seconds: Option<u64>,
+    #[serde(default, deserialize_with = "amount")]
+    dollars: Option<i64>,
 }
 
-impl Start {
-    fn limits(&self) -> Option<Limits> {
-        let mut limits = Limits::standard(self.persist);
-        if let Some(Bounds { requests, seconds }) = self.limits {
-            limits.requests = requests.unwrap_or(limits.requests);
-            limits.time = seconds.map(Duration::from_secs).or(limits.time);
-        }
-        (limits.requests > 0 && limits.time != Some(Duration::ZERO)).then_some(limits)
+/// An amount as text, because a number could lose something on its way.
+fn amount<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<i64>, D::Error> {
+    let text = Option::<String>::deserialize(source)?;
+    let amount = |text: String| price::amount(&text).ok_or_else(|| serde::de::Error::custom("no amount"));
+    text.map(amount).transpose()
+}
+
+/// The limits of a run, unless these make no sense.
+fn limits(persist: bool, bounds: Option<Bounds>) -> Option<Limits> {
+    let mut limits = Limits::standard(persist);
+    if let Some(Bounds { requests, seconds, dollars }) = bounds {
+        limits.requests = requests.unwrap_or(limits.requests);
+        limits.time = seconds.map(Duration::from_secs).or(limits.time);
+        limits.cost = dollars;
     }
+    (limits.requests > 0 && limits.time != Some(Duration::ZERO)).then_some(limits)
+}
+
+/// Whether the same command can work a little later.
+fn retryable(code: &str) -> bool {
+    matches!(code, "busy" | "conversation_busy" | "history_busy")
 }
 
 #[derive(Serialize)]
-struct Line<'a> {
+struct Line<T> {
     v: u64,
     #[serde(flatten)]
-    body: Body<'a>,
+    body: T,
 }
 
 #[derive(Serialize)]
@@ -99,11 +127,19 @@ enum Body<'a> {
         demo: bool,
         durable: bool,
         auth_methods: &'a [&'a str],
-        capabilities: [&'a str; 3],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<&'a str>,
+        capabilities: &'a [&'a str],
+        /// Why conversations cannot be saved, if the host has asked for that.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'a str>,
     },
     Accepted {
         id: &'a str,
         run: &'a str,
+        /// Only if it is saved.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conversation: Option<&'a str>,
         seq: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         auth: Option<&'a str>,
@@ -151,6 +187,9 @@ enum Body<'a> {
         checks: u32,
         #[serde(skip_serializing_if = "at_most_one")]
         attempts: u32,
+        /// Only if there was a limit to it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dollars: Option<String>,
     },
     Ack {
         id: &'a str,
@@ -179,26 +218,10 @@ fn none(count: &u32) -> bool {
     *count == 0
 }
 
-fn line(body: Body<'_>) -> String {
+fn line(body: impl Serialize) -> String {
     let mut line = serde_json::to_string(&Line { v: VERSION, body }).expect("plain data");
     line.push('\n');
     line
-}
-
-pub fn word(reason: Reason) -> &'static str {
-    match reason {
-        Reason::Answered => "answered",
-        Reason::Supported => "supported",
-        Reason::Unverified => "unverified",
-        Reason::Blocked => "blocked",
-        Reason::Stopped => "stopped",
-        Reason::Limit(_) => "limit",
-        Reason::Refused => "refused",
-        Reason::Incomplete => "incomplete",
-        Reason::Interrupted => "interrupted",
-        Reason::Paused => "paused",
-        Reason::Failed => "failed",
-    }
 }
 
 /// Serves one host until it closes the session, and returns the exit status.
@@ -228,7 +251,8 @@ impl Outbox {
     /// Queues a reply to a command, ahead of everything that belongs to a run. Returns false if the host has made no
     /// room for it in time.
     fn reply(&self, line: String) -> bool {
-        let is_full = |queue: &mut Queue| !queue.closed && queue.reply_bytes + line.len() > REPLY_BYTES;
+        let is_full =
+            |queue: &mut Queue| !queue.closed && queue.reply_bytes > 0 && queue.reply_bytes + line.len() > REPLY_BYTES;
         let waited = self.changed.wait_timeout_while(lock(&self.queue), GRACE, is_full);
         let (mut queue, waited) = waited.unwrap_or_else(PoisonError::into_inner);
         if waited.timed_out() {
@@ -240,13 +264,14 @@ impl Outbox {
         true
     }
 
-    /// Queues output of a run. Waits for room, unless the run is stopped. Returns whether it was queued.
+    /// Queues output of a run. Waits for room, unless the run is stopped or nobody reads any more. Returns whether it was
+    /// queued.
     fn text(&self, line: String, cancel: &Cancel) -> bool {
         let mut queue = lock(&self.queue);
-        while !cancel.tripped() && queue.text_bytes > 0 && queue.text_bytes + line.len() > TEXT_BYTES {
+        while !cancel.tripped() && !queue.closed && queue.text_bytes > 0 && queue.text_bytes + line.len() > TEXT_BYTES {
             queue = self.changed.wait(queue).unwrap_or_else(PoisonError::into_inner);
         }
-        if cancel.tripped() {
+        if cancel.tripped() || queue.closed {
             return false;
         }
         self.push(queue, line);
@@ -308,8 +333,10 @@ impl Outbox {
 }
 
 struct Session {
-    host: Host,
+    host: Arc<Host>,
     outbox: Arc<Outbox>,
+    /// Set by a host that asked for saved conversations. If there can be none, this says why, and then nothing begins.
+    desk: OnceLock<Result<Arc<durable::Desk>, Refusal>>,
     state: Mutex<State>,
     hasher: RandomState,
 }
@@ -336,6 +363,15 @@ struct Head {
     v: Option<Value>,
     op: Option<Value>,
     id: Option<Value>,
+    /// What a host wants to use, on `hello`.
+    capabilities: Option<Value>,
+}
+
+impl Head {
+    fn wants(&self, capability: &str) -> bool {
+        let wanted = self.capabilities.as_ref().and_then(Value::as_array);
+        wanted.is_some_and(|wanted| wanted.iter().any(|wanted| wanted == capability))
+    }
 }
 
 #[derive(Deserialize)]
@@ -383,7 +419,8 @@ fn read_frame(input: &mut impl BufRead, frame: &mut Vec<u8>) -> io::Result<Frame
 
 impl Session {
     fn new(host: Host) -> Self {
-        Self { host, outbox: Arc::default(), state: Mutex::default(), hasher: RandomState::new() }
+        let (host, outbox, hasher) = (Arc::new(host), Arc::default(), RandomState::new());
+        Self { host, outbox, desk: OnceLock::new(), state: Mutex::default(), hasher }
     }
 
     fn serve(self: Arc<Self>, input: impl BufRead + Send + 'static, mut output: impl Write) -> i32 {
@@ -393,6 +430,9 @@ impl Session {
             if output.write_all(line.as_bytes()).and_then(|()| output.flush()).is_err() {
                 self.outbox.close();
                 self.close();
+                if let Some(Ok(desk)) = self.desk.get() {
+                    desk.settled_within(GRACE);
+                }
                 return 1;
             }
         }
@@ -428,6 +468,10 @@ impl Session {
 
     /// Stops the active run and lets the output end after its last event.
     fn close(&self) {
+        if let Some(Ok(desk)) = self.desk.get() {
+            // It closes the output once everything has been said.
+            return desk.close();
+        }
         let mut state = lock(&self.state);
         state.closing = true;
         match &state.active {
@@ -443,7 +487,7 @@ impl Session {
     }
 
     fn refuse(&self, id: Option<&str>, code: &str) {
-        self.reply(Body::Error { id, code, retryable: code == "busy" });
+        self.reply(Body::Error { id, code, retryable: retryable(code) });
     }
 
     /// Handles one command. Returns false once the session should end.
@@ -468,15 +512,26 @@ impl Session {
             Some("hello") if open => self.refuse(Some(id), "already_open"),
             Some("hello") => {
                 lock(&self.state).open = true;
-                self.reply(Body::Ready {
-                    id,
-                    demo: self.host.demo,
-                    durable: false,
-                    auth_methods: self.host.auth_methods,
-                    capabilities: ["start", "stop", "shutdown"],
-                });
+                let recovers = head.wants("recovery");
+                let desk = head.wants("durable").then(|| self.desk.get_or_init(|| self.save(recovers)));
+                let (durable, capabilities, code): (_, &[_], _) = match desk {
+                    Some(Ok(_)) => (true, durable::capabilities(recovers), None),
+                    None => (false, &["start", "stop", "shutdown", "cost_limit"], None),
+                    Some(Err(code)) => (false, &["shutdown"], Some(*code)),
+                };
+                let Host { demo, auth_methods, provider, .. } = *self.host;
+                self.reply(Body::Ready { id, demo, durable, auth_methods, provider, capabilities, code });
             }
             _ if !open => self.refuse(Some(id), "hello_required"),
+            Some("shutdown") => {
+                self.reply(Body::Ack { id, run: None, state: "closing", reason: None });
+                return false;
+            }
+            op if let Some(desk) = self.desk.get() => {
+                if let Err(code) = desk.as_ref().map_err(|code| *code).and_then(|desk| desk.command(id, op, text)) {
+                    self.refuse(Some(id), code);
+                }
+            }
             Some("start") => match serde_json::from_str::<Start>(text) {
                 Ok(start) if !start.prompt.trim().is_empty() => self.start(start),
                 _ => self.refuse(Some(id), "invalid_request"),
@@ -485,22 +540,27 @@ impl Session {
                 Ok(stop) => self.stop(id, &stop.run),
                 Err(_) => self.refuse(Some(id), "invalid_request"),
             },
-            Some("shutdown") => {
-                self.reply(Body::Ack { id, run: None, state: "closing", reason: None });
-                return false;
-            }
             _ => self.refuse(Some(id), "unsupported_operation"),
         }
         true
     }
 
+    /// Opens the saved conversations of this host. One that does not know that a question can stay open after a failure
+    /// never sees that happen.
+    fn save(&self, recovers: bool) -> Result<Arc<durable::Desk>, Refusal> {
+        let store = (self.host.store)()?;
+        let store = if recovers { store.recovering() } else { store };
+        durable::Desk::open(self.host.clone(), self.outbox.clone(), store).map_err(|_| "internal")
+    }
+
     fn start(self: &Arc<Self>, start: Start) {
         let id = start.id.clone();
-        let Some(limits) = start.limits() else {
+        let Some(limits) = limits(start.persist, start.limits) else {
             return self.refuse(Some(&id), "invalid_request");
         };
         let auth = start.auth.as_deref().or(self.host.auth_methods.first().copied());
-        let request = self.hasher.hash_one((&start.prompt, start.persist, auth, limits.requests, limits.time));
+        let request = (&start.prompt, start.persist, auth, limits.requests, limits.time, limits.cost);
+        let request = self.hasher.hash_one(request);
 
         let mut state = lock(&self.state);
         if let Some(&number) = state.starts.get(&id) {
@@ -511,6 +571,7 @@ impl Session {
             return self.reply(Body::Accepted {
                 id: &id,
                 run: &name(number),
+                conversation: None,
                 seq: 1,
                 auth: run.auth,
                 state: Some(if run.ended.is_some() { "finished" } else { "active" }),
@@ -524,10 +585,16 @@ impl Session {
             return self.refuse(Some(&id), "session_full");
         }
         // Nothing is running, so there is nothing a slow lookup could keep from being stopped.
-        let connection = match (self.host.open)(&start) {
+        let connection = match (self.host.open)(start.auth.as_deref(), None) {
             Ok(connection) => connection,
             Err(code) => return self.refuse(Some(&id), code),
         };
+        if start.persist && !connection.traits.tools {
+            return self.refuse(Some(&id), "persist_unsupported");
+        }
+        if let Err(code) = connection.allows(&limits) {
+            return self.refuse(Some(&id), code);
+        }
         let number = state.runs.len();
         let auth = self.host.auth_methods.iter().copied().find(|method| Some(*method) == auth);
         let control = Arc::new(Control::with_clock(start.persist, limits, self.host.clock.clone()));
@@ -539,8 +606,8 @@ impl Session {
         state.runs.push(Run { request, auth, ended: None });
         state.starts.insert(id.clone(), number);
         state.active = Some(control);
-        let (state, reason) = (None, None);
-        self.outbox.boundary(line(Body::Accepted { id: &id, run: &name(number), seq: 1, auth, state, reason }));
+        let (run, conversation, state, reason) = (&name(number), None, None, None);
+        self.outbox.boundary(line(Body::Accepted { id: &id, run, conversation, seq: 1, auth, state, reason }));
     }
 
     fn stop(&self, id: &str, run: &str) {
@@ -571,7 +638,7 @@ impl Session {
         let outbox = self.outbox.clone();
         let _wake = control.cancel().on_trip(move || outbox.wake());
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let job = Job { provider: &mut *connection.provider, checker: connection.checker, control };
+            let job = Job { provider: &mut *connection.provider, checker: connection.checker, control, journal: None };
             engine::run(&mut Conversation::default(), prompt, job, &mut |event| {
                 let mut send = |body: &dyn Fn(u64) -> String| {
                     if self.outbox.text(body(seq + 1), control.cancel()) {
@@ -596,6 +663,9 @@ impl Session {
                         })
                     }),
                     Event::Attempt(attempt) => send(&|seq| line(Body::Attempt { run, seq, attempt })),
+                    // Only a saved run can be amended, and only its host can read what a record leaves out.
+                    Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } => {}
+                    Event::Rolled(_) | Event::Withheld | Event::Drafted(_) | Event::Settled(..) => {}
                 }
             })
         }));
@@ -605,9 +675,15 @@ impl Session {
             code: Some("internal".into()),
             detail: None,
             evidence: None,
+            unaddressed: 0,
+            cost: None,
             requests: control.requests(),
             checks: 0,
             attempts: 0,
+            idle: Idle::default(),
+            draft: None,
+            is_open: false,
+            is_lost: false,
         });
         // The run stops being active in the same step that makes its end visible.
         let mut state = lock(&self.state);
@@ -623,6 +699,7 @@ impl Session {
             requests: outcome.requests,
             checks: outcome.checks,
             attempts: outcome.attempts,
+            dollars: outcome.cost.filter(|_| control.grant().cost.is_some()).map(price::bare),
         }));
         if state.closing {
             self.outbox.close();
@@ -754,14 +831,34 @@ mod tests {
         }
     }
 
+    fn connection(provider: Box<dyn Provider + Send>) -> Connection {
+        let traits = crate::provider::Traits { tools: true, ..Default::default() };
+        Connection {
+            name: String::new(),
+            auth: None,
+            payer: None,
+            party: None,
+            effort: None,
+            rejected_effort: None,
+            traits,
+            unpriced: Some("cost_unsupported"),
+            suggestion: "",
+            provider,
+            checker: None,
+        }
+    }
+
     fn host(signal: Sender<&'static str>, give_up: fn()) -> Host {
         Host {
             demo: true,
             auth_methods: &[],
-            open: Box::new(move |_| {
+            provider: None,
+            open: Box::new(move |_, _| {
                 let provider = Box::new(Flood(signal.clone()));
-                Ok(Connection { name: String::new(), auth: None, key: None, suggestion: "", provider, checker: None })
+                Ok(connection(provider))
             }),
+            party: Box::new(|| Err("internal")),
+            store: Box::new(|| Err("internal")),
             clock: Arc::new(Instant::now),
             give_up,
         }
@@ -793,7 +890,9 @@ mod tests {
         assert_eq!(signals.recv_timeout(PATIENCE), Ok("stopped"), "the run is still waiting for the host");
         read.send(()).unwrap();
         let output = serving.join().unwrap();
-        assert!(output.lines().last().unwrap().contains(r#""reason":"stopped""#), "{output}");
+        // The host can be told that this closes before or after that.
+        let last = output.lines().rfind(|line| !line.contains(r#""event":"ack""#)).unwrap();
+        assert!(last.contains(r#""reason":"stopped""#), "{output}");
         output
     }
 
@@ -826,9 +925,9 @@ mod tests {
 
     fn quick(fails_at: u32) -> Host {
         let (signal, _) = channel();
-        let open = move |_: &Start| {
+        let open = move |_: Option<&str>, _: Option<&Party>| {
             let provider = Box::new(Quick(fails_at));
-            Ok(Connection { name: String::new(), auth: None, key: None, suggestion: "", provider, checker: None })
+            Ok(connection(provider))
         };
         Host { open: Box::new(open), ..host(signal, || panic!("gave up")) }
     }
@@ -897,7 +996,9 @@ mod tests {
 
     #[test]
     fn a_reader_that_fails_ends_the_session() {
-        let open = |_: &Start| -> Result<Connection, &'static str> { std::panic::resume_unwind(Box::new(())) };
+        let open = |_: Option<&str>, _: Option<&Party>| -> Result<Connection, &'static str> {
+            std::panic::resume_unwind(Box::new(()))
+        };
         let host = Host { open: Box::new(open), ..quick(0) };
         let ((done, status), (_send, typed)) = (channel(), channel());
         _send.send(b"{\"v\":1,\"op\":\"hello\",\"id\":\"h1\"}\n".to_vec()).unwrap();
@@ -911,7 +1012,8 @@ mod tests {
     fn a_host_learns_how_many_requests_a_run_has_sent() {
         let end = |requests, checks, attempts| {
             let (code, detail, evidence) = (None, None, None);
-            line(Body::Finished { run: "r1", seq: 2, reason: "x", code, detail, evidence, requests, checks, attempts })
+            let (run, reason, dollars) = ("r1", "x", None);
+            line(Body::Finished { run, seq: 2, reason, code, detail, evidence, requests, checks, attempts, dollars })
         };
         let plain = "{\"v\":1,\"event\":\"finished\",\"run\":\"r1\",\"seq\":2,\"reason\":\"x\"";
         assert_eq!(end(1, 0, 1), format!("{plain}}}\n"));

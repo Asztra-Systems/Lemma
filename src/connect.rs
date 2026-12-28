@@ -5,25 +5,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::cancel::Cancel;
 #[cfg(feature = "chatgpt")]
 use crate::chatgpt::{ChatGpt, Plan};
-use crate::engine::{Checker, Failure, Provider};
+use crate::engine::{Checker, Failure, Limits, Provider};
 use crate::http::Client;
-use crate::openai::{Credential, EFFORTS, Listed, OpenAi, list_models};
+use crate::price::{self, Tariff};
+use crate::provider::{Credential, EFFORTS, Listed, Traits, Vendor};
 use crate::settings::{self, Choice};
+use crate::store::{self, Party, Refusal};
 use crate::turn::Reason;
-use crate::vault::{Protected, Secret, Vault, is_plain};
+use crate::vault::{Locked, MOMENT, Protected, Vault, is_plain, opaque};
+use crate::{anthropic, openai};
 
-const API: &str = "https://api.openai.com/v1";
 #[cfg(feature = "chatgpt")]
 const ISSUER: &str = "https://auth.openai.com";
-/// What OpenAI recommends for everyday work. A host cannot choose a model yet.
-const HOST_MODEL: &str = "gpt-6.2-sol";
-/// The CLI's own key. Hosts have theirs elsewhere.
-pub const CLI_KEY: &str = "cli/openai";
 
 macro_rules! instructions {
     () => {
@@ -45,8 +44,9 @@ pub struct Services {
     pub home: PathBuf,
     pub vault: Arc<dyn Vault>,
     pub client: Arc<Client>,
-    /// Where models are.
-    pub api: String,
+    /// Where the models of each provider are.
+    pub openai: String,
+    pub anthropic: String,
     #[cfg(feature = "chatgpt")]
     pub chatgpt: Arc<ChatGpt>,
 }
@@ -67,9 +67,75 @@ impl Services {
             home,
             vault,
             client: Arc::new(Client::new(true)),
-            api: API.into(),
+            openai: openai::FACTS.api.into(),
+            anthropic: anthropic::FACTS.api.into(),
         })
     }
+
+    /// Everything that depends on whose models answer.
+    fn provider(
+        &self,
+        vendor: Vendor,
+        workspace: Option<&str>,
+        credential: Box<dyn Credential>,
+        how: Use<'_>,
+    ) -> Box<dyn Provider + Send> {
+        let (client, model) = (self.client.clone(), how.model.to_owned());
+        let Use { effort, instructions, tariff, .. } = how;
+        match vendor {
+            Vendor::OpenAi => {
+                let api = self.openai.clone();
+                Box::new(openai::OpenAi {
+                    client,
+                    api,
+                    model,
+                    effort,
+                    instructions,
+                    tariff,
+                    credential,
+                    measures: false,
+                })
+            }
+            Vendor::Anthropic => {
+                let (api, traits, workspace) = (self.anthropic.clone(), how.traits, workspace.map(str::to_owned));
+                Box::new(anthropic::Anthropic {
+                    client,
+                    api,
+                    model,
+                    traits,
+                    effort,
+                    instructions,
+                    workspace,
+                    tariff,
+                    credential,
+                })
+            }
+        }
+    }
+
+    /// Asks which models somebody can use. This runs none of them.
+    pub fn models(
+        &self,
+        vendor: Vendor,
+        workspace: Option<&str>,
+        credential: &mut dyn Credential,
+        cancel: &Cancel,
+    ) -> Result<Vec<Listed>, Failure> {
+        match vendor {
+            Vendor::OpenAi => openai::list_models(&self.client, &self.openai, credential, cancel),
+            Vendor::Anthropic => anthropic::list_models(&self.client, &self.anthropic, workspace, credential, cancel),
+        }
+    }
+}
+
+/// A model and how it is to be used.
+struct Use<'a> {
+    model: &'a str,
+    traits: Traits,
+    effort: Option<&'static str>,
+    instructions: &'static str,
+    /// Missing if nobody can say what a request costs.
+    tariff: Option<Tariff>,
 }
 
 fn home() -> io::Result<PathBuf> {
@@ -83,21 +149,57 @@ fn home() -> io::Result<PathBuf> {
     home.filter(|home| home.is_absolute()).ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
-/// Who pays for a conversation. This never changes while one is open.
+/// How a conversation is paid for. This never changes while one is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Auth {
     #[cfg(feature = "chatgpt")]
     ChatGpt,
-    ApiKey,
+    ApiKey(Vendor),
 }
 
 impl Auth {
-    /// The name used by hosts and in the settings.
+    /// Every way to pay that this build has.
+    pub const ALL: &[Self] = &[
+        #[cfg(feature = "chatgpt")]
+        Self::ChatGpt,
+        Self::ApiKey(Vendor::OpenAi),
+        Self::ApiKey(Vendor::Anthropic),
+    ];
+
+    /// What arguments, hosts and saved conversations call it, next to the provider.
     pub fn word(self) -> &'static str {
         match self {
             #[cfg(feature = "chatgpt")]
             Self::ChatGpt => "chatgpt",
-            Self::ApiKey => "api_key",
+            Self::ApiKey(_) => "api_key",
+        }
+    }
+
+    /// What the settings call it. Their first version knew only OpenAI.
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::ApiKey(Vendor::Anthropic) => "anthropic_api_key",
+            auth => auth.word(),
+        }
+    }
+
+    /// What requests to a model cost, or why nobody can say that for certain.
+    pub fn tariff(self, model: &str) -> Result<Tariff, Refusal> {
+        match self {
+            // A plan has no price for each request.
+            #[cfg(feature = "chatgpt")]
+            Self::ChatGpt => Err("cost_of_plan"),
+            Self::ApiKey(_) if !price::is_current(store::wall()()) => Err("prices_outdated"),
+            Self::ApiKey(vendor) => (vendor.facts().tariff)(model).ok_or("cost_unsupported"),
+        }
+    }
+
+    /// Whose models answer.
+    pub fn vendor(self) -> Vendor {
+        match self {
+            #[cfg(feature = "chatgpt")]
+            Self::ChatGpt => Vendor::OpenAi,
+            Self::ApiKey(vendor) => vendor,
         }
     }
 
@@ -106,7 +208,7 @@ impl Auth {
         match self {
             #[cfg(feature = "chatgpt")]
             Self::ChatGpt => &["Using ChatGPT plan", "Manage usage: https://chatgpt.com/settings/usage"],
-            Self::ApiKey => &["OpenAI API key"],
+            Self::ApiKey(vendor) => vendor.facts().billing,
         }
     }
 }
@@ -117,110 +219,304 @@ pub struct Connection {
     pub name: String,
     /// `None` for the demo, which costs nothing.
     pub auth: Option<Auth>,
-    /// The key that pays, if one does. Another one may belong to somebody else.
-    pub key: Option<Secret>,
+    /// Who pays, if the user of the command line can change that.
+    pub payer: Option<Payer>,
+    /// Who and what a saved conversation stays with. Missing if the payer has no identity yet. It gets one when there is
+    /// something to save.
+    pub party: Option<Party>,
+    pub effort: Option<&'static str>,
+    /// An effort that was chosen before and that the model does not accept. Nothing is sent before the user knows.
+    pub rejected_effort: Option<String>,
+    pub traits: Traits,
+    /// Why there can be no limit in dollars, if there can be none.
+    pub unpriced: Option<Refusal>,
     /// Something to ask in an empty conversation.
     pub suggestion: &'static str,
     pub provider: Box<dyn Provider + Send>,
     pub checker: Option<&'static dyn Checker>,
 }
 
-/// What the user of the command line chose before, or their other way to pay if `auth` says so. A choice that no
-/// longer works is never replaced by another one.
-pub fn chosen(services: &Services, auth: Option<Auth>) -> Result<(Auth, Choice), Failure> {
+impl Connection {
+    /// Whether this can keep to these limits. Nobody accepts a limit that could turn out to be none.
+    pub fn allows(&self, limits: &Limits) -> Result<(), Refusal> {
+        if limits.cost.is_none() {
+            return Ok(());
+        }
+        // A window can stay open for as long as anybody likes.
+        let is_outdated = self.auth.is_some() && self.unpriced.is_none() && !price::is_current(store::wall()());
+        self.unpriced.or(is_outdated.then_some("prices_outdated")).map_or(Ok(()), Err)
+    }
+}
+
+/// Which way to pay somebody asks for. Whatever is missing leaves that open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wish {
+    pub vendor: Option<Vendor>,
+    /// An [`Auth::word`].
+    pub auth: Option<&'static str>,
+}
+
+/// What the user of the command line chose last, if it is what they ask for now, or else the only other choice that is.
+/// One that no longer works is never replaced by another one, and between two nobody but the user decides.
+pub fn chosen(services: &Services, wish: Wish) -> Result<(Auth, Choice), Failure> {
     let mut settings = settings::load(&services.home);
-    let auth = match (auth, settings.auth.as_deref()) {
-        (Some(auth), _) => auth,
-        #[cfg(feature = "chatgpt")]
-        (None, Some("chatgpt")) => Auth::ChatGpt,
-        #[cfg(not(feature = "chatgpt"))]
-        (None, Some("chatgpt")) => return Err(Failure::new(Reason::Paused, "api_keys_only")),
-        (None, Some("api_key")) => Auth::ApiKey,
-        (None, _) => return Err(not_connected()),
+    let fits = |auth: &Auth| {
+        wish.vendor.is_none_or(|vendor| vendor == auth.vendor()) && wish.auth.is_none_or(|word| word == auth.word())
+    };
+    let last = settings.auth.as_deref();
+    let could_be_a_plan = wish.auth.is_none() && wish.vendor.is_none_or(|vendor| vendor == Vendor::OpenAi);
+    let auth = match Auth::ALL.iter().find(|auth| last == Some(auth.setting())) {
+        Some(auth) if fits(auth) => *auth,
+        None if could_be_a_plan && last == Some("chatgpt") => return Err(paused("api_keys_only")),
+        _ if wish == Wish::default() => return Err(not_connected()),
+        _ => {
+            let mut others = Auth::ALL.iter().filter(|auth| fits(auth) && settings.choice(**auth).is_some());
+            let other = *others.next().ok_or_else(not_connected)?;
+            if others.next().is_some() {
+                return Err(paused("ambiguous_connection"));
+            }
+            other
+        }
     };
     Ok((auth, settings.choice(auth).take().ok_or_else(not_connected)?))
 }
 
 fn not_connected() -> Failure {
-    Failure::new(Reason::Paused, "not_connected")
+    paused("not_connected")
+}
+
+/// One particular account or key. If something else takes its place in the store, this does not follow: it only stops
+/// working. So whoever holds one cannot end up with another payer.
+#[derive(Clone, PartialEq)]
+pub enum Payer {
+    #[cfg(feature = "chatgpt")]
+    Plan(Plan),
+    Key(SavedKey),
+}
+
+impl Payer {
+    /// The account or key that is in the store now. Only for where nobody has been chosen yet, or somebody chooses again.
+    pub fn open(services: &Services, auth: Auth, account: Option<&str>) -> Result<Self, Failure> {
+        #[cfg(not(feature = "chatgpt"))]
+        let _ = account;
+        Ok(match auth {
+            #[cfg(feature = "chatgpt")]
+            Auth::ChatGpt => Self::Plan(Plan::open(&services.chatgpt, account.unwrap_or_default())?),
+            Auth::ApiKey(vendor) => Self::Key(SavedKey::open(services, vendor, "cli").map_err(paused)?),
+        })
+    }
+
+    pub fn auth(&self) -> Auth {
+        match self {
+            #[cfg(feature = "chatgpt")]
+            Self::Plan(_) => Auth::ChatGpt,
+            Self::Key(key) => Auth::ApiKey(key.vendor),
+        }
+    }
+
+    /// Everybody who can pay for the command line as things are. This asks nobody and changes nothing.
+    pub fn all(services: &Services) -> Vec<Self> {
+        let mut payers = Vec::new();
+        #[cfg(feature = "chatgpt")]
+        for account in services.chatgpt.accounts().unwrap_or_default() {
+            payers.extend(Self::open(services, Auth::ChatGpt, Some(&account.id)).ok());
+        }
+        payers
+            .extend(Vendor::ALL.into_iter().filter_map(|vendor| Self::open(services, Auth::ApiKey(vendor), None).ok()));
+        payers
+    }
+
+    /// What saved conversations call this payer. Nobody without a name can have any.
+    pub fn identity(&self) -> Option<&str> {
+        match self {
+            #[cfg(feature = "chatgpt")]
+            Self::Plan(plan) => plan.identity(),
+            Self::Key(key) => key.saved.id.as_deref(),
+        }
+    }
+
+    /// The account, if this is one.
+    pub fn account(&self) -> Option<String> {
+        match self {
+            #[cfg(feature = "chatgpt")]
+            Self::Plan(plan) => Some(plan.id().to_owned()),
+            Self::Key(_) => None,
+        }
+    }
+
+    /// Where in the organization of its key this pays, if that has to be said.
+    pub fn workspace(&self) -> Option<&str> {
+        match self {
+            #[cfg(feature = "chatgpt")]
+            Self::Plan(_) => None,
+            Self::Key(key) => key.saved.workspace.as_deref(),
+        }
+    }
+
+    /// Names this payer in saved conversations. The name says nothing about the account or key, and it stays with them
+    /// in their protected record: a session that is renewed keeps it, and a key that is replaced does not hand it on.
+    pub fn identify(&mut self) -> Result<String, Failure> {
+        match self {
+            #[cfg(feature = "chatgpt")]
+            Self::Plan(plan) => plan.identify(),
+            Self::Key(key) => key.identify().map_err(paused),
+        }
+    }
+
+    /// Whether this can still pay. It asks nobody.
+    pub fn check(&self) -> Result<(), Failure> {
+        match self {
+            #[cfg(feature = "chatgpt")]
+            Self::Plan(plan) => plan.check(),
+            Self::Key(key) => key.current().map(drop).map_err(paused),
+        }
+    }
+
+    /// Like [`Payer::check`], and no other process can replace a key until the result is dropped. An account always stays
+    /// the same one, and waiting for its record could mean waiting for a renewal, so that is not held.
+    pub fn hold(&self) -> Result<Option<Locked>, Failure> {
+        let lock = match self {
+            #[cfg(feature = "chatgpt")]
+            Self::Plan(_) => None,
+            Self::Key(key) => Some(key.lock().map_err(|_| paused("storage_unavailable"))?),
+        };
+        self.check().map(|()| lock)
+    }
+}
+
+impl Credential for Payer {
+    fn bearer(&mut self, deadline: Option<Instant>, cancel: &Cancel) -> Result<Zeroizing<String>, Failure> {
+        match self {
+            #[cfg(feature = "chatgpt")]
+            Self::Plan(plan) => plan.bearer(deadline, cancel),
+            Self::Key(key) => key.bearer(deadline, cancel),
+        }
+    }
+
+    fn rejected(&mut self, bearer: &str, failure: Failure, deadline: Option<Instant>, cancel: &Cancel) -> Failure {
+        match self {
+            #[cfg(feature = "chatgpt")]
+            Self::Plan(plan) => plan.rejected(bearer, failure, deadline, cancel),
+            Self::Key(key) => key.rejected(bearer, failure, deadline, cancel),
+        }
+    }
+}
+
+fn paused(code: &'static str) -> Failure {
+    Failure::new(Reason::Paused, code)
 }
 
 /// Asks which models an account or key can use. This runs none of them.
-pub fn models(services: &Services, auth: Auth, account: Option<&str>, cancel: &Cancel) -> Result<Vec<Listed>, Failure> {
-    list_models(&services.client, &services.api, &mut *credential(services, auth, account)?.0, cancel)
+pub fn models(services: &Services, payer: &Payer, cancel: &Cancel) -> Result<Vec<Listed>, Failure> {
+    services.models(payer.auth().vendor(), payer.workspace(), &mut payer.clone(), cancel)
 }
 
-/// What a payer signs its requests with. For a key, that is the key itself.
-fn credential(
-    services: &Services,
-    auth: Auth,
-    account: Option<&str>,
-) -> Result<(Box<dyn Credential>, Option<Secret>), Failure> {
-    #[cfg(not(feature = "chatgpt"))]
-    let _ = account;
-    Ok(match auth {
-        #[cfg(feature = "chatgpt")]
-        Auth::ChatGpt => (Box::new(Plan::open(&services.chatgpt, account.unwrap_or_default())?), None),
-        Auth::ApiKey => {
-            let saved = SavedKey::open(services, CLI_KEY.into());
-            let saved = saved.map_err(|code| Failure::new(Reason::Paused, code))?;
-            let key = saved.key.clone();
-            (Box::new(saved), Some(key))
-        }
-    })
-}
-
-/// Connects the command line. This asks nobody and sends nothing.
+/// Connects the command line with whatever is saved. This asks nobody and sends nothing.
 pub fn open(services: &Services, auth: Auth, choice: &Choice) -> Result<Connection, Failure> {
-    let (credential, key) = credential(services, auth, choice.account.as_deref())?;
-    let effort = EFFORTS.iter().find(|(effort, _)| choice.effort.as_deref() == Some(effort));
-    let provider = OpenAi {
-        client: services.client.clone(),
-        api: services.api.clone(),
-        model: choice.model.clone(),
+    Ok(connect(services, Payer::open(services, auth, choice.account.as_deref())?, choice))
+}
+
+/// Connects the command line with this payer. This does not look whether it can still pay: every request does.
+pub fn connect(services: &Services, payer: Payer, choice: &Choice) -> Connection {
+    let (auth, identity) = (payer.auth(), payer.identity().map(str::to_owned));
+    let traits = choice.traits(auth.vendor());
+    let effort = EFFORTS.iter().find(|(effort, _)| choice.effort.as_deref() == Some(effort) && traits.accepts(effort));
+    let tariff = auth.tariff(&choice.model);
+    let how = Use {
+        model: &choice.model,
+        traits: traits.clone(),
         effort: effort.map(|(effort, _)| *effort),
         instructions: TERMINAL_INSTRUCTIONS,
-        credential,
+        tariff: tariff.ok(),
     };
-    Ok(Connection {
+    Connection {
         name: effort.map_or_else(|| choice.name.clone(), |(_, effort)| format!("{} · {effort}", choice.name)),
         auth: Some(auth),
-        key,
+        party: identity.map(|identity| party(identity, auth, choice)),
+        effort: effort.map(|(effort, _)| *effort),
+        rejected_effort: choice.effort.clone().filter(|_| effort.is_none()),
+        traits,
+        unpriced: tariff.err(),
         suggestion: "Find a counterexample and check it",
-        provider: Box::new(provider),
+        provider: services.provider(auth.vendor(), payer.workspace(), Box::new(payer.clone()), how),
+        payer: Some(payer),
         checker: None,
-    })
+    }
+}
+
+fn party(payer: String, auth: Auth, choice: &Choice) -> Party {
+    let (vendor, model, label) = (auth.vendor(), choice.model.clone(), choice.name.clone());
+    let (provider, traits) = (vendor.facts().word.into(), Some(choice.traits(vendor)));
+    Party { payer, auth: Some(auth.word().into()), provider, model, label, traits }
+}
+
+/// The key of a host program, and nothing about the command line. A host cannot choose a model yet.
+#[derive(Clone, Copy)]
+pub struct Host<'a> {
+    pub profile: Option<&'a str>,
+    pub vendor: Vendor,
+}
+
+impl Host<'_> {
+    /// The model of a saved conversation, or else the one that its provider recommends for everyday work.
+    fn choice(self, saved: Option<&Party>) -> Choice {
+        let model = saved.map_or(self.vendor.facts().models[0].0, |saved| &saved.model);
+        let traits = saved.and_then(|saved| saved.traits.clone());
+        Choice { account: None, model: model.into(), name: model.into(), effort: None, traits }
+    }
 }
 
 /// Connects a host program with the key that was saved for it. Nothing else in the store is touched, whether or not
 /// this works.
 pub fn host<'a>(
     services: impl FnOnce() -> Option<&'a Services>,
-    profile: Option<&str>,
+    host: Host<'_>,
     auth: Option<&str>,
+    saved: Option<&Party>,
 ) -> Result<Connection, &'static str> {
     if !matches!(auth, None | Some("api_key")) {
         return Err("auth_not_allowed");
     }
-    let profile = profile.ok_or("api_key_required")?;
-    let services = services().ok_or("storage_unavailable")?;
-    let credential = SavedKey::open(services, format!("host-{profile}/openai"))?;
-    let provider = OpenAi {
-        client: services.client.clone(),
-        api: services.api.clone(),
-        model: HOST_MODEL.into(),
+    let (services, key) = host_key(services, host)?;
+    let (auth, choice) = (Auth::ApiKey(host.vendor), host.choice(saved));
+    let traits = choice.traits(host.vendor);
+    let tariff = auth.tariff(&choice.model);
+    let how = Use {
+        model: &choice.model,
+        traits: traits.clone(),
         effort: None,
         instructions: INSTRUCTIONS,
-        credential: Box::new(credential),
+        tariff: tariff.ok(),
     };
     Ok(Connection {
-        name: HOST_MODEL.into(),
-        auth: Some(Auth::ApiKey),
-        key: None,
+        auth: Some(auth),
+        payer: None,
+        party: key.saved.id.clone().map(|identity| party(identity, auth, &choice)),
+        effort: None,
+        rejected_effort: None,
+        traits,
+        unpriced: tariff.err(),
         suggestion: "",
-        provider: Box::new(provider),
+        provider: services.provider(host.vendor, key.saved.workspace.as_deref(), Box::new(key.clone()), how),
+        name: choice.name,
         checker: None,
     })
+}
+
+fn host_key<'a>(
+    services: impl FnOnce() -> Option<&'a Services>,
+    host: Host<'_>,
+) -> Result<(&'a Services, SavedKey), &'static str> {
+    let profile = host.profile.ok_or("api_key_required")?;
+    let services = services().ok_or("storage_unavailable")?;
+    Ok((services, SavedKey::open(services, host.vendor, &format!("host-{profile}"))?))
+}
+
+/// Who pays for the saved conversations of a host program. Unlike [`host`], this gives the key an identity if it has
+/// none yet.
+pub fn host_party<'a>(services: impl FnOnce() -> Option<&'a Services>, host: Host<'_>) -> Result<Party, &'static str> {
+    let identity = host_key(services, host)?.1.identify()?;
+    Ok(party(identity, Auth::ApiKey(host.vendor), &host.choice(None)))
 }
 
 /// Whether this can name a host program's key.
@@ -229,44 +525,157 @@ pub fn is_profile(name: &str) -> bool {
 }
 
 /// The key that a conversation began with. Any other key would change who pays, so then nothing more is sent.
-struct SavedKey {
+#[derive(Clone)]
+pub struct SavedKey {
     vault: Arc<dyn Vault>,
+    vendor: Vendor,
+    /// The command line and every host have their own, and so has every provider.
     name: String,
-    key: Secret,
+    saved: Saved,
+}
+
+/// What the store has for a key. The first records had nothing but the key itself.
+#[derive(Clone, Serialize, Deserialize)]
+struct Saved {
+    /// What saved conversations call its payer.
+    id: Option<String>,
+    key: Zeroizing<String>,
+    /// Where in its organization the key pays. Only the user can say that, and only some keys need it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
+}
+
+impl Saved {
+    /// Whether it is the same key in the same place.
+    fn is_like(&self, other: &Self) -> bool {
+        self.key == other.key && self.workspace == other.workspace
+    }
+}
+
+/// What became of a key that was to be deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    Deleted,
+    /// There was none any more.
+    Missing,
+    /// There was another one. It is still there.
+    Replaced,
+}
+
+/// The same key is still another payer if it was deleted in between. Before it has an identity, nobody can tell.
+impl PartialEq for SavedKey {
+    fn eq(&self, other: &Self) -> bool {
+        let (ours, theirs) = (&self.saved, &other.saved);
+        let is_other = ours.id != theirs.id && ours.id.is_some() && theirs.id.is_some();
+        self.name == other.name && ours.is_like(theirs) && !is_other
+    }
 }
 
 impl SavedKey {
-    fn open(services: &Services, name: String) -> Result<Self, &'static str> {
-        let key = Self::read(&*services.vault, &name)?;
-        Ok(Self { vault: services.vault.clone(), name, key })
+    fn open(services: &Services, vendor: Vendor, owner: &str) -> Result<Self, &'static str> {
+        let name = format!("{owner}/{}", vendor.facts().word);
+        let saved = Self::read(&*services.vault, &name)?;
+        Ok(Self { vault: services.vault.clone(), vendor, name, saved })
     }
 
-    fn read(vault: &dyn Vault, name: &str) -> Result<Secret, &'static str> {
-        match vault.read(name) {
-            Ok(Some(key)) => Ok(key),
-            Ok(None) => Err("api_key_required"),
-            Err(_) => Err("storage_unavailable"),
+    /// Saves a new key for the command line. No other process can replace it until the lock is dropped.
+    pub fn save(services: &Services, vendor: Vendor, key: &str, workspace: Option<&str>) -> io::Result<(Self, Locked)> {
+        let saved = Saved { id: None, key: key.to_owned().into(), workspace: workspace.map(str::to_owned) };
+        let name = format!("cli/{}", vendor.facts().word);
+        let mut new = Self { vault: services.vault.clone(), vendor, name, saved };
+        let lock = new.lock()?;
+        let same = Self::read(&*new.vault, &new.name).ok().filter(|earlier| earlier.is_like(&new.saved));
+        new.saved.id = Some(same.and_then(|same| same.id).map_or_else(opaque, Ok)?);
+        new.write(&lock, &new.saved)?;
+        Ok((new, lock))
+    }
+
+    fn write(&self, lock: &Locked, saved: &Saved) -> io::Result<()> {
+        self.vault.write(lock, &Zeroizing::new(serde_json::to_vec(saved)?))
+    }
+
+    /// See [`Payer::identify`]. Two processes that find a record without an identity agree on one.
+    fn identify(&mut self) -> Result<String, &'static str> {
+        if let Some(id) = &self.saved.id {
+            return Ok(id.clone());
         }
+        let unavailable = |_| "storage_unavailable";
+        let lock = self.lock().map_err(unavailable)?;
+        let mut saved = self.current()?;
+        let id = match &saved.id {
+            Some(id) => id.clone(),
+            None => {
+                let id = opaque().map_err(unavailable)?;
+                saved.id = Some(id.clone());
+                self.write(&lock, &saved).map_err(unavailable)?;
+                id
+            }
+        };
+        self.saved = saved;
+        Ok(id)
+    }
+
+    /// Deletes this key, and no other one that may have taken its place.
+    pub fn remove(&self) -> io::Result<Removal> {
+        let lock = self.lock()?;
+        Ok(match self.current() {
+            Err("api_key_required") => Removal::Missing,
+            Err("connection_changed") => Removal::Replaced,
+            Err(_) => return Err(io::ErrorKind::Other.into()),
+            Ok(_) => self.vault.remove(&lock).map(|()| Removal::Deleted)?,
+        })
+    }
+
+    fn lock(&self) -> io::Result<Locked> {
+        self.vault.lock(&self.name, MOMENT)
+    }
+
+    /// What is in the store, if it is still this key.
+    fn current(&self) -> Result<Saved, &'static str> {
+        let saved = Self::read(&*self.vault, &self.name)?;
+        let is_same = saved.is_like(&self.saved) && (self.saved.id.is_none() || self.saved.id == saved.id);
+        if is_same { Ok(saved) } else { Err("connection_changed") }
+    }
+
+    fn read(vault: &dyn Vault, name: &str) -> Result<Saved, &'static str> {
+        let content = match vault.read(name) {
+            Ok(Some(content)) => content,
+            Ok(None) => return Err("api_key_required"),
+            Err(_) => return Err("storage_unavailable"),
+        };
+        // Lemma saves nothing else, so if it is neither, this was not Lemma.
+        let saved = match content.first() {
+            Some(b'{') => serde_json::from_slice(&content).ok(),
+            _ => std::str::from_utf8(&content).ok().map(|key| Saved {
+                id: None,
+                key: key.to_owned().into(),
+                workspace: None,
+            }),
+        };
+        saved.ok_or("connection_changed")
     }
 }
 
 impl Credential for SavedKey {
     fn bearer(&mut self, _: Option<Instant>, _: &Cancel) -> Result<Zeroizing<String>, Failure> {
-        let paused = |code| Failure::new(Reason::Paused, code);
-        let saved = Self::read(&*self.vault, &self.name).map_err(paused)?;
-        match Some(saved).filter(|saved| *saved == self.key).map(|key| String::from_utf8(key.to_vec())) {
-            Some(Ok(key)) => Ok(Zeroizing::new(key)),
-            _ => Err(paused("connection_changed")),
-        }
+        Ok(self.current().map_err(paused)?.key)
     }
 }
 
 #[cfg(feature = "demo")]
 pub fn demo() -> Connection {
+    let name = || "Demo, scripted replies".to_owned();
+    let (payer, provider, model) = ("demo".into(), "demo".into(), "demo".into());
+    let traits = Traits { tools: true, ..Traits::default() };
     Connection {
-        name: "Demo, scripted replies".into(),
+        name: name(),
         auth: None,
-        key: None,
+        payer: None,
+        party: Some(Party { payer, auth: None, provider, model, label: name(), traits: None }),
+        effort: None,
+        rejected_effort: None,
+        traits,
+        unpriced: Some("cost_unsupported"),
         suggestion: crate::demo::QUESTION,
         provider: Box::new(crate::demo::Script),
         checker: Some(&crate::demo::SquareZero),

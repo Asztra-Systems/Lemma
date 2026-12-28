@@ -25,9 +25,16 @@ impl Open {
     }
 
     fn enter(&self, what: &str, name: &str) -> io::Result<PathBuf> {
-        if let Some(log) = &self.log {
-            File::options().create(true).append(true).open(log)?.write_all(format!("{what} {name}\n").as_bytes())?;
-        }
+        self.note(what, name)?;
+        self.place(what, name)
+    }
+
+    fn note(&self, what: &str, name: &str) -> io::Result<()> {
+        let Some(log) = &self.log else { return Ok(()) };
+        File::options().create(true).append(true).open(log)?.write_all(format!("{what} {name}\n").as_bytes())
+    }
+
+    fn place(&self, what: &str, name: &str) -> io::Result<PathBuf> {
         self.check()?;
         if let Some((_, error)) = self.failing.lock().unwrap().filter(|(operation, _)| *operation == what) {
             return Err(error.into());
@@ -50,7 +57,10 @@ impl Vault for Open {
         if self.unprotected.load(Ordering::SeqCst) { Err(ErrorKind::Unsupported.into()) } else { Ok(()) }
     }
     fn read(&self, name: &str) -> io::Result<Option<Secret>> {
-        match vault::read(&self.enter("read", name)?) {
+        let content = self.place("read", name).and_then(|path| vault::read(&path));
+        // Once this is in the log, a change comes too late for this access.
+        self.note("read", name)?;
+        match content {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             content => Ok(Some(Zeroizing::new(content?))),
         }

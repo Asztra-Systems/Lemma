@@ -20,7 +20,6 @@ CLAUDE.local.md
 .idea/
 .vscode/
 *.code-workspace
-/.cargo/config.toml
 /.cargo/config
 /docs/agent-setup/
 /docs/development.md

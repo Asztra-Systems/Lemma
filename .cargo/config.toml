@@ -1,0 +1,5 @@
+# rusqlite switches these SQLite modules on. SQLite itself leaves them off, and Lemma uses none of them. Without them the
+# program is a third of a megabyte smaller. Everything else is as rusqlite builds it, and a build without this file works
+# just the same.
+[env]
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE"

@@ -63,6 +63,13 @@ impl Protected {
     }
 }
 
+/// A name that says nothing and that nobody else has: 128 random bits as 32 hexadecimal digits.
+pub fn opaque() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    os::random(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// Part of a file name that is harmless on every system.
 pub fn is_plain(part: &str) -> bool {
     (1..=100).contains(&part.len()) && part.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
@@ -119,7 +126,7 @@ impl Vault for Protected {
 /// Keeps everybody else from changing this file until the result is dropped, even if this process dies.
 pub fn lock(path: &Path, patience: Duration) -> io::Result<File> {
     fs::create_dir_all(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
-    let open = || File::options().create(true).truncate(false).write(true).open(path.with_extension("lock"));
+    let open = || File::options().create(true).truncate(false).read(true).write(true).open(path.with_extension("lock"));
     let file = patiently(&[SHARING_VIOLATION], open)?;
     let start = Instant::now();
     loop {
@@ -127,7 +134,7 @@ pub fn lock(path: &Path, patience: Duration) -> io::Result<File> {
             Ok(()) => break,
             Err(TryLockError::Error(error)) => return Err(error),
             Err(TryLockError::WouldBlock) if start.elapsed() >= patience => return Err(ErrorKind::TimedOut.into()),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(PAUSE),
         }
     }
     // Whoever began this did not get to its end.
@@ -137,6 +144,14 @@ pub fn lock(path: &Path, patience: Duration) -> io::Result<File> {
 
 const ACCESS_DENIED: i32 = 5;
 const SHARING_VIOLATION: i32 = 32;
+
+/// How long to wait before trying again.
+pub const PAUSE: Duration = Duration::from_millis(20);
+
+/// Whether Windows says that another program has the file.
+pub fn is_busy(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION))
+}
 
 /// Tries again as long as Windows reports one of these errors, because another program has the file.
 fn patiently<T>(errors: &[i32], attempt: impl Fn() -> io::Result<T>) -> io::Result<T> {
@@ -148,7 +163,7 @@ fn patiently<T>(errors: &[i32], attempt: impl Fn() -> io::Result<T>) -> io::Resu
                     && error.raw_os_error().is_some_and(|code| errors.contains(&code))
                     && start.elapsed() < MOMENT =>
             {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(PAUSE);
             }
             result => return result,
         }

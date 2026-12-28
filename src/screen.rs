@@ -1,12 +1,16 @@
 //! Text for people: safe to print, and free of decoration unless a terminal asked for it.
 
 use std::fmt::Write;
+use std::time::Instant;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::engine::Outcome;
+use crate::engine::{Draft, Limits, Outcome};
 use crate::os::{self, Cursor};
-use crate::turn::{Bound, Reason};
+use crate::price::dollars;
+use crate::provider::Vendor;
+use crate::store::Spent;
+use crate::turn::{Bound, Grant, Reason};
 
 /// How a terminal is decorated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,27 +170,194 @@ pub fn is_label(text: &str) -> bool {
 }
 
 /// What to tell a person about how a run ended. A plain answer needs no comment.
-pub fn ending(outcome: &Outcome, place: Place) -> Option<String> {
-    let code = || outcome.code.as_deref().unwrap_or("unknown");
-    Some(match outcome.reason {
+pub fn ending(outcome: &Outcome, vendor: Option<Vendor>, place: Place) -> Option<String> {
+    let ended = ended(outcome.reason, outcome.code.as_deref(), outcome.detail.as_deref(), vendor, place);
+    if outcome.is_open { ended } else { with_open(ended, outcome.unaddressed) }
+}
+
+/// Also says that something which the user has added is still open.
+pub fn with_open(ended: Option<String>, unaddressed: u32) -> Option<String> {
+    if unaddressed == 0 {
+        return ended;
+    }
+    let left = format!("The model has not said how it deals with {}.", count(unaddressed.into(), "addition"));
+    Some(ended.map_or(left.clone(), |ended| format!("{ended} {left}")))
+}
+
+/// What to say when a new window begins.
+pub const ROLLED: &str = "From here on the model works with a record of this conversation. Nothing was deleted.";
+
+/// What to say when a model gets no tools for one reply.
+pub const WITHHELD: &str = "The last replies brought nothing new, so the next one has to do without tools.";
+
+pub fn ended(
+    reason: Reason,
+    code: Option<&str>,
+    detail: Option<&str>,
+    vendor: Option<Vendor>,
+    place: Place,
+) -> Option<String> {
+    let code = || code.unwrap_or("unknown");
+    Some(match reason {
         Reason::Answered => return None,
         Reason::Supported => "Supported: the answer cites an accepted check.".into(),
+        Reason::Unverified if code() == "candidate" => {
+            "Not verified: a candidate that nothing here has checked.".into()
+        }
         Reason::Unverified => "Not verified: the check rejected this attempt.".into(),
+        Reason::Partial => "Partly settled: the model says that the rest is still open.".into(),
+        Reason::Blocked if code() == "reported" => {
+            "Blocked: the model says that something stands in the way that it cannot remove.".into()
+        }
+        Reason::Blocked if code() == "no_progress" => {
+            "Ended: the model kept notes or called tools again and again without getting any further.".into()
+        }
         Reason::Blocked => "Ended: another attempt would not have added anything new.".into(),
         Reason::Stopped => "Stopped.".into(),
         Reason::Limit(Bound::Time) => "Time limit reached.".into(),
         Reason::Limit(Bound::Requests) => "Request limit reached.".into(),
+        Reason::Limit(Bound::Cost) => "Cost limit reached: another request could have gone beyond it.".into(),
         Reason::Refused => "The model declined to answer.".into(),
         Reason::Incomplete if code() == "empty_response" => "The model sent no text. Ask again.".into(),
-        Reason::Incomplete => format!("The reply was cut short ({}).", code()),
-        Reason::Interrupted | Reason::Paused | Reason::Failed => failure(code(), outcome.detail.as_deref(), place),
+        Reason::Incomplete if code() == "max_output_tokens" => {
+            "The reply was cut short because it reached the most that this model may write at once.".into()
+        }
+        Reason::Incomplete if code() == "context_length_exceeded" => {
+            "The reply was cut short because this conversation is as long as the model can read.".into()
+        }
+        Reason::Incomplete if code() == "reasoning_deadline_exceeded" => {
+            "The reply was cut short because the model has thought for as long as its provider allows.".into()
+        }
+        Reason::Incomplete => {
+            let more = detail.filter(|_| code() == "unknown").map(|detail| format!(", {detail}")).unwrap_or_default();
+            format!("The reply was cut short ({}{more}).", code())
+        }
+        Reason::Interrupted | Reason::Paused | Reason::Failed => failure(code(), detail, vendor, place),
     })
 }
 
-/// For example `4 requests, 2 checks, 2 attempts`.
+/// For example `4 requests, 2 checks, 2 attempts, $0.0312`.
 pub fn work(outcome: &Outcome) -> String {
-    let count = |number: u32, what: &str| format!("{number} {what}{}", if number == 1 { "" } else { "s" });
-    [count(outcome.requests, "request"), count(outcome.checks, "check"), count(outcome.attempts, "attempt")].join(", ")
+    let work = [(outcome.requests, "request"), (outcome.checks, "check"), (outcome.attempts, "attempt")];
+    let mut parts = work.map(|(number, what)| count(number.into(), what)).to_vec();
+    parts.extend(outcome.cost.filter(|cost| *cost > 0).map(|cost| dollars(cost, true)));
+    parts.join(", ")
+}
+
+/// What to say about work that is there although there is no answer.
+pub fn drafted(draft: Draft) -> String {
+    let Draft { attempt, is_whole, .. } = draft;
+    if is_whole {
+        format!("Attempt {attempt} was finished before that, but it is not an answer yet.")
+    } else {
+        format!("Attempt {attempt} was not finished, but some of its work is there.")
+    }
+}
+
+/// Why there is no limit in dollars although somebody could expect one.
+pub fn no_dollars(code: &str) -> &'static str {
+    match code {
+        "cost_of_plan" => "A plan has no price for each request, so there is no limit in dollars.",
+        "prices_outdated" => "The prices that Lemma knows are too old for a limit in dollars.",
+        _ => "Lemma does not know what this model costs, so there is no limit in dollars.",
+    }
+}
+
+/// For example `15 minutes`, `24 requests` and `$2.00`.
+pub fn limits(limits: &Limits) -> Vec<String> {
+    let mut parts: Vec<String> = limits.time.map(|time| time_of(time.as_secs())).into_iter().collect();
+    parts.push(count(limits.requests.into(), "request"));
+    parts.extend(limits.cost.map(|cost| dollars(cost, false)));
+    parts
+}
+
+/// Whichever of these comes first.
+pub fn either(parts: &[String]) -> String {
+    match parts {
+        [parts @ .., last] if !parts.is_empty() => format!("{} or {last}", parts.join(", ")),
+        parts => parts.concat(),
+    }
+}
+
+/// What a run has used of what it may use, as far as there are limits.
+pub fn allowance(grant: &Grant, now: Instant, requests: u32, spent: i64) -> Vec<String> {
+    let mut parts = vec![format!("request {requests} of {}", grant.requests)];
+    parts.extend(grant.deadline.map(|deadline| {
+        let left = deadline.saturating_duration_since(now).as_secs();
+        // Nobody needs the seconds before there are only few of them.
+        format!("{} left", time_of(if left >= 120 { left / 60 * 60 } else { left }))
+    }));
+    parts.extend(grant.cost.map(|cost| format!("{} of {}", dollars(spent, true), dollars(cost, false))));
+    parts
+}
+
+fn time_of(seconds: u64) -> String {
+    let (number, unit) = match seconds {
+        seconds if seconds > 0 && seconds.is_multiple_of(3_600) => (seconds / 3_600, "hour"),
+        seconds if seconds > 0 && seconds.is_multiple_of(60) => (seconds / 60, "minute"),
+        seconds => (seconds, "second"),
+    };
+    count(number as i64, unit)
+}
+
+/// The beginning of a longer text, on one line.
+pub fn start(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let start = start_of(&line, 60);
+    if start.len() < line.len() { start + "..." } else { start }
+}
+
+/// What was used, as far as anybody knows. What nobody knows is said as well, because it is not nothing.
+pub fn spent(spent: &Spent) -> String {
+    let work = [(spent.requests, "request"), (spent.checks, "check"), (spent.attempts, "attempt")];
+    let mut text = work.map(|(number, what)| count(number, what)).join(", ");
+    let _ = write!(text, ", {} s.", (spent.active + 999) / 1000);
+    let part = |known: i64, unknown: i64, what: &str| match (known, unknown) {
+        (0, 0) => String::new(),
+        (known, 0) => format!(" ({} {what})", grouped(known)),
+        (known, _) => format!(" (at least {} {what})", grouped(known)),
+    };
+    let (cached, reasoning) = (
+        part(spent.cached, spent.unknown_cached, "from the cache"),
+        part(spent.reasoning, spent.unknown_reasoning, "for reasoning"),
+    );
+    // Not every provider counts this, and then there is nothing to say about it.
+    let written = part(spent.written, if spent.written > 0 { spent.unknown_written } else { 0 }, "into the cache");
+    let (input, output) = (grouped(spent.input), grouped(spent.output));
+    if spent.unknown < spent.requests {
+        let _ = write!(text, " Tokens: {input} in{cached}{written}, {output} out{reasoning}.");
+    }
+    if spent.unknown > 0 {
+        let _ = write!(text, " Not included, because nobody knows: the tokens of {}.", count(spent.unknown, "request"));
+    }
+    if spent.cost > 0 {
+        let _ = write!(text, " At list prices that is {}.", dollars(spent.cost, true));
+    }
+    if spent.reserved > 0 {
+        let _ = write!(text, " What nobody knows may have cost up to {}.", dollars(spent.reserved, true));
+    }
+    // Where nothing has a price, nobody expects one.
+    if spent.unpriced > 0 && spent.is_priced {
+        let _ = write!(text, " Not included, because nobody knows: the cost of {}.", count(spent.unpriced, "request"));
+    }
+    text
+}
+
+pub fn count(number: i64, what: &str) -> String {
+    format!("{} {what}{}", grouped(number), if number == 1 { "" } else { "s" })
+}
+
+/// Puts a comma between thousands.
+pub fn grouped(number: i64) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
 }
 
 /// Where a person reads something. Only a conversation has commands.
@@ -199,19 +370,34 @@ pub enum Place {
 }
 
 /// What a failure means, what to do about it and how to trace it.
-pub fn failure(code: &str, detail: Option<&str>, place: Place) -> String {
-    let Some((meaning, help)) = meaning(code) else {
+pub fn failure(code: &str, detail: Option<&str>, vendor: Option<Vendor>, place: Place) -> String {
+    // A provider can name something that says little by itself, and then its status still says what it is about.
+    let status = || {
+        let status = detail?.strip_prefix("HTTP ")?.get(..3)?;
+        Some((meaning(&format!("http_{status}"))?, true))
+    };
+    let known = meaning(code).map(|meaning| (meaning, false)).or_else(status);
+    let Some(((meaning, help), is_from_status)) = known else {
         // The status already says what such a code would.
         let known = [Some(code).filter(|code| !code.starts_with("http_") || detail.is_none()), detail];
         return format!("The request failed ({}).", known.into_iter().flatten().collect::<Vec<_>>().join(", "));
     };
-    let mut text = meaning.to_owned();
+    let mut text = match vendor {
+        Some(vendor) => meaning.replace(PROVIDER, vendor.facts().name),
+        // This is only for the improbable case that nobody can tell.
+        None if meaning.starts_with(PROVIDER) => meaning.replace(PROVIDER, "The provider"),
+        None => meaning.replace(PROVIDER, "the provider"),
+    };
     match (help, place) {
         (Some((command, purpose)), Place::Conversation) => text += &format!(" Type {command} {purpose}."),
         (Some((_, purpose)), Place::Shell) => text += &format!(" Start `lemma` in a terminal {purpose}."),
         _ => {}
     }
-    detail.map_or(text.clone(), |detail| format!("{text} ({detail})"))
+    match detail {
+        Some(detail) if is_from_status && !code.starts_with("http_") => format!("{text} ({code}, {detail})"),
+        Some(detail) => format!("{text} ({detail})"),
+        None => text,
+    }
 }
 
 /// Puts the parts next to each other as long as they fit. A part never breaks before the line does.
@@ -355,6 +541,9 @@ impl Wrap {
     }
 }
 
+/// Stands for the name of whoever answers.
+const PROVIDER: &str = "{provider}";
+
 /// What happened, and which command helps with what.
 type Meaning = (&'static str, Option<(&'static str, &'static str)>);
 
@@ -374,49 +563,177 @@ fn meaning(code: &str) -> Option<Meaning> {
             None,
         ),
         "connection_changed" => (
-            "The saved account or key is no longer the one this conversation began with, so nothing was sent.",
+            "The saved account or key has changed in the meantime, so nothing was sent.",
             account("to begin a new conversation with it"),
         ),
-        "api_key_required" => ("There is no OpenAI API key saved.", account("to enter one")),
-        "invalid_api_key" | "http_401" => ("OpenAI did not accept this API key.", account("to enter another one")),
-        "missing_scope" | "insufficient_permissions" => (
-            "This API key is not allowed to ask a model. Its owner can change that in OpenAI's settings.",
+        "api_key_required" => ("There is no {provider} API key saved.", account("to enter one")),
+        "ambiguous_connection" => (
+            "More than one account or key fits, so nothing was sent. Add --provider or --auth to say which one pays.",
+            None,
+        ),
+        "effort_unsupported" => (
+            "This effort is not known to be available for this model, so nothing was sent.",
+            Some(("/effort", "to choose another one")),
+        ),
+        "persist_unsupported" => {
+            ("Persist needs a model that is known to use tools, and nobody has said that about this one.", OTHER_MODEL)
+        }
+        "cost_of_plan" => (
+            "A ChatGPT plan has no price for each request, so nothing can be limited in dollars. Limit the time or the \
+                requests instead.",
+            None,
+        ),
+        "cost_unsupported" | "cost_unknown" => (
+            "Lemma does not know what this model costs, so it cannot keep to a limit in dollars. Nothing was sent.",
+            OTHER_MODEL,
+        ),
+        "cost_uncounted" => (
+            "Nobody knows what an earlier request for this question has cost, so Lemma cannot keep to a limit in \
+                dollars. Nothing more was sent. Ask it as a new question to begin with a new limit.",
+            None,
+        ),
+        "prices_outdated" => (
+            "The prices that this version of Lemma knows are too old for a limit in dollars. Nothing was sent. Update \
+                Lemma, or limit the time or the requests instead.",
+            None,
+        ),
+        "workspace_required" => (
+            "This API key is for a whole organization, so {provider} has to know which workspace pays.",
+            account("to enter the key again and name the workspace"),
+        ),
+        "action_unresolved" => (
+            "Lemma ended while an action was running. Nobody has confirmed whether it took effect, so it is not repeated.",
+            None,
+        ),
+        // These are about saved conversations.
+        "held" => ("Paused.", Some(("/resume", "to go on or /stop to end this question"))),
+        "interrupted" => (
+            "Lemma ended before this question was finished. Everything up to there is saved.",
+            Some(("/resume", "to go on or /stop to end this question")),
+        ),
+        "request_unresolved" => (
+            "Lemma ended while a request was on its way. Nobody knows whether it was answered, and it may count toward \
+                your usage, so it is not sent again.",
+            None,
+        ),
+        "no_such_limit" => ("This question has no such limit, so there is nothing to add to.", None),
+        "history_unavailable" => {
+            ("Lemma cannot save conversations in its folder. `lemma run` works without saving anything.", None)
+        }
+        "history_busy" => ("Another program is using the saved conversations. Try again in a moment.", None),
+        "history_full" => ("There is no room left on the disk to save conversations.", None),
+        "history_newer" => (
+            "The saved conversations come from a newer version of Lemma. This one leaves them alone. `lemma run` works \
+                without them.",
+            None,
+        ),
+        "history_damaged" => (
+            "The saved conversations cannot be read. Lemma leaves the file as it is. `lemma run` works without it.",
+            None,
+        ),
+        "conversation_busy" => ("Another Lemma window has this conversation open.", None),
+        "unknown_conversation" => ("There is no such conversation. `lemma history` lists them.", None),
+        "payer_changed" => {
+            ("This conversation belongs to an account or key that is not connected, so it stays closed.", None)
+        }
+        "run_open" => (
+            "This conversation has a question that can still go on. `lemma delete --anyway` deletes it all the same.",
+            None,
+        ),
+        "superseded" => ("Another Lemma window has taken over this conversation.", None),
+        "invalid_api_key" | "authentication_error" | "http_401" => {
+            ("{provider} did not accept this API key.", account("to enter another one"))
+        }
+        "missing_scope" | "insufficient_permissions" | "permission_error" => (
+            "This API key is not allowed to ask a model. Its owner can change that in {provider}'s settings.",
             account("to enter another one"),
         ),
         "insufficient_quota" | "credit_balance_exhausted" => (
             "There is no credit left for this API key. Whoever pays for it can add some at https://platform.openai.com/",
             None,
         ),
+        "billing_error" => (
+            "There is no credit left for this API key, or something is wrong with how it is paid. Whoever pays for it can \
+                look at https://platform.claude.com/",
+            None,
+        ),
         "organization_spend_limit_exceeded"
+        | "enforced_spend_limit_reached"
         | "project_spend_limit_exceeded"
         | "api_key_spend_limit_exceeded"
         | "organization_usage_limit_exceeded" => {
             ("A spending limit for this API key, its project or its organization has been reached.", None)
         }
-        "rate_limit_exceeded" | "slow_down" => {
-            ("OpenAI is getting too many requests from this account. Try again in a moment.", None)
+        "rate_limit_exceeded" | "rate_limit_error" | "slow_down" => {
+            ("{provider} is getting too many requests from this account. Try again in a moment.", None)
         }
-        "unsupported_country_region_territory" | "http_403" => {
-            ("OpenAI does not allow this request from this account or region.", None)
+        "unsupported_country_region_territory" | "data_residency_mismatch" | "http_403" | "forbidden" => {
+            ("{provider} does not allow this request from this account or region.", None)
         }
-        "model_not_found" => ("This model is not available to you.", OTHER_MODEL),
-        "context_length_exceeded" => {
+        "bio_policy"
+        | "content_policy_violation"
+        | "cyber_policy"
+        | "inference_hook_denied"
+        | "misalignment_policy_violation" => (
+            "{provider} does not allow this request under its rules. A conversation keeps what was asked, so ask \
+                anything else in a new one.",
+            None,
+        ),
+        "invalid_prompt" => (
+            "{provider} has turned this request down. A conversation keeps what was asked, so ask anything else in a new \
+                one.",
+            None,
+        ),
+        "model_not_found" | "not_found_error" => ("This model is not available to you.", OTHER_MODEL),
+        "context_full" => (
+            "The question and what was added to it do not fit into what this model can read, so nothing more was sent.",
+            OTHER_MODEL,
+        ),
+        "context_length_exceeded" | "request_too_large" => {
             ("This conversation has become too long for the model. To begin a new one, start Lemma again.", None)
         }
-        "server_is_overloaded" | "server_error" | "http_500" | "http_502" | "http_503" | "http_504" => {
-            ("OpenAI cannot answer right now. Try again later.", None)
+        "server_is_overloaded"
+        | "policy_capacity_unavailable"
+        | "server_error"
+        | "overloaded_error"
+        | "api_error"
+        | "timeout_error"
+        | "http_500"
+        | "http_502"
+        | "http_503"
+        | "http_504"
+        | "http_529" => ("{provider} cannot answer right now. Try again later.", None),
+        "request_timeout" => {
+            ("{provider} says that this request took too long. It may still count toward your usage.", None)
         }
-        "unreachable" => ("OpenAI could not be reached, so nothing was sent. Check the internet connection.", None),
-        "untrusted" => ("The connection could not be verified as OpenAI's, so nothing was sent.", None),
+        "unreachable" => ("{provider} could not be reached, so nothing was sent. Check the internet connection.", None),
+        "untrusted" => ("The connection could not be verified as {provider}'s, so nothing was sent.", None),
         "connection_lost" => {
-            ("The connection ended before the reply was complete. It may still count toward your usage.", None)
+            ("The connection was cut before the reply was complete. It may still count toward your usage.", None)
         }
+        "stream_ended" => (
+            "{provider}, or something on the way there, ended the reply before it was complete. It may still count toward \
+                your usage.",
+            None,
+        ),
+        "connection_silent" => (
+            "The connection was silent for so long that Lemma has given it up. The reply may still count toward your usage.",
+            None,
+        ),
         "unreadable_response" | "response_too_large" => {
             ("The reply could not be read to its end. It may still count toward your usage.", None)
         }
+        "unsupported_content" | "unexpected_stop" => (
+            "The reply contained something that this version of Lemma does not know, so nothing in it was used. It may \
+                still count toward your usage.",
+            None,
+        ),
+        "schema_enforcement_failed" => {
+            ("The model did not produce a complete reply. It may still count toward your usage.", None)
+        }
         // These are not about questions, so nobody has to pay.
-        "no_answer" => ("OpenAI did not answer in time. Try again.", None),
-        "broken_answer" => ("OpenAI's answer broke off or could not be read. Try again.", None),
+        "no_answer" => ("{provider} did not answer in time. Try again.", None),
+        "broken_answer" => ("{provider}'s answer broke off or could not be read. Try again.", None),
         "stopped" => ("Canceled. Nothing has changed.", None),
         _ => return None,
     })
@@ -442,9 +759,11 @@ fn meaning_for_a_plan(code: &str) -> Option<Meaning> {
         "subscription_sharing_unsupported_capability" => {
             ("ChatGPT plans do not support this request with this model.", OTHER_MODEL)
         }
-        "subscription_sharing_route_not_supported"
-        | "chatpass_v2_scope_not_authorized"
-        | "chatpass_v2_invalid_authorization_context" => ("ChatGPT does not allow Lemma to make this request.", None),
+        "subscription_sharing_route_not_supported" => ("ChatGPT does not allow Lemma to make this request.", None),
+        "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => (
+            "This sign-in does not allow Lemma to make the request.",
+            Some(("/logout", "to sign out, and then sign in again")),
+        ),
         "subscription_sharing_invalid_user" => {
             ("OpenAI could not confirm your ChatGPT sign-in. Try again later.", None)
         }
@@ -480,8 +799,35 @@ fn meaning_for_a_plan(code: &str) -> Option<Meaning> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::turn::Idle;
 
-    const KEY_FAILURES: [&str; 30] = [
+    const OPENAI: Option<Vendor> = Some(Vendor::OpenAi);
+    const KEY_FAILURES: [&str; 58] = [
+        "bio_policy",
+        "content_policy_violation",
+        "cyber_policy",
+        "inference_hook_denied",
+        "invalid_prompt",
+        "misalignment_policy_violation",
+        "policy_capacity_unavailable",
+        "data_residency_mismatch",
+        "ambiguous_connection",
+        "effort_unsupported",
+        "persist_unsupported",
+        "workspace_required",
+        "action_unresolved",
+        "authentication_error",
+        "permission_error",
+        "billing_error",
+        "enforced_spend_limit_reached",
+        "rate_limit_error",
+        "not_found_error",
+        "request_too_large",
+        "overloaded_error",
+        "http_529",
+        "unsupported_content",
+        "unexpected_stop",
+        "schema_enforcement_failed",
         "not_connected",
         "api_keys_only",
         "storage_unavailable",
@@ -505,9 +851,12 @@ mod tests {
         "context_length_exceeded",
         "server_is_overloaded",
         "http_503",
+        "request_timeout",
         "unreachable",
         "untrusted",
         "connection_lost",
+        "stream_ended",
+        "connection_silent",
         "unreadable_response",
         "no_answer",
         "broken_answer",
@@ -546,8 +895,14 @@ mod tests {
 
     #[test]
     fn a_failure_is_explained_in_words() {
+        for vendor in Vendor::ALL {
+            let text = failure("http_401", None, Some(vendor), Place::Menu);
+            assert_eq!(text, format!("{} did not accept this API key.", vendor.facts().name));
+        }
+        assert_eq!(failure("http_401", None, None, Place::Menu), "The provider did not accept this API key.");
         for code in KEY_FAILURES.iter().chain(&PLAN_FAILURES) {
-            let [talk, shell] = [Place::Conversation, Place::Shell].map(|place| failure(code, Some("HTTP 418"), place));
+            let [talk, shell] =
+                [Place::Conversation, Place::Shell].map(|place| failure(code, Some("HTTP 418"), OPENAI, place));
             for text in [&talk, &shell] {
                 assert!(text.len() > code.len() + 10 && !text.contains(code), "{code}: {text}");
                 assert!(text.ends_with(" (HTTP 418)") && text.starts_with(char::is_uppercase), "{code}: {text}");
@@ -558,19 +913,25 @@ mod tests {
             assert_eq!(talk.contains("Type /"), shell.contains("Start `lemma` in a terminal"), "{code}");
         }
         assert_eq!(
-            failure("api_key_required", None, Place::Conversation),
+            failure("api_key_required", None, OPENAI, Place::Conversation),
             "There is no OpenAI API key saved. Type /account to enter one."
         );
         assert_eq!(
-            failure("api_key_required", None, Place::Shell),
+            failure("api_key_required", None, OPENAI, Place::Shell),
             "There is no OpenAI API key saved. Start `lemma` in a terminal to enter one."
         );
-        assert_eq!(failure("api_key_required", None, Place::Menu), "There is no OpenAI API key saved.");
+        assert_eq!(failure("api_key_required", None, OPENAI, Place::Menu), "There is no OpenAI API key saved.");
         // What nobody has foreseen still can be traced.
-        let unknown = |code, detail| failure(code, detail, Place::Shell);
+        let unknown = |code, detail| failure(code, detail, OPENAI, Place::Shell);
         assert_eq!(unknown("odd", Some("HTTP 418, request r")), "The request failed (odd, HTTP 418, request r).");
         assert_eq!(unknown("http_418", Some("HTTP 418")), "The request failed (HTTP 418).");
         assert_eq!(unknown("odd", None), "The request failed (odd).");
+        // Signing in again changes nothing as long as the old sign-in is there.
+        #[cfg(feature = "chatgpt")]
+        assert!(
+            failure("chatpass_v2_scope_not_authorized", None, OPENAI, Place::Conversation)
+                .ends_with("Type /logout to sign out, and then sign in again.")
+        );
     }
 
     #[test]
@@ -578,18 +939,34 @@ mod tests {
         let end = |code: &'static str| {
             let (code, answer) = (Some(code.into()), String::new());
             let reason = Reason::Incomplete;
-            let outcome =
-                Outcome { reason, answer, code, detail: None, evidence: None, requests: 1, checks: 0, attempts: 0 };
-            ending(&outcome, Place::Conversation).unwrap()
+            let outcome = Outcome {
+                reason,
+                answer,
+                code,
+                detail: None,
+                evidence: None,
+                unaddressed: 0,
+                cost: None,
+                requests: 1,
+                checks: 0,
+                attempts: 0,
+                is_open: false,
+                idle: Idle::default(),
+                draft: None,
+                is_lost: false,
+            };
+            ending(&outcome, OPENAI, Place::Conversation).unwrap()
         };
         assert_eq!(end("empty_response"), "The model sent no text. Ask again.");
-        assert_eq!(end("max_output_tokens"), "The reply was cut short (max_output_tokens).");
+        assert_eq!(end("content_filter"), "The reply was cut short (content_filter).");
+        assert!(end("max_output_tokens").contains("the most that this model may write"));
+        assert!(end("context_length_exceeded").contains("as long as the model can read"));
     }
 
     #[test]
     fn what_costs_nothing_is_not_said_to_count() {
         for code in ["no_answer", "broken_answer", "stopped"] {
-            let text = failure(code, None, Place::Menu);
+            let text = failure(code, None, OPENAI, Place::Menu);
             assert!(!text.contains("usage"), "{text}");
         }
     }

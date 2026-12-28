@@ -18,11 +18,11 @@ use lemma::cancel::Cancel;
 use lemma::chatgpt::{Account, ChatGpt, Plan, State};
 use lemma::engine::Failure;
 use lemma::http::Client;
-use lemma::openai::Credential;
+use lemma::provider::Credential;
 use lemma::turn::{Bound, Reason};
 use lemma::vault::Vault;
 use serde_json::{Value, json};
-use support::issuer::{DISCOVERY, Issuer, Person, RESOURCE, REVOKE, SCOPES, TOKEN, fields, id_token, visit};
+use support::issuer::{DISCOVERY, Issuer, KEYS, Person, RESOURCE, REVOKE, SCOPES, TOKEN, fields, id_token, visit};
 use support::server::{Gate, Received, Reply};
 use support::vault::Open;
 use support::{PATIENCE, Scratch};
@@ -789,7 +789,7 @@ fn a_rejected_token_is_looked_into_once() {
     let lemma = world.lemma();
     let (account, mut plan) = world.plan(&lemma, 3600);
     let rejection =
-        || Failure { reason: Reason::Paused, code: "http_401".into(), detail: Some("HTTP 401, request req_1".into()) };
+        || Failure { detail: Some("HTTP 401, request req_1".into()), ..Failure::new(Reason::Paused, "http_401") };
     let first = bearer(&mut plan).unwrap();
     // The second time somebody has renewed the session already.
     for _ in 0..2 {
@@ -806,6 +806,12 @@ fn a_rejected_token_is_looked_into_once() {
         assert_eq!(failure, Failure { code: "account_rejected".into(), ..rejection() });
         assert_eq!(world.renewals(), renewals);
     }
+
+    // What the server has said is not lost.
+    let named = Failure { code: "subscription_sharing_invalid_user".into(), ..rejection() };
+    let next = bearer(&mut plan).unwrap();
+    let detail = Some("HTTP 401, request req_1, subscription_sharing_invalid_user".to_owned());
+    assert_eq!(rejected(&mut plan, &next, named).detail, detail);
 
     // After an ordinary renewal it could be the reason again.
     let mut record = world.record(&account);
@@ -838,7 +844,7 @@ fn a_session_never_passes_to_somebody_else() {
         let mut other = Person::new("ada");
         change(&mut other);
         world.renew_with(move |request, reply| {
-            let id_token = id_token(&format!("http://{}", request.header("host")), &other, "");
+            let id_token = id_token(&format!("http://{}", request.header("host")), &other, None);
             reply.json(
                 200,
                 &json!({"access_token": "access-x", "refresh_token": "refresh-x", "token_type": "Bearer",
@@ -852,7 +858,7 @@ fn a_session_never_passes_to_somebody_else() {
     world.issuer.stop_intercepting();
     let (account, mut plan) = world.plan(&lemma, 290);
     world.renew_with(|request, reply| {
-        let id_token = id_token(&format!("http://{}", request.header("host")), &Person::new("ada"), "");
+        let id_token = id_token(&format!("http://{}", request.header("host")), &Person::new("ada"), None);
         reply.json(
             200,
             &json!({"access_token": "access-y", "refresh_token": "refresh-y", "token_type": "Bearer",
@@ -865,6 +871,188 @@ fn a_session_never_passes_to_somebody_else() {
     record["subject"] = "user-eve".into();
     fs::write(world.path(&account), record.to_string()).unwrap();
     assert_eq!(code(bearer(&mut plan)), "connection_changed");
+}
+
+/// Renews a session with this ID token, and returns the account and what the conversation gets.
+fn renewed_with(
+    world: &World,
+    lemma: &Arc<ChatGpt>,
+    token: impl Fn(&str) -> Value + Send + Sync + 'static,
+) -> (Account, String) {
+    let (account, mut plan) = world.plan(lemma, 290);
+    let documents = world.issuer.server.requests(KEYS).len();
+    world.renew_with(move |request, reply| {
+        let mut tokens = json!({"access_token": "access-new", "refresh_token": "refresh-new", "token_type": "Bearer",
+            "expires_in": 3600});
+        tokens["id_token"] = token(&format!("http://{}", request.header("host")));
+        reply.json(200, &tokens);
+    });
+    let result = code(bearer(&mut plan));
+    // The connection vouches for the token, so a renewal takes one request and not two.
+    assert_eq!(world.issuer.server.requests(KEYS).len(), documents);
+    world.issuer.stop_intercepting();
+    (account, result)
+}
+
+/// Whatever was refused is never used, and the next sign-in returns to the same registration.
+fn is_refused(world: &World, lemma: &Arc<ChatGpt>, account: &Account, case: &str) {
+    let (record, renewals) = (world.record(account), world.renewals());
+    assert!(!record.to_string().contains("access-"), "{case}: a token was kept");
+    assert_eq!(code(Plan::open(lemma, &account.id)), "signed_out", "{case}");
+    assert_eq!(world.sign_in(lemma, Some(&account.id)).unwrap().state, State::Ready, "{case}");
+    assert_eq!(world.asked().last().unwrap()["client_id"], "oaiapp_ada", "{case}");
+    // Nobody uses the session that came with it, so the service hears about its end.
+    assert_eq!(world.issuer.forms(REVOKE).last().unwrap()["token"], "refresh-new", "{case}");
+    assert_eq!(world.renewals(), renewals, "{case}: asked again");
+}
+
+#[test]
+fn a_renewed_identity_has_to_be_the_first_one() {
+    #[derive(Clone, Copy)]
+    enum Nonce {
+        Absent,
+        Same,
+        Is(&'static str),
+    }
+    use Nonce::{Absent, Is, Same};
+    let world = World::new();
+    let lemma = world.lemma();
+    for (case, nonce, change, expected) in [
+        ("no nonce", Absent, (|_| {}) as fn(&mut Value), "ok"),
+        ("the same nonce", Same, |_| {}, "ok"),
+        ("one audience by itself", Absent, |claims| claims["aud"] = "oaiapp_ada".into(), "ok"),
+        ("the same audience twice", Absent, |claims| claims["aud"] = json!(["oaiapp_ada", "oaiapp_ada"]), "signed_out"),
+        ("an authorized party", Absent, |claims| claims["azp"] = "oaiapp_ada".into(), "ok"),
+        ("news", Absent, |claims| claims["new"] = json!({"a": [1]}), "ok"),
+        ("a slow clock", Absent, |claims| claims["iat"] = (claims["iat"].as_u64().unwrap() + 40).into(), "ok"),
+        ("a fast clock", Absent, |claims| claims["exp"] = (claims["iat"].as_u64().unwrap() - 20).into(), "ok"),
+        ("another nonce", Is("another"), |_| {}, "signed_out"),
+        ("an empty nonce", Is(""), |_| {}, "signed_out"),
+        ("nothing as a nonce", Absent, |claims| claims["nonce"] = Value::Null, "signed_out"),
+        ("a number as a nonce", Absent, |claims| claims["nonce"] = 7.into(), "signed_out"),
+        ("another person", Absent, |claims| claims["sub"] = "user-eve".into(), "signed_out"),
+        ("nobody", Absent, |claims| claims["sub"] = "".into(), "signed_out"),
+        ("another issuer", Absent, |claims| claims["iss"] = "https://issuer.test".into(), "signed_out"),
+        ("another audience", Absent, |claims| claims["aud"] = "oaiapp_eve".into(), "signed_out"),
+        ("no audience", Absent, |claims| claims["aud"] = json!([]), "signed_out"),
+        (
+            "one audience more",
+            Absent,
+            |claims| {
+                claims["aud"] = json!(["oaiapp_ada", "oaiapp_eve"]);
+                claims["azp"] = "oaiapp_ada".into();
+            },
+            "signed_out",
+        ),
+        ("another party", Absent, |claims| claims["azp"] = "oaiapp_eve".into(), "signed_out"),
+        ("an empty session", Absent, |claims| claims["sid"] = "".into(), "signed_out"),
+        ("no end", Absent, |claims| drop(claims.as_object_mut().unwrap().remove("exp")), "signed_out"),
+        ("no beginning", Absent, |claims| drop(claims.as_object_mut().unwrap().remove("iat")), "signed_out"),
+        ("a word as the end", Absent, |claims| claims["exp"] = "never".into(), "signed_out"),
+        ("the past", Absent, |claims| claims["exp"] = (claims["iat"].as_u64().unwrap() - 600).into(), "clock_wrong"),
+        ("the future", Absent, |claims| claims["iat"] = (claims["iat"].as_u64().unwrap() + 600).into(), "clock_wrong"),
+    ] {
+        let opened = world.opened.clone();
+        let first = move || fields(opened.lock().unwrap().last().unwrap().split_once('?').unwrap().1)["nonce"].clone();
+        let (account, result) = renewed_with(&world, &lemma, move |issuer| {
+            let person = Person { claims: change, ..Person::new("ada") };
+            let nonce = match nonce {
+                Absent => None,
+                Same => Some(first()),
+                Is(nonce) => Some(nonce.to_owned()),
+            };
+            id_token(issuer, &person, nonce.as_deref()).into()
+        });
+        assert_eq!(result, expected, "{case}");
+        if expected == "ok" {
+            assert_eq!(world.record(&account)["standing"]["signed_in"]["access"], "access-new", "{case}");
+        } else {
+            is_refused(&world, &lemma, &account, case);
+        }
+    }
+}
+
+#[test]
+fn a_renewed_identity_has_to_be_complete() {
+    let world = World::new();
+    let lemma = world.lemma();
+    for (case, change) in [
+        ("nothing", (|_| "".into()) as fn(&str) -> Value),
+        ("a number", |_| 7.into()),
+        ("an object", |token| json!({ "token": token })),
+        ("two parts", |token| token.rsplit_once('.').unwrap().0.into()),
+        ("four parts", |token| format!("{token}.x").into()),
+        ("no signature", |token| format!("{}.", token.rsplit_once('.').unwrap().0).into()),
+        ("half a signature", |token| format!("{}.!", token.rsplit_once('.').unwrap().0).into()),
+        ("no header", |token| format!("e30.{}", token.split_once('.').unwrap().1).into()),
+        // The header says {"alg":"none","kid":"k1"}.
+        ("no algorithm", |token| {
+            format!("eyJhbGciOiJub25lIiwia2lkIjoiazEifQ.{}", token.split_once('.').unwrap().1).into()
+        }),
+    ] {
+        let (account, result) =
+            renewed_with(&world, &lemma, move |issuer| change(&id_token(issuer, &Person::new("ada"), None)));
+        assert_eq!(result, "signed_out", "{case}");
+        is_refused(&world, &lemma, &account, case);
+    }
+}
+
+#[test]
+fn a_renewed_identity_names_everybody_the_first_one_did() {
+    let world = World::new();
+    let lemma = world.lemma();
+    let several: fn(&mut Value) = |claims| {
+        claims["aud"] = json!(["oaiapp_ada", "https://api.openai.com/v1"]);
+        claims["azp"] = "oaiapp_ada".into();
+    };
+    let turned: fn(&mut Value) = |claims| {
+        claims["aud"] = json!(["https://api.openai.com/v1", "oaiapp_ada"]);
+        claims["azp"] = "oaiapp_ada".into();
+    };
+    let fewer: fn(&mut Value) = |_| {};
+    let nameless: fn(&mut Value) = |claims| claims["aud"] = json!(["oaiapp_ada", "https://api.openai.com/v1"]);
+    for (case, change, expected) in
+        [("turned", turned, "ok"), ("fewer", fewer, "signed_out"), ("nameless", nameless, "signed_out")]
+    {
+        world.person(Person { claims: several, expires_in: 290, ..Person::new("ada") });
+        let known = lemma.accounts().unwrap().first().map(|account| account.id.clone());
+        let account = world.sign_in(&lemma, known.as_deref()).unwrap();
+        world.renew_with(move |request, reply| {
+            let person = Person { claims: change, ..Person::new("ada") };
+            let token = id_token(&format!("http://{}", request.header("host")), &person, None);
+            reply.json(200, &json!({"access_token": "access-new", "refresh_token": "refresh-new", "id_token": token}));
+        });
+        assert_eq!(code(bearer(&mut Plan::open(&lemma, &account.id).unwrap())), expected, "{case}");
+        world.issuer.stop_intercepting();
+    }
+}
+
+/// Earlier versions did not write down what a renewal has to be compared with.
+#[test]
+fn an_older_record_works_until_there_is_something_to_compare() {
+    let world = World::new();
+    let lemma = world.lemma();
+    let (account, _) = world.plan(&lemma, 290);
+    let mut record = world.record(&account);
+    record.as_object_mut().unwrap().remove("original");
+    fs::write(world.path(&account), record.to_string()).unwrap();
+    let mut plan = Plan::open(&lemma, &account.id).unwrap();
+    // The service of these tests leaves the ID token out of a renewal.
+    assert_eq!(code(bearer(&mut plan)), "ok");
+    assert_eq!(world.renewals(), 1);
+    assert!(world.record(&account).get("original").is_none_or(Value::is_null), "it was made up");
+
+    let mut record = world.record(&account);
+    *record.pointer_mut("/standing/signed_in/expires_at").unwrap() = 0.into();
+    fs::write(world.path(&account), record.to_string()).unwrap();
+    world.renew_with(|request, reply| {
+        let token = id_token(&format!("http://{}", request.header("host")), &Person::new("ada"), None);
+        reply.json(200, &json!({"access_token": "access-new", "refresh_token": "refresh-new", "id_token": token}));
+    });
+    assert_eq!(code(bearer(&mut plan)), "signed_out");
+    world.issuer.stop_intercepting();
+    is_refused(&world, &lemma, &account, "an older record");
+    assert!(world.record(&account)["original"].is_object(), "the next sign-in completes the record");
 }
 
 #[test]
@@ -997,4 +1185,60 @@ fn processes_agree_on_the_name_of_this_computer() {
     let [host] = &hosts[..] else { panic!("{hosts:?}") };
     let parts: Vec<_> = host.strip_prefix("urn:uuid:").unwrap().split('-').map(str::len).collect();
     assert_eq!(parts, [8, 4, 4, 4, 12]);
+}
+
+#[test]
+fn an_identity_belongs_to_one_person_with_one_registration() {
+    let world = World::new();
+    let lemma = world.lemma();
+    let (account, mut plan) = world.plan(&lemma, 290);
+    let first = plan.identify().unwrap();
+    assert_eq!(first.len(), 32);
+    // A renewal brings other tokens for the same person.
+    bearer(&mut plan).unwrap();
+    assert_eq!(world.renewals(), 1);
+    let identity = |id: &str| Plan::open(&world.lemma(), id).unwrap().identify().unwrap();
+    assert_eq!(identity(&account.id), first);
+
+    // Without a session nobody gets to use it, and the same person gets it back.
+    assert_eq!(lemma.sign_out(&account.id, &Cancel::default()), Ok(true));
+    assert_eq!(code(plan.check()), "signed_out");
+    assert_eq!(code(Plan::open(&lemma, &account.id)), "signed_out");
+    let mut plan = world.returning(&lemma, &account, 3600);
+    assert_eq!(plan.identify().unwrap(), first);
+
+    // Another registration is somebody else, even with the same address.
+    world.person(Person { client_id: "oaiapp_other".into(), ..Person::new("ada") });
+    let other = world.sign_in(&lemma, None).unwrap();
+    assert_ne!(other.id, account.id);
+    assert_ne!(identity(&other.id), first);
+}
+
+#[test]
+fn a_record_from_before_gets_one_identity_and_keeps_its_session() {
+    let world = World::new();
+    let (account, _) = world.plan(&world.lemma(), 3600);
+    let mut record = world.record(&account);
+    record.as_object_mut().unwrap().remove("identity");
+    fs::write(world.path(&account), record.to_string()).unwrap();
+    let mut early = Plan::open(&world.lemma(), &account.id).unwrap();
+    let found: Vec<_> = thread::scope(|scope| {
+        let open = || Plan::open(&world.lemma(), &account.id).unwrap().identify().unwrap();
+        let threads: Vec<_> = (0..4).map(|_| scope.spawn(open)).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
+    assert!(found.iter().all(|id| *id == found[0]), "{found:?}");
+    assert_eq!((early.identify().unwrap(), code(bearer(&mut early))), (found[0].clone(), "ok".into()));
+    // The rest of the record is as it was.
+    let mut after = world.record(&account);
+    assert_eq!(after.as_object_mut().unwrap().remove("identity").unwrap(), found[0]);
+    assert_eq!(after, record);
+
+    // Somebody who takes the record's place is not the person this began with.
+    after["identity"] = "0123456789abcdef0123456789abcdef".into();
+    fs::write(world.path(&account), after.to_string()).unwrap();
+    assert_eq!(
+        (code(early.check()), code(bearer(&mut early))),
+        ("connection_changed".into(), "connection_changed".into())
+    );
 }

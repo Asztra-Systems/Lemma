@@ -13,6 +13,7 @@ use lemma::connect::Connection;
 use lemma::demo::{QUESTION, Script, SquareZero};
 use lemma::engine::{Checked, Checker, Failure, Item, Provider, Request, Sample, Tool};
 use lemma::stdio::{self, Host};
+use lemma::store::{self, Store};
 use serde_json::{Value, json};
 use support::fixture::{self, Gates, child, hold};
 use support::{Host as Child, Scratch, text};
@@ -21,7 +22,10 @@ fn main() {
     std::process::exit(match fixture::role().as_deref() {
         Some("serve") => serve(),
         #[cfg(windows)]
-        Some("chat") => lemma::chat::run(Some(connection(Arc::new(Mutex::new(Duration::ZERO)))), None),
+        Some("chat") => {
+            let home = std::env::var_os("LEMMA_HOME").unwrap().into();
+            lemma::chat::run(Some(connection(Arc::new(Mutex::new(Duration::ZERO)))), home, None, id().as_deref(), None)
+        }
         #[cfg(windows)]
         Some("redirect") => redirect(),
         Some(role) => panic!("{role}"),
@@ -116,12 +120,16 @@ fn connection(late_by: Arc<Mutex<Duration>>) -> Connection {
     let provider = Box::new(Gated { late_by });
     Connection {
         name: "Fixture".into(),
-        auth: None,
-        key: None,
         suggestion: QUESTION,
         provider,
         checker: Some(&Counted),
+        ..lemma::connect::demo()
     }
+}
+
+/// The conversation that a child should open.
+fn id() -> Option<String> {
+    std::env::args().nth(3)
 }
 
 fn serve() -> i32 {
@@ -131,7 +139,13 @@ fn serve() -> i32 {
     let host = Host {
         demo: true,
         auth_methods: &[],
-        open: Box::new(move |_| Ok(connection(late_by.clone()))),
+        provider: None,
+        open: Box::new(move |_, _| Ok(connection(late_by.clone()))),
+        party: Box::new(|| lemma::connect::demo().party.ok_or("internal")),
+        store: Box::new(|| {
+            let home = std::path::PathBuf::from(std::env::var_os("LEMMA_HOME").unwrap());
+            Store::open(&home, "demo-host", store::wall())
+        }),
         clock: Arc::new(move || Instant::now() + *lock(&clock)),
         give_up: || std::process::exit(1),
     };
@@ -239,7 +253,8 @@ fn a_panic_ends_its_run_and_nothing_else() {
 #[cfg(windows)]
 fn terminal(scratch: &Scratch, gates: &Gates, gate: &str) -> support::terminal::Terminal {
     let program = std::env::current_exe().unwrap();
-    let environment = [("GATES", &*gates.address()), ("HOLD", gate)];
+    let home = scratch.path().join("home").to_string_lossy().into_owned();
+    let environment = [("GATES", &*gates.address()), ("HOLD", gate), ("LEMMA_HOME", &home)];
     support::terminal::Terminal::start(&program, &["--child", "chat"], scratch.path(), &environment, 100)
 }
 

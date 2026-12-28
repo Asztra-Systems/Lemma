@@ -2,21 +2,31 @@
 
 use std::ffi::OsString;
 use std::io::{self, BufReader, IsTerminal, Read, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::attempt::AttemptFile;
 use crate::chat;
-use crate::connect::{self, Auth, Connection, Services};
-use crate::engine::Limits;
+use crate::connect::{self, Auth, Connection, Services, Wish};
+use crate::engine::{Failure, Limits};
+use crate::history;
+use crate::http::{has_key, is_harmless};
 use crate::once::{self, Once, note};
+use crate::price;
+use crate::provider::{EFFORTS, Vendor};
+use crate::report::{Log, Plan, Report};
 use crate::screen::{self, Place};
+use crate::settings::{self, Preset, duration};
 use crate::stdio::{self, Host};
+use crate::store::{self, Store};
 
 #[cfg(feature = "chatgpt")]
 const PAYERS: &str = "  --auth chatgpt|api-key      Choose who pays, among what is already set up\n";
 /// There is nothing to choose.
 #[cfg(not(feature = "chatgpt"))]
 const PAYERS: &str = "";
+const NO_REPORT: &str = "The report needs a new file in a folder that exists, so nothing was sent.";
 const NO_PLACE: &str = "There is no place for settings. Set LEMMA_HOME to a full path.";
 /// Larger than any prompt a model accepts.
 const PROMPT_BYTES: u64 = 8 * 1024 * 1024;
@@ -25,18 +35,52 @@ const PROMPT_BYTES: u64 = 8 * 1024 * 1024;
 enum Command {
     Help,
     Version,
-    Chat { demo: bool },
-    Run { options: Options, prompt: Prompt },
-    Serve { demo: bool, profile: Option<String> },
+    /// Goes on with the saved conversation that has this ID, or begins a new one.
+    Chat {
+        demo: bool,
+        id: Option<String>,
+        /// Say what each question has used, in a new file.
+        report: Option<PathBuf>,
+    },
+    /// Shows one saved conversation, or lists the latest or all of them.
+    History {
+        demo: bool,
+        id: Option<String>,
+        all: bool,
+    },
+    Delete {
+        demo: bool,
+        id: String,
+        insist: bool,
+    },
+    Run {
+        options: Options,
+        prompt: Prompt,
+    },
+    Serve {
+        demo: bool,
+        profile: Option<String>,
+        vendor: Option<Vendor>,
+    },
 }
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
     demo: bool,
-    auth: Option<Auth>,
+    wish: Wish,
     persist: bool,
     requests: Option<u32>,
     time: Option<Duration>,
+    /// See [`price::amount`].
+    cost: Option<i64>,
+    /// Another model or effort for this run only.
+    model: Option<String>,
+    effort: Option<&'static str>,
+    /// Say what the run has used, to a person or in a new file.
+    usage: bool,
+    report: Option<PathBuf>,
+    /// Where work goes that is no answer.
+    attempt: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -63,50 +107,88 @@ pub fn run(arguments: impl Iterator<Item = OsString>, services: fn() -> io::Resu
         Command::Help => print(&help()),
         Command::Version => print(concat!("lemma ", env!("CARGO_PKG_VERSION"), "\n")),
         // A prompt that arrives through a pipe is one prompt, never a list of commands.
-        Command::Chat { demo } if !io::stdin().is_terminal() => {
-            answer(&Options { demo, ..Options::default() }, Prompt::Piped, services)
+        Command::Chat { demo, id: None, report } if !io::stdin().is_terminal() => {
+            answer(&Options { demo, report, ..Options::default() }, Prompt::Piped, services)
         }
-        #[cfg(feature = "demo")]
-        Command::Chat { demo: true } => chat::run(Some(connect::demo()), None),
-        Command::Chat { .. } => match services() {
-            Ok(services) => {
-                let services = shared(services);
-                let status = chat::run(None, Some(services.clone()));
-                settle(&services);
-                status
+        Command::Chat { demo, id, report } => with(services, |services| {
+            let Ok(log) = report.as_deref().map(Log::new).transpose() else {
+                note(NO_REPORT);
+                return 2;
+            };
+            #[cfg(feature = "demo")]
+            if demo {
+                return chat::run(Some(connect::demo()), services.home, None, id.as_deref(), log);
             }
-            Err(_) => {
-                note(NO_PLACE);
-                2
-            }
-        },
+            let _ = demo;
+            let services = shared(services);
+            let status = chat::run(None, services.home.clone(), Some(services.clone()), id.as_deref(), log);
+            settle(&services);
+            status
+        }),
+        Command::History { demo, id: Some(id), .. } => with(services, |services| history::show(&services, demo, &id)),
+        Command::History { demo, id: None, all } => with(services, |services| history::list(&services, demo, all)),
+        Command::Delete { demo, id, insist } => {
+            with(services, |services| history::delete(&services, demo, &id, insist))
+        }
         Command::Run { options, prompt } => answer(&options, prompt, services),
-        Command::Serve { demo, profile } => serve(demo, profile, services),
+        Command::Serve { demo, profile, vendor } => serve(demo, profile, vendor, services),
+    }
+}
+
+fn with(services: fn() -> io::Result<Services>, run: impl FnOnce(Services) -> i32) -> i32 {
+    match services() {
+        Ok(services) => run(services),
+        Err(_) => {
+            note(NO_PLACE);
+            2
+        }
     }
 }
 
 fn help() -> String {
-    let Limits { requests, time } = Limits::standard(true);
-    let minutes = time.unwrap_or_default().as_secs() / 60;
+    let Limits { requests, time, cost } = Preset::default().limits();
+    let (minutes, dollars) = (time.unwrap_or_default().as_secs() / 60, price::dollars(cost.unwrap_or_default(), false));
     format!(
         "\
 Lemma, a command-line agent for research conversations.
 
 Usage:
   lemma                       Start a conversation
-  lemma run [OPTIONS] PROMPT  Answer one prompt and exit
+  lemma history [--all]       List the saved conversations, the latest first
+  lemma history ID            Print a saved conversation
+  lemma resume ID             Open a saved conversation. This sends nothing
+  lemma delete ID [--anyway]  Delete a saved conversation, even with open work
+  lemma run [OPTIONS] PROMPT  Answer one prompt and exit, without saving it
   lemma run [OPTIONS] -       Read the whole prompt from standard input
   lemma serve --stdio         Serve a host program over standard streams
 
+Options for a conversation:
+  --report FILE               Write what each question has used to a new file,
+                              one line of JSON for each
+
 Options for run:
+  --provider NAME             Use openai or anthropic, if it is already set up.
+                              A key is for openai unless this says otherwise
 {PAYERS}  --persist                   Keep working until the question is settled, for
-                              up to {minutes} minutes and {requests} requests unless set below
+                              up to {minutes} minutes, {requests} requests and {dollars} with a
+                              key, or what /limits has set instead
+  --model ID                  Use this model for this run only
+  --effort LEVEL              Let it think low, medium, high, xhigh or max
   --time 15m                  End the run after this long (s, m, h, up to 24h)
   --max-requests N            End the run after N model requests
+  --max-cost 0.50             Send nothing that could cost more dollars in all.
+                              Works with API keys and models of known price
+  --usage                     Say what the run has used, on standard error
+  --report FILE               Write that and more to a new JSON file, without
+                              the prompt and the answer
+  --attempt FILE              Keep the last finished attempt in a new file, or
+                              unfinished work if there is none. It is empty if
+                              there is an answer
   --                          Needed before a prompt that starts with a hyphen
 
 Options for serve:
   --profile NAME              Use the API key saved for this host program
+  --provider NAME             Use its key for openai or anthropic, else openai
 
   -h, --help                  Show this help
   -V, --version               Show the version
@@ -129,8 +211,8 @@ fn print(text: &str) -> i32 {
 
 fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Services>) -> i32 {
     crate::os::on_interrupt(None);
-    let (connection, services) = match connect(options.demo, options.auth, services) {
-        Ok(connected) => connected,
+    let Ready { connection, model, limits, services } = match connect(options, services) {
+        Ok(ready) => ready,
         Err(message) => {
             note(&message);
             return 2;
@@ -149,13 +231,28 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
             }
         },
     };
+    let plan = Plan { auth: connection.auth, model, effort: connection.effort, persist: options.persist, limits };
+    let path = options.attempt.as_deref();
+    let Ok(attempt) = path.map(AttemptFile::new).transpose() else {
+        note("The attempt needs a new file that can be replaced, in a folder that exists, so nothing was sent.");
+        return 2;
+    };
+    let path = options.report.as_deref();
+    let report = match (options.usage || path.is_some()).then(|| Report::new(plan, path, options.usage)).transpose() {
+        Ok(report) => report,
+        Err(_) => {
+            if let Some(attempt) = attempt {
+                attempt.take_back();
+            }
+            note(NO_REPORT);
+            return 2;
+        }
+    };
     if let Some(auth) = connection.auth {
         note(&screen::Look::Plain.own(&format!("{} · {}", connection.name, auth.billing()[0])));
     }
-    let mut limits = Limits::standard(options.persist);
-    limits.requests = options.requests.unwrap_or(limits.requests);
-    limits.time = options.time.or(limits.time);
-    let status = once::run(Once { prompt, persist: options.persist, limits, counts: options.demo }, connection);
+    let once = Once { prompt, persist: options.persist, limits, counts: options.demo, report, attempt };
+    let status = once::run(once, connection);
     if let Some(services) = services {
         settle(&services);
     }
@@ -192,22 +289,65 @@ fn settle(services: &Services) {
     let _ = services;
 }
 
-/// The connection that was chosen before, and what has to outlive it.
-fn connect(
-    demo: bool,
-    auth: Option<Auth>,
-    services: fn() -> io::Result<Services>,
-) -> Result<(Connection, Option<Arc<Services>>), String> {
+/// Everything that a run needs besides its prompt.
+struct Ready {
+    connection: Connection,
+    /// The model that is asked. The demo has none.
+    model: Option<String>,
+    limits: Limits,
+    /// They have to outlive the connection.
+    services: Option<Arc<Services>>,
+}
+
+/// The connection that was chosen before, with the model and the effort that this run is to have.
+fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<Ready, String> {
+    let limits = |preset: Preset| {
+        let usual = if options.persist { preset.limits() } else { Limits::standard(false) };
+        Limits {
+            requests: options.requests.unwrap_or(usual.requests),
+            time: options.time.or(usual.time),
+            cost: options.cost.or(usual.cost),
+        }
+    };
     #[cfg(feature = "demo")]
-    if demo {
-        return Ok((connect::demo(), None));
+    if options.demo {
+        let limits = Limits { cost: None, ..limits(Preset::default()) };
+        return Ok(Ready { connection: connect::demo(), model: None, limits, services: None });
     }
-    let _ = demo;
     let services = shared(services().map_err(|_| NO_PLACE)?);
-    match connect::chosen(&services, auth).and_then(|(auth, choice)| connect::open(&services, auth, &choice)) {
-        Ok(connection) => Ok((connection, Some(services))),
-        Err(failure) => Err(screen::failure(&failure.code, failure.detail.as_deref(), Place::Shell)),
+    let explain =
+        |vendor, failure: Failure| screen::failure(&failure.code, failure.detail.as_deref(), vendor, Place::Shell);
+    let (auth, choice) =
+        connect::chosen(&services, options.wish).map_err(|failure| explain(options.wish.vendor, failure))?;
+    let vendor = Some(auth.vendor());
+    let choice = choice.with(auth.vendor(), options.model.as_deref(), options.effort);
+    let connection = connect::open(&services, auth, &choice).map_err(|failure| explain(vendor, failure))?;
+    let refused = |code| Err(screen::failure(code, None, vendor, Place::Shell));
+    if connection.rejected_effort.is_some() {
+        // Only whoever has named a model and no effort can have meant something else than what was saved.
+        if options.model.is_none() || options.effort.is_some() {
+            return refused("effort_unsupported");
+        }
+        let model = &connection.name;
+        note(&format!(
+            "The effort that you usually use is not known to be available for {model}, so the model decides."
+        ));
     }
+    if options.persist && !connection.traits.tools {
+        return refused("persist_unsupported");
+    }
+    let mut limits = limits(settings::load(&services.home).persist);
+    if let Err(code) = connection.allows(&limits) {
+        if options.cost.is_some() {
+            return refused(code);
+        }
+        // Everybody knows that about a plan, but not about a model or about old prices.
+        if code != "cost_of_plan" {
+            once::note(screen::no_dollars(code));
+        }
+        limits.cost = None;
+    }
+    Ok(Ready { connection, model: Some(choice.model), limits, services: Some(services) })
 }
 
 fn read_prompt(input: impl Read) -> Result<String, &'static str> {
@@ -221,18 +361,38 @@ fn read_prompt(input: impl Read) -> Result<String, &'static str> {
     if text.trim().is_empty() { Err("The prompt on standard input is empty.") } else { Ok(text) }
 }
 
-fn serve(demo: bool, profile: Option<String>, services: fn() -> io::Result<Services>) -> i32 {
-    let opened = OnceLock::new();
+fn serve(demo: bool, profile: Option<String>, vendor: Option<Vendor>, services: fn() -> io::Result<Services>) -> i32 {
+    // Nothing is looked for before a host needs it.
+    static OPENED: OnceLock<Option<Services>> = OnceLock::new();
+    let services = move || OPENED.get_or_init(|| services().ok()).as_ref();
+    let provider = vendor.map(|vendor| vendor.facts().word);
+    let vendor = vendor.unwrap_or(Vendor::OpenAi);
+    let (profile, payer) = (profile.clone(), profile);
+    // No profile has this name, because each begins with `host-`.
+    let scope = if demo { Some("demo-host".to_owned()) } else { profile.as_ref().map(|name| format!("host-{name}")) };
     let host = Host {
         demo,
         auth_methods: if demo { &[] } else { &["api_key"] },
-        open: Box::new(move |start| {
+        provider,
+        open: Box::new(move |auth, saved| {
             #[cfg(feature = "demo")]
             if demo {
-                return if start.auth.is_none() { Ok(connect::demo()) } else { Err("auth_not_allowed") };
+                return if auth.is_none() { Ok(connect::demo()) } else { Err("auth_not_allowed") };
             }
-            let services = || opened.get_or_init(|| services().ok()).as_ref();
-            connect::host(services, profile.as_deref(), start.auth.as_deref())
+            connect::host(services, connect::Host { profile: profile.as_deref(), vendor }, auth, saved)
+        }),
+        party: Box::new(move || {
+            #[cfg(feature = "demo")]
+            if demo {
+                return connect::demo().party.ok_or("internal");
+            }
+            connect::host_party(services, connect::Host { profile: payer.as_deref(), vendor })
+        }),
+        store: Box::new(move || {
+            // Without a profile there is no key either, so there is nobody whose conversations these would be.
+            let scope = scope.as_deref().ok_or("api_key_required")?;
+            let home = &services().ok_or("history_unavailable")?.home;
+            Store::open(home, scope, store::wall())
         }),
         clock: Arc::new(Instant::now),
         give_up: || std::process::exit(1),
@@ -254,7 +414,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         }
         Some("serve") => {
             arguments.next();
-            let (mut stdio, mut demo, mut profile) = (false, false, None);
+            let (mut stdio, mut demo, mut profile, mut vendor) = (false, false, None, None);
             while let Some(argument) = arguments.next() {
                 match argument.split_once('=').map_or((argument.as_str(), None), |(name, value)| (name, Some(value))) {
                     ("-h" | "--help", None) => return Ok(Command::Help),
@@ -269,28 +429,71 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                         }
                         profile = Some(name);
                     }
+                    ("--provider", value) => {
+                        vendor = Some(provider(value.map(str::to_owned).or_else(|| arguments.next()))?);
+                    }
                     _ => return Err(unexpected(&argument)),
                 }
             }
             match profile {
                 _ if !stdio => Err("`lemma serve` needs --stdio.".into()),
                 Some(_) if demo => Err("The demo needs no key, so it takes no --profile.".into()),
-                profile => Ok(Command::Serve { demo, profile }),
+                _ if demo && vendor.is_some() => Err("The demo has no provider, so it takes no --provider.".into()),
+                profile => Ok(Command::Serve { demo, profile, vendor }),
+            }
+        }
+        Some("history" | "resume" | "delete") => {
+            let command = arguments.next().unwrap_or_default();
+            let (mut demo, mut all, mut insist, mut id, mut report) = (false, false, false, None, None);
+            while let Some(argument) = arguments.next() {
+                match (argument.as_str(), &*command) {
+                    ("-h" | "--help", _) => return Ok(Command::Help),
+                    (name, "resume") if is_report(name) => report = Some(new_file(name, &mut arguments)?),
+                    ("--demo", _) => demo = has_demo()?,
+                    ("--all", "history") => all = true,
+                    ("--anyway", "delete") => insist = true,
+                    // It can only be a name that Lemma has given.
+                    _ if id.is_none() && connect::is_profile(&argument) && !argument.starts_with('-') => {
+                        id = Some(argument);
+                    }
+                    _ => return Err(unexpected(&argument)),
+                }
+            }
+            match (&*command, id) {
+                ("history", Some(_)) if all => Err("`lemma history` takes an ID or --all, not both.".into()),
+                ("history", id) => Ok(Command::History { demo, id, all }),
+                (_, None) => Err(format!("`lemma {command}` needs an ID. `lemma history` lists them.")),
+                ("resume", id) => Ok(Command::Chat { demo, id, report }),
+                (_, Some(id)) => Ok(Command::Delete { demo, id, insist }),
             }
         }
         _ => {
-            let mut demo = false;
-            for argument in arguments {
+            let (mut demo, mut report) = (false, None);
+            while let Some(argument) = arguments.next() {
                 match argument.as_str() {
                     "-h" | "--help" => return Ok(Command::Help),
                     "-V" | "--version" => return Ok(Command::Version),
+                    name if is_report(name) => report = Some(new_file(name, &mut arguments)?),
                     "--demo" => demo = has_demo()?,
                     _ => return Err(unexpected(&argument)),
                 }
             }
-            Ok(Command::Chat { demo })
+            Ok(Command::Chat { demo, id: None, report })
         }
     }
+}
+
+fn is_report(argument: &str) -> bool {
+    argument.split_once('=').map_or(argument, |(name, _)| name) == "--report"
+}
+
+/// The file that an option names, either in the same argument or in the next one.
+fn new_file(argument: &str, arguments: &mut impl Iterator<Item = String>) -> Result<PathBuf, String> {
+    let (name, attached) = argument.split_once('=').map_or((argument, None), |(name, value)| (name, Some(value)));
+    // Whoever has forgotten a value has not named a file after the next option.
+    let next = || arguments.next().filter(|path| !path.starts_with('-'));
+    let path = attached.map(str::to_owned).or_else(next).filter(|path| !path.is_empty());
+    Ok(path.ok_or(format!("{name} takes the name of a new file."))?.into())
 }
 
 fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
@@ -309,68 +512,106 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
             Some((name, value)) => (name, Some(value.to_owned())),
             None => (argument.as_str(), None),
         };
+        // Whoever has forgotten a value has not named a file after the next option.
+        let is_option = |value: &str| attached.is_none() && value.starts_with('-');
+        // What is wrong is not repeated, because it can be a key in the wrong place.
         let mut value = || attached.clone().or_else(|| arguments.next()).ok_or(format!("{name} needs a value."));
         match name {
             "--time" => {
-                let value = value()?;
-                options.time = Some(
-                    duration(&value).ok_or(format!("--time takes a length such as 15m, up to 24h, not {value}."))?,
-                );
+                options.time = Some(duration(&value()?).ok_or("--time takes a length such as 15m, up to 24h.")?);
             }
             "--max-requests" => {
-                let value = value()?;
-                let requests = value.parse().ok().filter(|requests| *requests > 0);
-                options.requests =
-                    Some(requests.ok_or(format!("--max-requests takes a number above 0, not {value}."))?);
+                let requests = value()?.parse().ok().filter(|requests| *requests > 0);
+                options.requests = Some(requests.ok_or("--max-requests takes a number above 0.")?);
             }
+            "--provider" => options.wish.vendor = Some(provider(Some(value()?))?),
             "--auth" => {
-                options.auth = Some(match value()?.as_str() {
-                    "api-key" => Auth::ApiKey,
+                options.wish.auth = Some(match value()?.as_str() {
+                    "api-key" => "api_key",
                     #[cfg(feature = "chatgpt")]
-                    "chatgpt" => Auth::ChatGpt,
+                    "chatgpt" => "chatgpt",
                     #[cfg(feature = "chatgpt")]
-                    value => return Err(format!("--auth takes chatgpt or api-key, not {value}.")),
+                    _ => return Err("--auth takes chatgpt or api-key.".into()),
                     #[cfg(not(feature = "chatgpt"))]
                     _ => return Err("This build uses API keys only.".into()),
                 });
             }
             "--max-cost" => {
-                return Err("Lemma cannot enforce a cost limit yet. Use --max-requests or --time.".into());
+                let help = "--max-cost takes an amount of dollars such as 0.50.";
+                options.cost = Some(price::amount(&value()?).ok_or(help)?);
             }
+            "--model" => {
+                let model = value()?;
+                if has_key(&model) {
+                    return Err("That looks like an API key, not like a model.".into());
+                }
+                if !is_harmless(&model) || is_option(&model) {
+                    return Err("--model takes the ID of a model, such as gpt-6.2-sol.".into());
+                }
+                options.model = Some(model);
+            }
+            "--effort" => {
+                let value = value()?;
+                let known = EFFORTS.iter().find(|(effort, _)| *effort == value).map(|(effort, _)| *effort);
+                options.effort = Some(known.ok_or("--effort takes low, medium, high, xhigh or max.")?);
+            }
+            "--report" => options.report = Some(new_file(&argument, &mut arguments)?),
+            "--attempt" => options.attempt = Some(new_file(&argument, &mut arguments)?),
             _ if attached.is_some() => return Err(unexpected(&argument)),
             "--" => literal = true,
+            "--usage" => options.usage = true,
             "--demo" => options.demo = has_demo()?,
             "--persist" => options.persist = true,
             "-h" | "--help" => return Ok(Command::Help),
             _ => return Err(unexpected(&argument)),
         }
     }
+    // This meant the key for OpenAI before there was any other, so scripts that say it keep their payer.
+    if options.wish.auth == Some("api_key") {
+        options.wish.vendor.get_or_insert(Vendor::OpenAi);
+    }
+    let Wish { vendor, auth } = options.wish;
+    // What no connection can be is refused before anything is looked up.
+    if let (Some(vendor), Some(word)) = (vendor, auth)
+        && !Auth::ALL.iter().any(|auth| (auth.vendor(), auth.word()) == (vendor, word))
+    {
+        return Err(format!("A ChatGPT plan does not pay for {}. Use --auth api-key.", vendor.facts().name));
+    }
     match prompt {
-        Some(_) if options.demo && options.auth.is_some() => Err("The demo is free, so it takes no --auth.".into()),
+        Some(_) if options.demo && auth.is_some() => Err("The demo is free, so it takes no --auth.".into()),
+        Some(_) if options.demo && vendor.is_some() => {
+            Err("The demo has no provider, so it takes no --provider.".into())
+        }
+        Some(_) if options.demo && options.cost.is_some() => Err("The demo is free, so it takes no --max-cost.".into()),
+        Some(_) if options.demo && (options.model.is_some() || options.effort.is_some()) => {
+            Err("The demo is scripted, so it takes no --model and no --effort.".into())
+        }
+        Some(_) if auth == Some("chatgpt") && options.cost.is_some() => {
+            Err(screen::failure("cost_of_plan", None, None, Place::Menu))
+        }
         Some(Prompt::Given(prompt)) if prompt.trim().is_empty() => Err("The prompt is empty.".into()),
         Some(prompt) => Ok(Command::Run { options, prompt }),
         None => Err("`lemma run` needs a prompt, or - to read it from standard input.".into()),
     }
 }
 
+fn provider(name: Option<String>) -> Result<Vendor, String> {
+    name.as_deref().and_then(Vendor::named).ok_or_else(|| {
+        let names: Vec<_> = Vendor::ALL.iter().map(|vendor| vendor.facts().word).collect();
+        format!("--provider takes {}.", names.join(" or "))
+    })
+}
+
+/// Repeats only what cannot be a key.
 fn unexpected(argument: &str) -> String {
-    format!("Unknown command or option: {argument}")
+    let name = argument.split('=').next().unwrap_or_default();
+    let is_word = name.len() <= 20 && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-');
+    let name = if is_word { format!(": {name}") } else { ".".into() };
+    format!("Unknown command or option{name}")
 }
 
 fn has_demo() -> Result<bool, String> {
     if cfg!(feature = "demo") { Ok(true) } else { Err("This build has no demo. Build it with --features demo.".into()) }
-}
-
-/// Whole seconds, minutes or hours, up to a day.
-fn duration(text: &str) -> Option<Duration> {
-    let unit = match text.chars().next_back()? {
-        's' => 1,
-        'm' => 60,
-        'h' => 3600,
-        _ => return None,
-    };
-    let seconds = text[..text.len() - 1].parse::<u64>().ok()?.checked_mul(unit)?;
-    (1..=86_400).contains(&seconds).then(|| Duration::from_secs(seconds))
 }
 
 #[cfg(test)]
@@ -389,7 +630,7 @@ mod tests {
         let help = help();
         assert_eq!(help.lines().find(|line| line.len() >= 80), None);
         assert_eq!(help.contains("--auth"), cfg!(feature = "chatgpt"), "{help}");
-        assert!(help.contains("15 minutes and 24 requests") && help.contains("\n  --  "), "{help}");
+        assert!(help.contains("15 minutes, 24 requests and $2.00") && help.contains("\n  --  "), "{help}");
         let refusal = |line| parsed(line).unwrap_err();
         assert!(refusal("run --time 25h hello").contains("up to 24h"));
         assert_eq!(refusal("run --auth card hello").contains("chatgpt"), cfg!(feature = "chatgpt"));
@@ -411,6 +652,26 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_in_dollars_is_an_exact_amount() {
+        let cost = |line| match parsed(line) {
+            Ok(Command::Run { options, .. }) => options.cost,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(cost("run --max-cost 0.50 hello"), Some(price::DOLLAR / 2));
+        assert_eq!(cost("run hello --max-cost=$2 --persist"), Some(2 * price::DOLLAR));
+        for line in ["run --max-cost 0 hi", "run --max-cost -1 hi", "run --max-cost 1,50 hi", "run --max-cost=1e2 hi"] {
+            assert!(parsed(line).unwrap_err().contains("such as 0.50"), "{line}");
+        }
+        if cfg!(feature = "chatgpt") {
+            let refusal = parsed("run --auth chatgpt --max-cost 1 hello").unwrap_err();
+            assert!(refusal.contains("no price for each request"), "{refusal}");
+        }
+        if cfg!(feature = "demo") {
+            assert!(parsed("run --demo --max-cost 1 hello").unwrap_err().contains("The demo is free"));
+        }
+    }
+
+    #[test]
     fn a_prompt_can_look_like_an_option() {
         let prompt = |line| match parsed(line) {
             Ok(Command::Run { prompt, .. }) => prompt,
@@ -421,16 +682,6 @@ mod tests {
         assert_eq!(prompt("run -"), Prompt::Piped);
         assert_eq!(prompt("run /quit"), Prompt::Given("/quit".into()));
         assert!(parsed("run --persist=yes hello").is_err());
-    }
-
-    #[test]
-    fn durations_have_a_unit_and_a_ceiling() {
-        for (text, seconds) in [("1s", Some(1)), ("15m", Some(900)), ("24h", Some(86_400))] {
-            assert_eq!(duration(text), seconds.map(Duration::from_secs), "{text}");
-        }
-        for text in ["", "m", "15", "0s", "25h", "1.5h", "-1m", "15 m", "99999999999999999999h", "1é"] {
-            assert_eq!(duration(text), None, "{text}");
-        }
     }
 
     #[test]

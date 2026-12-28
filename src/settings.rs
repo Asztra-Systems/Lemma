@@ -2,22 +2,109 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::connect::Auth;
+use crate::engine::Limits;
+use crate::price;
+use crate::provider::{Traits, Vendor};
+use crate::store::More;
 use crate::vault;
 
 /// The content of `cli/settings.json`. Every build keeps what only another one can use.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Who pays for new conversations, `chatgpt` or `api_key`.
+    /// Who pays for new conversations, as [`Auth::setting`] calls it.
     pub auth: Option<String>,
     pub chatgpt: Option<Choice>,
+    /// A key for OpenAI.
     pub api_key: Option<Choice>,
+    pub anthropic_api_key: Option<Choice>,
     /// The person has seen what using a plan means.
     pub welcomed: bool,
+    pub persist: Preset,
+}
+
+/// What Persist may use for one question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preset {
+    pub seconds: u64,
+    pub requests: u32,
+    /// Such as `2.00`. Missing if there is no limit. A plan has none in any case.
+    pub dollars: Option<String>,
+}
+
+impl Default for Preset {
+    fn default() -> Self {
+        let Limits { requests, time, .. } = Limits::standard(true);
+        Self { seconds: time.unwrap_or_default().as_secs(), requests, dollars: Some("2.00".into()) }
+    }
+}
+
+impl Preset {
+    /// A file can say anything. Whatever makes no sense is as it usually is.
+    pub fn limits(&self) -> Limits {
+        let usual = Self::default();
+        let seconds = Some(self.seconds).filter(|seconds| (1..=DAY).contains(seconds)).unwrap_or(usual.seconds);
+        let cost = |dollars: &Option<String>| dollars.as_deref().map(str::trim).and_then(price::amount);
+        Limits {
+            requests: if self.requests > 0 { self.requests } else { usual.requests },
+            time: Some(Duration::from_secs(seconds)),
+            cost: if self.dollars.is_some() { cost(&self.dollars).or_else(|| cost(&usual.dollars)) } else { None },
+        }
+    }
+
+    /// Changes what these words name, such as `30m 40 $5`. Without a single mistake in them, or not at all.
+    pub fn changed(&self, words: &str) -> Option<Self> {
+        let mut preset = self.clone();
+        for word in words.split_whitespace() {
+            match word {
+                "default" => preset = Self::default(),
+                "$off" => preset.dollars = None,
+                word if word.starts_with('$') => {
+                    preset.dollars = Some(price::dollars(price::amount(word)?, false).split_off(1));
+                }
+                word => match duration(word) {
+                    Some(time) => preset.seconds = time.as_secs(),
+                    None => preset.requests = word.parse().ok().filter(|requests| *requests > 0)?,
+                },
+            }
+        }
+        Some(preset)
+    }
+}
+
+/// Reads how much more a question may use, such as `15m 10 $2`. Without a single mistake, or not at all.
+pub fn more(words: &str) -> Option<More> {
+    let mut more = More::default();
+    for word in words.split_whitespace() {
+        if word.starts_with('$') {
+            more.cost = Some(price::amount(word)?);
+        } else if let Some(time) = duration(word) {
+            more.time = Some(time);
+        } else {
+            more.requests = Some(word.parse().ok().filter(|requests| *requests > 0)?);
+        }
+    }
+    Some(more)
+}
+
+const DAY: u64 = 86_400;
+
+/// Whole seconds, minutes or hours, up to a day.
+pub fn duration(text: &str) -> Option<Duration> {
+    let unit = match text.chars().next_back()? {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        _ => return None,
+    };
+    let seconds = text[..text.len() - 1].parse::<u64>().ok()?.checked_mul(unit)?;
+    (1..=DAY).contains(&seconds).then(|| Duration::from_secs(seconds))
 }
 
 impl Settings {
@@ -26,7 +113,8 @@ impl Settings {
         match auth {
             #[cfg(feature = "chatgpt")]
             Auth::ChatGpt => &mut self.chatgpt,
-            Auth::ApiKey => &mut self.api_key,
+            Auth::ApiKey(Vendor::OpenAi) => &mut self.api_key,
+            Auth::ApiKey(Vendor::Anthropic) => &mut self.anthropic_api_key,
         }
     }
 }
@@ -40,6 +128,38 @@ pub struct Choice {
     /// The model's name for people.
     pub name: String,
     pub effort: Option<String>,
+    /// What the provider said about the model when it was chosen, if it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traits: Option<Traits>,
+}
+
+impl Choice {
+    /// The same payer with another model or effort. Whoever names a model that nobody has chosen here gets what Lemma
+    /// knows about it, which can be nothing.
+    pub fn with(self, vendor: Vendor, model: Option<&str>, effort: Option<&str>) -> Self {
+        let choice = match model {
+            Some(model) if model != self.model => {
+                let known = vendor.facts().models.iter().find(|(id, _)| *id == model);
+                let name = known.map_or(model, |(_, name)| name).to_owned();
+                Self { model: model.into(), name, traits: None, ..self }
+            }
+            _ => self,
+        };
+        let effort = effort.map(str::to_owned).or(choice.effort);
+        Self { effort, ..choice }
+    }
+
+    /// What the model can do, as far as anybody knows. What was saved before Lemma asked how much a model can take says
+    /// nothing about that.
+    pub fn traits(&self, vendor: Vendor) -> Traits {
+        let known = (vendor.facts().traits)(&self.model);
+        match self.traits.clone() {
+            Some(said) => {
+                Traits { context: said.context.or(known.context), output: said.output.or(known.output), ..said }
+            }
+            None => known,
+        }
+    }
 }
 
 /// Settings that are missing or unreadable count as no choice at all.
@@ -87,10 +207,78 @@ mod tests {
         fs::remove_dir_all(&home).unwrap();
     }
 
+    /// Lemma has not always asked how much a model can take.
+    #[test]
+    fn an_older_choice_knows_how_long_a_request_can_be() {
+        let model = "claude-sonnet-5-6";
+        let saved = |traits| Choice {
+            account: None,
+            model: model.into(),
+            name: model.into(),
+            effort: None,
+            traits: Some(serde_json::from_value(traits).unwrap()),
+        };
+        let known = (Vendor::Anthropic.facts().traits)(model);
+        assert!(known.context.is_some() && known.output.is_some());
+        let old = saved(serde_json::json!({"efforts": ["low"], "tools": true})).traits(Vendor::Anthropic);
+        assert_eq!((old.context, old.output, old.efforts.len()), (known.context, known.output, 1));
+        let own = saved(serde_json::json!({"context": 50_000, "output": 8_000})).traits(Vendor::Anthropic);
+        assert_eq!((own.context, own.output), (Some(50_000), Some(8_000)));
+    }
+
+    #[test]
+    fn durations_have_a_unit_and_a_ceiling() {
+        for (text, seconds) in [("1s", Some(1)), ("15m", Some(900)), ("24h", Some(86_400))] {
+            assert_eq!(duration(text), seconds.map(Duration::from_secs), "{text}");
+        }
+        for text in ["", "m", "15", "0s", "25h", "1.5h", "-1m", "15 m", "99999999999999999999h", "1é"] {
+            assert_eq!(duration(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn whoever_adds_something_says_exactly_what() {
+        let minutes = |minutes: u64| Some(Duration::from_secs(minutes * 60));
+        let all = More { requests: Some(10), time: minutes(15), cost: Some(2 * price::DOLLAR) };
+        assert_eq!((more("15m 10 $2"), more(" $2  10 15m")), (Some(all), Some(all)));
+        assert_eq!(more("5"), Some(More { requests: Some(5), ..More::default() }));
+        assert_eq!(more(""), Some(More::default()));
+        for words in ["0", "-1", "$0", "$off", "default", "25h", "10 more", "2$"] {
+            assert_eq!(more(words), None, "{words}");
+        }
+    }
+
+    #[test]
+    fn what_persist_may_use_is_changed_word_by_word() {
+        let usual = Preset::default();
+        let limits = |requests, minutes: u64, dollars: Option<i64>| Limits {
+            requests,
+            time: Some(Duration::from_secs(minutes * 60)),
+            cost: dollars.map(|dollars| dollars * price::DOLLAR),
+        };
+        assert_eq!(usual.limits(), limits(24, 15, Some(2)));
+        let changed = |words: &str| usual.changed(words).map(|preset| preset.limits());
+        assert_eq!(changed("30m 40 $5"), Some(limits(40, 30, Some(5))));
+        assert_eq!(changed("$off"), Some(limits(24, 15, None)));
+        assert_eq!(changed("  2h "), Some(limits(24, 120, Some(2))));
+        assert_eq!(usual.changed("$off 3").unwrap().changed("default"), Some(usual.clone()));
+        for words in ["0", "-1", "$0", "$", "$x", "25h", "40 requests", "30m 40 $5 or so", "5$"] {
+            assert_eq!(changed(words), None, "{words}");
+        }
+        // An odd file must not take a limit away.
+        let odd = Preset { seconds: 0, requests: 0, dollars: Some("much".into()) };
+        assert_eq!(odd.limits(), usual.limits());
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap().persist.limits();
+        assert_eq!(read("{}"), usual.limits());
+        assert_eq!(read(r#"{"persist":{"dollars":" 0.25 "}}"#).cost, Some(price::DOLLAR / 4));
+        assert_eq!(read(r#"{"persist":{"dollars":null}}"#).cost, None);
+    }
+
     #[test]
     fn a_change_leaves_everything_else_alone() {
         let home = std::env::temp_dir().join(format!("lemma-settings-{}", std::process::id()));
-        let choice = |model: &str| Choice { account: None, model: model.into(), name: model.into(), effort: None };
+        let choice =
+            |model: &str| Choice { account: None, model: model.into(), name: model.into(), effort: None, traits: None };
         assert_eq!(load(&home), Settings::default());
         update(&home, |settings| settings.chatgpt = Some(Choice { account: Some("a".into()), ..choice("m1") }))
             .unwrap();

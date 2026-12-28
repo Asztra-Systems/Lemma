@@ -3,20 +3,26 @@
 //! The calling thread runs the conversation and prints it. A second thread reads the keyboard, so that a command
 //! can reach a run that is waiting for its model. Ctrl+C arrives on a third one, and only that decides what it means.
 
+mod saved;
 mod setup;
 
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::cancel::{Cancel, lock};
 use crate::connect::{Auth, Connection, Services};
-use crate::engine::{self, Control, Conversation, Event, Failure, Job, Limits};
+use crate::engine::{Control, Conversation, Event, Failure, Limits};
+use crate::history;
 use crate::once;
 use crate::os::{self, Cursor, Typed};
+use crate::provider::Vendor;
+use crate::record::{Message, Recorder};
+use crate::report::Log;
 use crate::screen::{self, Escaper, Line, Look, Place, Wrap};
-use crate::settings::Choice;
-use crate::turn::Reason;
+use crate::settings::{self, Choice};
+use crate::store::Store;
 
 /// Longer lines are hard to read.
 const PROSE: usize = 97;
@@ -31,16 +37,34 @@ const BUSY: &str = "Thinking. Ctrl+C stops.";
 const HELP: &str = "\
 /persist       Keep working on the next question until it is settled
 /persist off   Go back to one answer per question
-/stop          Stop the current answer, like Ctrl+C
+/limits        Show what Persist may use, or change it: /limits 30m 40 $5
+/stop          Stop the current answer, like Ctrl+C, or end what is paused
+/pause         Let the current step finish and then wait
+/resume        Go on with what is paused or was not sent. More for it: /resume 15m 10 $2
+/attempt       Show the last work on a question that has no answer
+/steer TEXT    Add something to the question that is being answered
+/queue TEXT    Ask this next. During an answer, plain messages do the same
+/status        Show what is going on, who pays and what is left
+/usage         Show what this conversation has used
 /model         Choose the model
 /effort        Choose how much the model thinks
 /account       See or change who pays
 /logout        Sign out, or delete the saved key
 /quit          Leave
-A message that starts with a space is sent as it is.";
+A message that starts with a space is sent as it is.
+Conversations are saved on this computer. `lemma history` lists them.";
 
-/// Holds a conversation, either with the demo or with whatever its user connects.
-pub fn run(demo: Option<Connection>, services: Option<Arc<Services>>) -> i32 {
+/// Holds a conversation, either with the demo or with whatever its user connects. It can be one that was saved under
+/// `home` before.
+///
+/// If there is a `log`, it gets what each question has used.
+pub fn run(
+    demo: Option<Connection>,
+    home: PathBuf,
+    services: Option<Arc<Services>>,
+    id: Option<&str>,
+    log: Option<Log>,
+) -> i32 {
     let _modes = os::Modes::keep();
     let paper = Paper::detect();
     let mut chat = Chat {
@@ -49,25 +73,44 @@ pub fn run(demo: Option<Connection>, services: Option<Arc<Services>>) -> i32 {
         connection: demo,
         used: None,
         services,
+        home,
+        store: None,
+        open: None,
+        is_stale: false,
         paper,
         persist: false,
+        preset: settings::Preset::default(),
+        log,
     };
-    let problem = chat.resume().err();
+    if let Some(services) = &chat.services {
+        chat.preset = settings::load(&services.home).persist;
+    }
+    let problem = match id.map(|id| chat.open(id)) {
+        None => chat.resume().err(),
+        Some(Ok(())) => None,
+        Some(Err(failure)) => {
+            once::note(&screen::failure(&failure.code, failure.detail.as_deref(), chat.vendor(), Place::Shell));
+            return 1;
+        }
+    };
     if chat.connection.is_none() && paper.watched == Watched::Nothing {
         // Nobody would see the questions.
-        once::note(&screen::failure("not_connected", None, Place::Shell));
+        once::note(&screen::failure("not_connected", None, None, Place::Shell));
         return 2;
     }
     if paper.watched == Watched::Output {
         let (state, provider) = match &chat.connection {
             None => ("Not connected", None),
-            Some(connection) => (&*connection.name, connection.auth.map(|_| "OpenAI")),
+            Some(connection) => (&*connection.name, connection.auth.map(|auth| auth.vendor().facts().name)),
         };
         print(&paper.look.header(state, provider, &directory(), os::columns()));
     }
     if let Some(problem) = problem.filter(|problem| problem.code != "not_connected") {
         paper.aside("\n");
         chat.explain(&problem, Place::Menu);
+    }
+    if let Err(failure) = chat.show() {
+        chat.explain(&failure, Place::Conversation);
     }
     // A terminal that is gone ends the conversation like any other way of leaving.
     let _ = chat.converse();
@@ -83,9 +126,31 @@ struct Chat {
     used: Option<(Auth, Choice)>,
     /// The demo has none and needs none.
     services: Option<Arc<Services>>,
+    home: PathBuf,
+    store: Option<Arc<Mutex<Store>>>,
+    /// Missing until the first question is saved.
+    open: Option<saved::Open>,
+    /// The store may know more about the conversation than this window, because something could not be saved.
+    is_stale: bool,
     paper: Paper,
-    /// Persist applies to the next question only.
+    /// Persist applies to the next question only, or to a paused one if that goes on instead.
     persist: bool,
+    /// What it may use then.
+    preset: settings::Preset,
+    /// Missing if nobody has asked for one.
+    log: Option<Log>,
+}
+
+/// What Persist may use here. Nobody promises a limit in dollars that nobody can keep to.
+fn allowed(preset: &settings::Preset, connection: &Connection) -> Limits {
+    let limits = preset.limits();
+    if connection.allows(&limits).is_ok() { limits } else { Limits { cost: None, ..limits } }
+}
+
+/// Who answers and who pays for that.
+fn who(connection: &Connection) -> String {
+    let billing = connection.auth.map(|auth| auth.billing()[0]);
+    std::iter::once(&*connection.name).chain(billing).collect::<Vec<_>>().join(" · ")
 }
 
 /// The person wants to leave.
@@ -120,7 +185,8 @@ impl Chat {
     }
 
     /// The quiet lines above an empty prompt.
-    fn compose(&self) {
+    fn compose(&mut self) {
+        self.correct();
         let Some(connection) = &self.connection else { return };
         self.paper.aside("\n");
         if self.paper.watched != Watched::Nothing {
@@ -128,8 +194,12 @@ impl Chat {
             let rule = if look == Look::Plain { "-" } else { "─" };
             self.paper.aside(&(look.dim(&rule.repeat((room + 2).min(72))) + "\n"));
             let persist = if self.persist { "Persist on" } else { "Persist off" };
+            let limits = if self.persist { screen::limits(&self.limits()) } else { Vec::new() };
+            let mut state = vec![&*connection.name, persist];
+            state.extend(limits.iter().map(String::as_str));
+            state.push("/help");
             let billing = connection.auth.map_or(&[][..], Auth::billing);
-            for parts in [&[&connection.name, persist, "/help"], billing] {
+            for parts in [&state[..], billing] {
                 self.note(&look.own(&screen::flow(parts.iter().copied(), " · ", room).join("\n")));
             }
             if self.conversation.items.is_empty() {
@@ -142,19 +212,43 @@ impl Chat {
         match Command::of(&line) {
             None if line.trim().is_empty() => {}
             None => self.ask(line)?,
+            Some(Command::Resume) => self.go_on(rest(&line))?,
+            Some(Command::Attempt) => self.attempt(),
+            Some(Command::Usage) => self.usage(),
+            Some(Command::Status) => self.status(),
+            Some(Command::Limits) => self.set_limits(rest(&line)),
+            Some(Command::Queue) => match rest(&line) {
+                // Nothing is running that this would have to wait for.
+                text if !text.is_empty() => self.ask(text.to_owned())?,
+                _ => {
+                    let lines: Vec<String> =
+                        self.standing().into_iter().filter(|line| line.starts_with("Not sent")).collect();
+                    self.note(if lines.is_empty() { "Nothing is queued.".into() } else { lines.join("\n") }.as_str());
+                }
+            },
+            Some(Command::Pause) => self.note("Nothing is running."),
+            Some(Command::Steer) => match rest(&line) {
+                "" => self.note("Type /steer and what you want to add."),
+                text => self.steer(text),
+            },
+            // A question that waits is what somebody means, and otherwise the next one.
+            Some(Command::Persist(true)) if self.connection.as_ref().is_some_and(|used| !used.traits.tools) => {
+                self.explain(&Failure::new(crate::turn::Reason::Paused, "persist_unsupported"), Place::Conversation);
+            }
+            Some(Command::Persist(on)) if self.persist_waiting(on, true) => {}
             Some(Command::Persist(true)) => {
                 self.persist = true;
-                let requests = Limits::standard(true).requests;
                 self.note(&format!(
-                    "Persist on for your next question, for up to {} minutes or {requests} requests. /persist off to cancel.",
-                    persist_minutes()
+                    "Persist on for your next question, for up to {}. /persist off to cancel.{}",
+                    screen::either(&screen::limits(&self.limits())),
+                    self.why_no_dollars()
                 ));
             }
             Some(Command::Persist(false)) => {
                 self.persist = false;
                 self.note("Persist off.");
             }
-            Some(Command::Stop) => self.note("Nothing is running."),
+            Some(Command::Stop) => self.give_up(),
             Some(Command::Account) => self.account()?,
             Some(Command::Logout) => self.logout()?,
             Some(Command::Model) => self.model()?,
@@ -167,41 +261,64 @@ impl Chat {
     }
 
     fn ask(&mut self, prompt: String) -> Result<(), Leave> {
-        let mut waiting = vec![prompt];
-        while !waiting.is_empty() {
-            let Some(connection) = &mut self.connection else { return Ok(()) };
-            let persist = std::mem::take(&mut self.persist);
-            let control = Arc::new(Control::new(persist, Limits::standard(persist)));
-            self.paper.aside("\n");
-            let transcript = Arc::new(Mutex::new(Transcript::begin(self.paper, connection.auth)));
-            self.keyboard.watch(control.clone(), transcript.clone());
-            let job = Job { provider: &mut *connection.provider, checker: connection.checker, control: &control };
-            let outcome =
-                engine::run(&mut self.conversation, waiting.remove(0), job, &mut |event| lock(&transcript).show(event));
-            let typed = self.keyboard.release();
-            lock(&transcript).end_line();
-            let is_answer = matches!(outcome.reason, Reason::Answered | Reason::Supported | Reason::Unverified);
-            if let Some(ending) = screen::ending(&outcome, Place::Conversation) {
-                let work = if outcome.requests > 1 { format!(" {}.", screen::work(&outcome)) } else { String::new() };
-                let ending = format!("{ending}{work}");
-                if is_answer { self.note(&ending) } else { self.paper.say(&ending) }
-            }
-            waiting.extend(typed.queued);
-            if typed.leave {
-                return Err(Leave);
-            }
-            // Only a finished answer lets queued messages go out. After anything else the person decides again. Stop can
-            // also come after the last words of an answer.
-            if !is_answer || control.grant().stopped {
-                for message in waiting.drain(..) {
-                    self.note(&format!("Not sent: {message}"));
-                }
-            }
-            if let Some(next) = waiting.first() {
-                self.note(&format!("Sending: {next}"));
+        if self.connection.is_none() || self.is_waiting() {
+            return Ok(());
+        }
+        match Message::new(prompt) {
+            Ok(message) => self.send(vec![message]),
+            // Without random numbers nothing could be sent anyway.
+            Err(_) => {
+                self.explain(&Failure::new(crate::turn::Reason::Failed, "internal"), Place::Conversation);
+                Ok(())
             }
         }
-        Ok(())
+    }
+
+    fn limits(&self) -> Limits {
+        self.connection.as_ref().map_or_else(|| self.preset.limits(), |connection| allowed(&self.preset, connection))
+    }
+
+    /// Says so if somebody expects a limit in dollars and there can be none here.
+    fn why_no_dollars(&self) -> String {
+        let connection = self.connection.as_ref().filter(|_| self.services.is_some());
+        let refused = connection.and_then(|connection| connection.allows(&self.preset.limits()).err());
+        refused.map(|code| format!(" {}", screen::no_dollars(code))).unwrap_or_default()
+    }
+
+    fn set_limits(&mut self, words: &str) {
+        let is_change = !words.is_empty();
+        if is_change {
+            let Some(preset) = self.preset.changed(words) else {
+                return self.note("Give a time, a number of requests or an amount, such as /limits 30m 40 $5.");
+            };
+            self.preset = preset.clone();
+            let saved =
+                self.services.as_ref().map(|services| settings::update(&services.home, |all| all.persist = preset));
+            if let Some(Err(_)) = saved {
+                self.note("This could not be saved, so it counts for this window only.");
+            }
+        }
+        let text =
+            format!("Persist may use up to {} for one question.", screen::either(&screen::limits(&self.limits())));
+        let help = "Change this with, for example, /limits 30m 40 $5. $off drops the limit in dollars, and default \
+            brings everything back.";
+        self.note(&format!("{text}{}", self.why_no_dollars()));
+        if !is_change {
+            self.note(help);
+        }
+    }
+
+    fn status(&mut self) {
+        let Some(connection) = &self.connection else { return self.note("Not connected. Type /account.") };
+        let limits = screen::either(&screen::limits(&self.limits()));
+        let persist = if self.persist {
+            format!("Persist on for your next question, for up to {limits}.")
+        } else {
+            format!("Persist off. /persist gives your next question up to {limits}.")
+        };
+        let mut lines = vec![self.paper.look.own(&who(connection)), persist + &self.why_no_dollars()];
+        lines.extend(self.standing());
+        self.note(&lines.join("\n"));
     }
 
     fn note(&self, text: &str) {
@@ -209,7 +326,16 @@ impl Chat {
     }
 
     fn explain(&self, failure: &Failure, place: Place) {
-        self.paper.say(&screen::failure(&failure.code, failure.detail.as_deref(), place));
+        self.explain_for(self.vendor(), failure, place);
+    }
+
+    fn explain_for(&self, vendor: Option<Vendor>, failure: &Failure, place: Place) {
+        self.paper.say(&screen::failure(&failure.code, failure.detail.as_deref(), vendor, place));
+    }
+
+    /// Whose models this conversation uses, or would use if that worked.
+    fn vendor(&self) -> Option<Vendor> {
+        self.used.as_ref().map(|(auth, _)| auth.vendor())
     }
 }
 
@@ -217,6 +343,16 @@ impl Chat {
 enum Command {
     Persist(bool),
     Stop,
+    Pause,
+    /// What follows it is how much more the question may use.
+    Resume,
+    Attempt,
+    /// What follows it is what the person wants to add.
+    Steer,
+    Queue,
+    Limits,
+    Status,
+    Usage,
     Model,
     Effort,
     Account,
@@ -224,6 +360,11 @@ enum Command {
     Help,
     Quit,
     Unknown,
+}
+
+/// What follows the command in a line.
+fn rest(line: &str) -> &str {
+    line.split_once(' ').map_or("", |(_, rest)| rest.trim())
 }
 
 impl Command {
@@ -236,6 +377,20 @@ impl Command {
             "/persist" | "/persist on" => Self::Persist(true),
             "/persist off" => Self::Persist(false),
             "/stop" => Self::Stop,
+            "/pause" => Self::Pause,
+            "/attempt" => Self::Attempt,
+            "/usage" => Self::Usage,
+            "/status" => Self::Status,
+            line if ["/steer", "/queue", "/limits", "/resume"]
+                .contains(&line.split(' ').next().unwrap_or_default()) =>
+            {
+                match line.as_bytes()[1] {
+                    b's' => Self::Steer,
+                    b'q' => Self::Queue,
+                    b'r' => Self::Resume,
+                    _ => Self::Limits,
+                }
+            }
             "/model" => Self::Model,
             "/effort" => Self::Effort,
             "/account" => Self::Account,
@@ -245,10 +400,6 @@ impl Command {
             _ => Self::Unknown,
         })
     }
-}
-
-fn persist_minutes() -> u64 {
-    Limits::standard(true).time.unwrap_or_default().as_secs() / 60
 }
 
 /// Prints to the terminal. If it is gone, reading the keyboard will report that too.
@@ -339,6 +490,8 @@ struct Transcript {
     paper: Paper,
     /// Who pays. Every further attempt says so again.
     auth: Option<Auth>,
+    /// What is left of what it may use. A conversation from the store has none.
+    control: Option<Arc<Control>>,
     escaper: Escaper,
     wrap: Wrap,
     /// The last line only says that the model is busy.
@@ -346,9 +499,12 @@ struct Transcript {
 }
 
 impl Transcript {
-    fn begin(paper: Paper, auth: Option<Auth>) -> Self {
-        let (escaper, wrap) = (Escaper::default(), Wrap::default());
-        let mut transcript = Self { paper, auth, escaper, wrap, is_waiting: false };
+    fn new(paper: Paper, auth: Option<Auth>, control: Option<Arc<Control>>) -> Self {
+        Self { paper, auth, control, escaper: Escaper::default(), wrap: Wrap::default(), is_waiting: false }
+    }
+
+    fn begin(paper: Paper, auth: Option<Auth>, control: Option<Arc<Control>>) -> Self {
+        let mut transcript = Self::new(paper, auth, control);
         if paper.look == Look::Plain && paper.watched != Watched::Nothing {
             // A terminal like this may not be able to take it back.
             paper.note(BUSY);
@@ -374,14 +530,41 @@ impl Transcript {
             }
             Event::Check { result, .. } => {
                 self.end_line();
-                let verdict = if result.accepted { "accepted" } else { "rejected" };
-                self.paper.note(&format!("{verdict}: {}", result.summary));
+                self.paper.note(&history::checked(result.accepted, &result.summary));
                 self.wait();
             }
+            Event::Amended(_) => {
+                self.end_line();
+                self.paper.note("Your addition is on its way.");
+                self.wait();
+            }
+            Event::Left(_) => {
+                self.end_line();
+                self.paper.note("Your addition was not sent. It stays in this conversation for whatever you ask next.");
+            }
+            Event::Addressed { how, .. } => {
+                self.end_line();
+                self.paper.note(&history::addressed(how));
+                self.wait();
+            }
+            Event::Rolled(_) => {
+                self.end_line();
+                self.paper.note(screen::ROLLED);
+                self.wait();
+            }
+            Event::Withheld => {
+                self.end_line();
+                self.paper.note(screen::WITHHELD);
+                self.wait();
+            }
+            Event::Drafted(_) | Event::Settled(..) => {}
             Event::Attempt(number) => {
                 self.end_line();
-                let payer = self.auth.map(|auth| format!(" · {}", auth.billing()[0])).unwrap_or_default();
-                self.paper.note(&self.paper.look.own(&format!("attempt {number}{payer}")));
+                let mut parts = vec![format!("attempt {number}")];
+                parts.extend(self.control.iter().flat_map(|control| allowance(control)));
+                parts.extend(self.auth.map(|auth| auth.billing()[0].to_owned()));
+                let lines = screen::flow(parts.iter().map(String::as_str), " · ", self.paper.room());
+                self.paper.note(&self.paper.look.own(&lines.join("\n")));
                 self.wait();
             }
         }
@@ -485,11 +668,40 @@ enum Listener {
     Work(Cancel),
 }
 
+/// What a run has used of what it may use.
+fn allowance(control: &Control) -> Vec<String> {
+    let (grant, (_, spent)) = (control.grant(), control.progress());
+    screen::allowance(&grant, control.now(), control.requests(), spent)
+}
+
 struct Running {
     control: Arc<Control>,
     transcript: Arc<Mutex<Transcript>>,
-    queued: Vec<String>,
+    recorder: Option<Arc<Recorder>>,
+    /// The model can call tools, and Persist needs that.
+    can_persist: bool,
+    /// What Persist may use if somebody turns it on now.
+    limits: Limits,
+    /// Who answers and who pays.
+    who: String,
+    queued: Vec<Message>,
     leave: bool,
+}
+
+impl Running {
+    fn stop(&self) {
+        match &self.recorder {
+            Some(recorder) => recorder.stop(&self.control),
+            None => self.control.stop(),
+        }
+    }
+
+    fn set_persist(&self, on: bool) {
+        match &self.recorder {
+            Some(recorder) => recorder.set_persist(&self.control, on, &self.limits),
+            None => self.control.set_persist(on, &self.limits),
+        }
+    }
 }
 
 impl Keyboard {
@@ -554,14 +766,14 @@ impl Keyboard {
     }
 
     /// From now on, what is entered acts on this run.
-    fn watch(&self, control: Arc<Control>, transcript: Arc<Mutex<Transcript>>) {
+    fn watch(&self, mut run: Running) {
         let mut state = self.shared.lock();
-        let leave = state.has_ended;
-        if state.entered.take().is_some() || leave {
+        run.leave = state.has_ended;
+        if state.entered.take().is_some() || run.leave {
             // Ctrl+C was faster than this.
-            control.stop();
+            run.stop();
         }
-        state.listener = Listener::Run(Running { control, transcript, queued: Vec::new(), leave });
+        state.listener = Listener::Run(run);
         self.shared.changed.notify_all();
     }
 
@@ -590,7 +802,7 @@ impl Shared {
     fn interrupt(&self) {
         let mut state = self.lock();
         match &state.listener {
-            Listener::Run(run) => run.control.stop(),
+            Listener::Run(run) => run.stop(),
             Listener::Work(cancel) => cancel.trip(),
             Listener::Prompt { .. } | Listener::Nobody => state.entered = Some(Typed::Interrupted),
         }
@@ -740,10 +952,29 @@ impl Reader {
                 self.shared.changed.notify_all();
             }
             Listener::Run(run) => {
+                let command = Command::of(&message);
+                let is_persist = matches!(command, Some(Command::Persist(_)));
+                let is_addition = matches!(command, Some(Command::Steer));
                 let (reply, transcript) = (during_a_run(run, message), run.transcript.clone());
-                // Printing can block, and Ctrl+C must not wait for that.
+                let (recorder, control) = (run.recorder.clone(), run.control.clone());
+                // The disk and the terminal can block, and Ctrl+C must not wait for that.
                 drop(state);
-                if let Some(reply) = reply {
+                if let Some(mut reply) = reply {
+                    // Nobody is told that something is so before it is.
+                    match recorder.map(|recorder| recorder.confirm(&control)) {
+                        // The run is over. If it can go on, whoever began it sees to this and says so.
+                        Some(Err("superseded")) if is_persist => return,
+                        // The question waits, and this is not a part of it.
+                        Some(Err("superseded")) if is_addition => {
+                            reply = "This could not be saved, so the question waits without it. Say it again with \
+                                /steer and then type /resume."
+                                .into();
+                        }
+                        Some(Err(code)) if code != "superseded" => {
+                            reply = screen::failure(code, None, None, Place::Conversation);
+                        }
+                        _ => {}
+                    }
                     lock(&transcript).interject(&reply);
                 }
             }
@@ -760,7 +991,7 @@ impl Drop for Reader {
         match &mut state.listener {
             Listener::Run(run) => {
                 run.leave = true;
-                run.control.stop();
+                run.stop();
             }
             Listener::Work(cancel) => cancel.trip(),
             Listener::Prompt { .. } | Listener::Nobody => {}
@@ -773,31 +1004,91 @@ impl Drop for Reader {
 fn during_a_run(run: &mut Running, message: String) -> Option<String> {
     Some(match Command::of(&message) {
         None if message.trim().is_empty() => return None,
-        None => {
-            let reply = format!("Queued until this answer is finished: {message}");
-            run.queued.push(message);
-            reply
+        None => queue(run, message),
+        Some(Command::Queue) if rest(&message).is_empty() => {
+            let lines: Vec<String> =
+                run.queued.iter().map(|message| format!("Queued: {}", screen::start(&message.text))).collect();
+            if lines.is_empty() { "Nothing is queued. Whatever you type now is.".into() } else { lines.join("\n") }
+        }
+        Some(Command::Queue) => queue(run, rest(&message).to_owned()),
+        Some(Command::Status | Command::Usage) => {
+            let (attempt, _) = run.control.progress();
+            let mut parts = vec![format!("Working, attempt {attempt}")];
+            parts.extend(allowance(&run.control));
+            let persist = if run.control.grant().persist { "Persist on" } else { "Persist off" };
+            let queued = match run.queued.len() {
+                0 => String::new(),
+                number => format!(", {number} queued"),
+            };
+            format!("{}.\n{persist}{queued}. {}.", parts.join(", "), run.who.replace(" · ", ", "))
+        }
+        Some(Command::Limits) if rest(&message).is_empty() => {
+            format!(
+                "Left for this question: {}. Persist may use up to {} for one question.",
+                allowance(&run.control).join(", "),
+                screen::either(&screen::limits(&run.limits))
+            )
+        }
+        Some(Command::Limits) => {
+            "What is running keeps its limits. Change them for the next question once this one is finished.".into()
+        }
+        Some(Command::Steer) => match (rest(&message), &run.recorder) {
+            (text, Some(recorder)) if !text.is_empty() => {
+                if recorder.amend(&run.control, text, None) {
+                    "Added to this question. The next request contains it.".into()
+                } else {
+                    "This answer is finished already. Ask again instead.".into()
+                }
+            }
+            _ => "Type /steer and what you want to add.".into(),
+        },
+        Some(Command::Pause) => {
+            run.control.pause();
+            "Pausing. What is on its way still arrives.".into()
         }
         Some(Command::Stop) => {
-            run.control.stop();
+            run.stop();
             return None;
         }
         Some(Command::Quit) => {
             run.leave = true;
-            run.control.stop();
+            run.stop();
             return None;
         }
+        Some(Command::Persist(true)) if !run.can_persist => {
+            screen::failure("persist_unsupported", None, None, Place::Menu)
+        }
         Some(Command::Persist(true)) => {
-            run.control.set_persist(true);
-            let minutes = persist_minutes();
-            format!("Persist on for this question. Further attempts can start within the next {minutes} minutes.")
+            let before = run.control.grant().cost;
+            run.set_persist(true);
+            let limits = allowance(&run.control).join(", ");
+            let is_late = run.control.grant().cost != before;
+            let late = if is_late { " The request on its way is not held to the amount." } else { "" };
+            format!("Persist on for this question: {limits}.{late}")
         }
         Some(Command::Persist(false)) => {
-            run.control.set_persist(false);
+            run.set_persist(false);
             "Persist off. No further attempt will start.".into()
         }
-        Some(_) => "While an answer is running you can use /stop, /persist, /persist off and /quit.".into(),
+        Some(_) => "While an answer is running you can use /stop, /pause, /steer, /queue, /status, /limits, /persist, \
+                /persist off and /quit."
+            .into(),
     })
+}
+
+/// Asks this once the answer is finished. It is an ordinary question then.
+fn queue(run: &mut Running, text: String) -> String {
+    let reply = format!("Queued until this answer is finished: {text}");
+    match Message::new(text) {
+        Ok(message) => {
+            if let Some(recorder) = &run.recorder {
+                recorder.queue(message.clone());
+            }
+            run.queued.push(message);
+            reply
+        }
+        Err(_) => "This could not be queued.".into(),
+    }
 }
 
 #[cfg(test)]
@@ -813,7 +1104,16 @@ mod tests {
 
     fn watched(keyboard: &Keyboard) -> Arc<Control> {
         let control = Arc::new(Control::new(false, Limits::standard(false)));
-        keyboard.watch(control.clone(), Arc::new(Mutex::new(Transcript::begin(PAPER, None))));
+        keyboard.watch(Running {
+            control: control.clone(),
+            transcript: Arc::new(Mutex::new(Transcript::begin(PAPER, None, None))),
+            recorder: None,
+            can_persist: true,
+            limits: Limits::standard(true),
+            who: String::new(),
+            queued: Vec::new(),
+            leave: false,
+        });
         control
     }
 
@@ -848,7 +1148,8 @@ mod tests {
         let control = watched(&keyboard);
         let _reader = thread.join().unwrap();
         assert!(control.grant().stopped);
-        assert_eq!(keyboard.release().queued, ["and another thing"]);
+        let queued = keyboard.release().queued;
+        assert_eq!(queued.iter().map(|message| &*message.text).collect::<Vec<_>>(), ["and another thing"]);
     }
 
     #[test]
@@ -906,6 +1207,14 @@ mod tests {
         assert_eq!(Command::of("/persist on  "), Some(Command::Persist(true)));
         assert_eq!(Command::of("/persist off"), Some(Command::Persist(false)));
         assert_eq!(Command::of("/usr/bin"), Some(Command::Unknown));
+        assert_eq!(Command::of("/steer only over ℚ"), Some(Command::Steer));
+        assert_eq!(Command::of("/steering"), Some(Command::Unknown));
+        for (line, command) in [("/queue", Command::Queue), ("/limits", Command::Limits), ("/status", Command::Status)]
+        {
+            assert_eq!(Command::of(line), Some(command));
+        }
+        assert_eq!((Command::of("/limits 30m $5"), rest("/limits 30m  $5 ")), (Some(Command::Limits), "30m  $5"));
+        assert_eq!((Command::of("/status now"), rest("/queue")), (Some(Command::Unknown), ""));
         for message in ["", " /stop", "stop", "/stop\nhere", "/stop\n"] {
             assert_eq!(Command::of(message), None, "{message:?}");
         }

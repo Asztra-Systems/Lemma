@@ -69,18 +69,25 @@ fn visit(mut stream: TcpStream) -> Option<Visit> {
 
 fn pretend(mut stream: TcpStream, host: &str) -> (bool, Vec<u8>) {
     stream.write_all(b"HTTP/1.1 200 Connected\r\n\r\n").unwrap();
-    let key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new()).unwrap();
-    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, key.as_ref()).unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate(host, &pair).into()], PrivatePkcs8KeyDer::from(key.as_ref().to_vec()).into())
-        .unwrap();
+    let (_, config) = identity(host);
     let mut session = ServerConnection::new(Arc::new(config)).unwrap();
     let mut heard = Vec::new();
     let _ = rustls::Stream::new(&mut session, &mut stream).read_to_end(&mut heard);
     (session.negotiated_cipher_suite().is_some(), heard)
+}
+
+/// Everything that a server needs to be this host for whoever trusts its certificate.
+pub fn identity(host: &str) -> (Vec<u8>, ServerConfig) {
+    let key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new()).unwrap();
+    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, key.as_ref()).unwrap();
+    let certificate = certificate(host, &pair);
+    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.clone().into()], PrivatePkcs8KeyDer::from(key.as_ref().to_vec()).into())
+        .unwrap();
+    (certificate, config)
 }
 
 /// A valid certificate for this host, except that no authority has signed it.

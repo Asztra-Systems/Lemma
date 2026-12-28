@@ -1,0 +1,675 @@
+//! Conversations that outlive their window: how a question gets into the store, how a conversation comes out of it again,
+//! and how unfinished work goes on.
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use super::{Chat, Leave, Running, Transcript, allowed, who};
+use crate::cancel::lock;
+use crate::connect::{self, Auth, Payer};
+use crate::engine::{Checker, Draft, Event, Failure, Limits, Work};
+use crate::history::{self, Part};
+use crate::record::{Message, Recorder};
+use crate::report::{self, Plan, Report};
+use crate::screen::{self, Place};
+use crate::settings::{self, Choice};
+use crate::store::{self, Drafted, Held, More, Owned, Party, Refusal, Reopened, Run, Saved, Status, Store};
+use crate::turn::Reason;
+
+/// How much of a conversation is on the screen when it is opened.
+const SHOWN: u32 = 200;
+const SHOWN_BYTES: usize = 16 * 1024;
+
+/// The conversation of this window. No other process can work on it.
+pub(super) struct Open {
+    saved: Saved,
+    held: Arc<Held>,
+}
+
+/// Work that is saved and can go on from here.
+pub(super) struct Begun {
+    owned: Owned,
+    work: Work,
+    persist: bool,
+    limits: Limits,
+    amendments: Vec<String>,
+    /// How many requests there were before, if it had begun.
+    earlier: Option<u32>,
+}
+
+fn refused(code: Refusal) -> Failure {
+    Failure::new(Reason::Paused, code)
+}
+
+impl Chat {
+    /// Nothing is read or created before there is something to save or to open.
+    fn store(&mut self) -> Result<Arc<Mutex<Store>>, Failure> {
+        if let Some(store) = &self.store {
+            return Ok(store.clone());
+        }
+        let scope = history::scope(self.services.is_none());
+        let store = Arc::new(Mutex::new(Store::open(&self.home, scope, store::wall()).map_err(refused)?.recovering()));
+        self.store = Some(store.clone());
+        Ok(store)
+    }
+
+    /// Opens a saved conversation with the account or key that it belongs to. This asks nobody and sends nothing.
+    pub(super) fn open(&mut self, id: &str) -> Result<(), Failure> {
+        if !Store::exists(&self.home, history::scope(self.services.is_none())) {
+            return Err(refused("unknown_conversation"));
+        }
+        let store = self.store()?;
+        let mut store = lock(&store);
+        let saved = store.any(id).map_err(refused)?;
+        if let Some(services) = &self.services {
+            let is_theirs = |payer: &Payer| {
+                payer.identity() == Some(&saved.party.payer)
+                    && payer.auth().vendor().facts().word == saved.party.provider
+            };
+            let payer = Payer::all(services).into_iter().find(is_theirs).ok_or_else(|| refused("payer_changed"))?;
+            let choice = Choice {
+                account: payer.account(),
+                model: saved.party.model.clone(),
+                name: saved.party.label.clone(),
+                effort: saved.effort.clone(),
+                traits: saved.party.traits.clone(),
+            };
+            let auth = payer.auth();
+            self.connection = Some(connect::connect(services, payer, &choice));
+            self.used = Some((auth, choice));
+        }
+        let held = store.hold(&saved.id).map_err(refused)?;
+        self.open = Some(Open { saved, held });
+        self.load(&mut store)
+    }
+
+    /// Reads the conversation as it was saved, after whoever had it before is gone.
+    fn load(&mut self, store: &mut Store) -> Result<(), Failure> {
+        let checker = self.connection.as_ref().and_then(|connection| connection.checker);
+        let Some(open) = &mut self.open else { return Ok(()) };
+        store.recover(&open.saved, &open.held).map_err(refused)?;
+        self.conversation = store.history(&open.saved, checker.map(Checker::tool)).map_err(refused)?;
+        open.saved = store.any(&open.saved.id).map_err(refused)?;
+        self.is_stale = false;
+        Ok(())
+    }
+
+    /// Shows the end of a conversation that has been opened, and what is left to do there.
+    pub(super) fn show(&mut self) -> Result<(), Failure> {
+        let (Some(store), Some(open)) = (&self.store, &self.open) else { return Ok(()) };
+        let store = lock(store);
+        let mut page = store.page(&open.saved, None, SHOWN, SHOWN_BYTES).map_err(refused)?;
+        let is_whole =
+            page.len() < SHOWN as usize && page.iter().map(|shown| shown.body.len()).sum::<usize>() < SHOWN_BYTES;
+        let unfinished = store.unfinished(&open.saved).map_err(refused)?;
+        let paused = unfinished.iter().find(|run| run.status == Status::Paused);
+        let last = store.latest(&open.saved).map_err(refused)?;
+        // A question that has an answer has no attempt any more, and whoever has stopped one does not need to hear of it.
+        let failed = last.filter(|run| paused.is_none() && run.reason.as_deref().is_some_and(|why| why != "stopped"));
+        let is_cut_off = failed.as_ref().is_some_and(|run| run.code.as_deref() == Some("request_unresolved"));
+        let left = paused.or(failed.as_ref());
+        let drafted = left.map(|run| store.drafted(run)).transpose().map_err(refused)?.flatten();
+        drop(store);
+        page.reverse();
+        let mut transcript = Transcript::new(self.paper, None, None);
+        if !is_whole {
+            self.paper.aside("\n");
+            self.note(&format!("This is the end of it. `lemma history {}` prints everything.", open.saved.id));
+        }
+        for part in history::parts(&page, self.vendor()) {
+            match part {
+                Part::Asked(prompt) => {
+                    transcript.end_line();
+                    self.paper.aside("\n");
+                    self.paper.lines(&prompt, |line| self.paper.look.bold(line));
+                    self.paper.aside("\n");
+                }
+                Part::Text(text) => transcript.show(Event::Text(&text)),
+                Part::Note(text) => {
+                    transcript.end_line();
+                    self.note(&text);
+                }
+            }
+        }
+        transcript.end_line();
+        if is_cut_off {
+            self.note("That question is over. Whatever you ask next can build on all that is saved here.");
+        }
+        for run in unfinished {
+            self.paper.aside("\n");
+            match run.status {
+                Status::Paused => match more_of(run.code.as_deref()) {
+                    // Its end is above, and going on alone would lead there again.
+                    Some(how) => self.note(how),
+                    None => self.explain(&waiting(&run), Place::Conversation),
+                },
+                _ => self.not_sent(&run.prompt),
+            }
+        }
+        if let Some(draft) = drafted {
+            self.note_draft(draft);
+        }
+        Ok(())
+    }
+
+    fn note_draft(&self, draft: Draft) {
+        self.note(&format!("{} /attempt shows it.", screen::drafted(draft)));
+    }
+
+    /// Shows the last work that is there although there is no answer. It comes from the disk, so this asks nobody, and
+    /// whoever pays does not have to be there.
+    pub(super) fn attempt(&mut self) {
+        let found = match (&self.store, &self.open) {
+            (Some(store), Some(open)) => lock(store).draft(&open.saved, None).map_err(refused),
+            _ => Ok(None),
+        };
+        let Drafted { prompt, draft, text, .. } = match found {
+            Ok(Some(drafted)) => drafted,
+            Ok(None) => return self.note("There is no attempt without an answer in this conversation."),
+            Err(failure) => return self.explain(&failure, Place::Conversation),
+        };
+        let state = if draft.is_whole { "finished, but not an answer" } else { "not finished" };
+        self.note(&format!("Attempt {}, {state}, at: {}", draft.attempt, screen::start(&prompt)));
+        self.paper.aside("\n");
+        let mut transcript = Transcript::new(self.paper, None, None);
+        transcript.show(Event::Text(&text));
+        transcript.end_line();
+    }
+
+    pub(super) fn not_sent(&self, message: &str) {
+        self.note(&format!("Not sent: {message}"));
+    }
+
+    /// Makes sure that whoever pays for this conversation is still there.
+    fn check(&self) -> Result<(), Failure> {
+        match self.connection.as_ref().and_then(|connection| connection.payer.as_ref()) {
+            Some(payer) if self.open.is_some() => payer.check(),
+            _ => Ok(()),
+        }
+    }
+
+    /// The open run or the first of the questions that were held, if somebody has to decide about it.
+    fn unfinished(&mut self) -> Result<Vec<Run>, Failure> {
+        self.check()?;
+        self.runs()
+    }
+
+    /// The same, whether or not whoever pays is still there.
+    fn runs(&mut self) -> Result<Vec<Run>, Failure> {
+        if self.open.is_none() {
+            return Ok(Vec::new());
+        }
+        let store = self.store()?;
+        let mut store = lock(&store);
+        if self.is_stale {
+            self.load(&mut store)?;
+        }
+        match &self.open {
+            Some(open) => store.unfinished(&open.saved).map_err(refused),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Whether an earlier question waits for a decision. A failure is no such case, because then people just ask again.
+    pub(super) fn is_waiting(&mut self) -> bool {
+        match self.paused() {
+            // Whatever else has paused a question, asking something new ends it.
+            Ok(Some(run)) if !gives_way(&run) => {
+                self.explain(&waiting(&run), Place::Conversation);
+            }
+            Ok(_) => return false,
+            Err(failure) => {
+                // Persist was meant for this question and this payer.
+                self.persist &= self.check().is_ok();
+                self.explain(&failure, Place::Conversation);
+            }
+        }
+        true
+    }
+
+    /// The question that /resume goes on with.
+    fn paused(&mut self) -> Result<Option<Run>, Failure> {
+        Ok(if self.open.is_some() { first_paused(self.unfinished()?) } else { None })
+    }
+
+    /// Adds to a question that is paused. Whoever resumes it sends this along.
+    pub(super) fn steer(&mut self, text: &str) {
+        let amended = self.paused().and_then(|run| {
+            let Some(run) = run else { return Ok("Nothing is running.") };
+            let store = self.store()?;
+            lock(&store).amend(&run, text, None).map_err(refused)?;
+            Ok("Added to this question. Type /resume to go on with it.")
+        });
+        match amended {
+            Ok(note) => self.note(note),
+            Err(failure) => self.explain(&failure, Place::Conversation),
+        }
+    }
+
+    /// Turns Persist on or off for a question that is paused. Returns false if there is none.
+    pub(super) fn persist_waiting(&mut self, on: bool, or_next: bool) -> bool {
+        // Off means off, for whatever is sent next. It only ever leads to less, so nobody has to pay for it.
+        self.persist &= on;
+        let paused = if on { self.paused() } else { self.runs().map(first_paused) };
+        let changed = paused.and_then(|run| {
+            let Some(run) = run else { return Ok(false) };
+            let store = self.store()?;
+            lock(&store).set_persist(&run, on, &self.limits(), None).map_err(refused)?;
+            // Nobody knows yet which of the two comes next.
+            self.persist = on && or_next && gives_way(&run);
+            Ok(true)
+        });
+        match changed {
+            Ok(false) => return false,
+            // Then this conversation is out of reach, and only the next question can be meant.
+            Err(_) if on && self.check().is_err() => return false,
+            Ok(true) if on => {
+                // What it has got before can be less than what the next question would get.
+                let limits = self.paused().ok().flatten().map(|run| screen::either(&screen::limits(&run.limits)));
+                let limits = limits.map(|limits| format!(", for up to {limits} in all")).unwrap_or_default();
+                let next = if self.persist { " A new question gets it instead." } else { "" };
+                self.note(&format!("Persist on for the question that is paused{limits}.{next}"));
+            }
+            Ok(true) => self.note("Persist off for the question that is paused."),
+            Err(failure) => self.explain(&failure, Place::Conversation),
+        }
+        true
+    }
+
+    /// Gives whoever pays an identity if this is the first time that one is needed. From then on nothing but this very
+    /// record can pay here.
+    fn identify(&mut self) -> Result<(), Failure> {
+        let Some(connection) = &mut self.connection else { return Ok(()) };
+        if let (None, Some(services), Some(payer), Some((_, choice))) =
+            (&connection.party, &self.services, &mut connection.payer, &self.used)
+        {
+            payer.identify()?;
+            *connection = connect::connect(services, payer.clone(), choice);
+        }
+        Ok(())
+    }
+
+    /// Saves a question before anything about it is sent.
+    fn accept(&mut self, message: &Message, persist: bool) -> Result<Begun, Failure> {
+        let runs = self.unfinished()?;
+        let store = self.store()?;
+        let mut store = lock(&store);
+        self.identify()?;
+        let party = self.connection.as_ref().expect("somebody pays").party.clone();
+        let party = party.ok_or_else(|| refused("storage_unavailable"))?;
+        let who = |party: &Party| (party.payer.clone(), party.provider.clone(), party.model.clone());
+        if self.open.as_ref().is_some_and(|open| who(&open.saved.party) != who(&party)) {
+            return Err(refused("payer_changed"));
+        }
+        // Only a question that can begin takes the place of another one.
+        if let Some(open) = &self.open {
+            let paused: Vec<_> = runs.iter().filter(|run| run.status == Status::Paused).collect();
+            self.is_stale |= !paused.is_empty();
+            for run in &paused {
+                store.lapse(run, &open.saved).map_err(refused)?;
+            }
+            if !paused.is_empty() {
+                self.load(&mut store)?;
+            }
+        }
+        let connection = self.connection.as_ref().expect("somebody pays");
+        let mood = self.conversation.mood;
+        let tool = connection.checker.map(Checker::tool);
+        let work = Work::begin(&mut self.conversation, message.text.clone(), tool, persist);
+        let limits = if persist { self.limits() } else { Limits::standard(false) };
+        let (question, effort) = (message.question(persist, limits), connection.effort);
+        let queued = runs.iter().find(|run| run.submission == message.submission);
+        let conversation = &self.conversation;
+        let accepted = match (&self.open, queued) {
+            (Some(_), Some(run)) => {
+                // What counts is what the person has said since this was queued. Turning it on comes with its limits.
+                let is_same = persist == run.persist;
+                let change = if is_same { Ok(()) } else { store.set_persist(run, persist, &limits, None) };
+                change.and_then(|()| store.begin(run, effort, conversation, &work, None)).map(|owned| (None, owned))
+            }
+            (Some(open), None) => store
+                .accept(store::Place::In(&open.saved), effort, &question, conversation, &work)
+                .map(|(_, _, owned)| (None, owned)),
+            (None, _) => store.fresh().and_then(|(id, held)| {
+                let place = store::Place::New(&party, &id);
+                let (saved, _, owned) = store.accept(place, effort, &question, conversation, &work)?;
+                Ok((Some(Open { saved, held }), owned))
+            }),
+        };
+        match accepted {
+            Ok((open, owned)) => {
+                self.conversation.keep();
+                self.open = open.or(self.open.take());
+                Ok(Begun { owned, work, persist, limits: question.limits, amendments: Vec::new(), earlier: None })
+            }
+            Err(refusal) => {
+                self.conversation.revert(mood);
+                Err(refused(refusal))
+            }
+        }
+    }
+
+    /// Asks one question after the other, for as long as each is answered.
+    pub(super) fn send(&mut self, mut waiting: Vec<Message>) -> Result<(), Leave> {
+        while !waiting.is_empty() {
+            let message = waiting.remove(0);
+            let persist = self.persist;
+            let begun = match self.accept(&message, persist) {
+                Ok(begun) => begun,
+                Err(failure) => {
+                    self.explain(&failure, Place::Conversation);
+                    waiting.insert(0, message);
+                    self.hold(&waiting);
+                    return Ok(());
+                }
+            };
+            self.persist = false;
+            let (is_answered, queued) = self.work(begun)?;
+            waiting.extend(queued);
+            if !is_answered {
+                self.hold(&waiting);
+                return Ok(());
+            }
+            if let Some(next) = waiting.first() {
+                self.note(&format!("Sending: {}", next.text));
+            }
+        }
+        Ok(())
+    }
+
+    /// Only a finished answer lets queued messages go out. After anything else the person decides again.
+    fn hold(&mut self, waiting: &[Message]) {
+        if waiting.is_empty() {
+            return;
+        }
+        let runs = self.unfinished().unwrap_or_default();
+        let is_saved = waiting.iter().all(|message| runs.iter().any(|run| run.submission == message.submission));
+        if let (Some(store), Some(open)) = (&self.store, &self.open) {
+            let _ = lock(store).hold_queue(&open.saved);
+        }
+        for message in waiting {
+            self.not_sent(&message.text);
+        }
+        if is_saved {
+            self.note(if runs.iter().any(|run| run.status == Status::Paused) {
+                "It waits for the question before it. /stop ends that one, and then /resume sends this."
+            } else {
+                "Type /resume to send it after all or /stop to drop it."
+            });
+        }
+    }
+
+    /// Works until the question is finished or has to wait. Returns whether there is an answer, and what was asked in the
+    /// meantime.
+    fn work(&mut self, begun: Begun) -> Result<(bool, Vec<Message>), Leave> {
+        let Begun { owned, work, persist, limits, amendments, earlier } = begun;
+        let store = self.store.clone().expect("the question is in there");
+        let connection = self.connection.as_mut().expect("somebody pays");
+        let held = &self.open.as_ref().expect("the question is in there").held;
+        let recorder = Arc::new(Recorder::new(store, owned, held, Arc::new(Instant::now), Arc::default()));
+        let control = Arc::new(recorder.control(persist, &limits, amendments));
+        self.paper.aside("\n");
+        let transcript = Arc::new(Mutex::new(Transcript::begin(self.paper, connection.auth, Some(control.clone()))));
+        self.keyboard.watch(Running {
+            control: control.clone(),
+            transcript: transcript.clone(),
+            recorder: Some(recorder.clone()),
+            can_persist: connection.traits.tools,
+            limits: allowed(&self.preset, connection),
+            who: who(connection),
+            queued: Vec::new(),
+            leave: false,
+        });
+        let model = self.used.as_ref().map(|(_, choice)| choice.model.clone());
+        let plan = Plan { auth: connection.auth, model, effort: connection.effort, persist, limits };
+        let mut report = self.log.is_some().then(|| Report::of(plan));
+        if report.is_some() {
+            connection.provider.measure();
+        }
+        let answerer = (&mut *connection.provider as _, connection.checker.map(|checker| checker as _));
+        let show = &mut |event: Event<'_>| {
+            if let Some(report) = &mut report {
+                report.take(&event);
+            }
+            lock(&transcript).show(event);
+        };
+        let mut outcome = recorder.work(&mut self.conversation, work, answerer, &control, show);
+        let typed = self.keyboard.release();
+        lock(&transcript).end_line();
+        let grant = control.grant();
+        // The question can have been stopped when it was already saved as paused, or when nothing could be saved.
+        self.is_stale |= outcome.is_lost;
+        let is_answer = |reason| matches!(reason, Reason::Answered | Reason::Supported | Reason::Unverified);
+        let ended = if grant.stopped { self.end_paused() } else { Ok(0) };
+        // Whoever looks at this conversation next ends it then.
+        self.is_stale |= ended.is_err();
+        // Looking for something to end can have ended it as well.
+        let is_over = grant.stopped && (outcome.is_open || outcome.reason == Reason::Stopped);
+        let is_open = !is_answer(outcome.reason) && (is_over || outcome.is_lost);
+        if ended.as_ref().map_or(is_open, |ended| *ended > 0 || is_over) {
+            (outcome.reason, outcome.code, outcome.detail) = (Reason::Stopped, None, None);
+            (outcome.is_open, outcome.is_lost) = (false, ended.is_err());
+        }
+        if let (Some(log), Some(report), Some(open)) = (&mut self.log, &report, &self.open) {
+            let place = report::Place { conversation: Some(&open.saved.id), earlier };
+            if log.add(report, &outcome, place).is_err() {
+                self.log = None;
+                self.note("The report could not be written, so there is nothing more in it from here on.");
+            }
+        }
+        let is_answer = is_answer(outcome.reason);
+        if let Some(ending) = screen::ending(&outcome, self.vendor(), Place::Conversation) {
+            let work = if outcome.requests > 1 { format!(" {}.", screen::work(&outcome)) } else { String::new() };
+            let ending = format!("{ending}{work}");
+            if is_answer { self.note(&ending) } else { self.paper.say(&ending) }
+        }
+        if outcome.is_lost {
+            if !outcome.is_open {
+                self.note("The end of this answer could not be saved.");
+            }
+        } else if outcome.is_open && !matches!(outcome.code.as_deref(), Some("held" | "cost_uncounted")) {
+            self.note(more_of(outcome.code.as_deref()).unwrap_or("Type /resume to go on with this question."));
+        }
+        let is_over = outcome.is_lost || outcome.reason == Reason::Stopped || outcome.code.as_deref() == Some("held");
+        if let Some(draft) = outcome.draft.filter(|_| !is_over) {
+            self.note_draft(draft);
+        }
+        // Persist can have been changed when the question was about to be paused.
+        if outcome.is_open {
+            match self.runs().map(first_paused) {
+                Ok(Some(run)) if run.persist != grant.persist => drop(self.persist_waiting(grant.persist, false)),
+                Err(failure) if persist != grant.persist => self.explain(&failure, Place::Conversation),
+                _ => {}
+            }
+        }
+        if typed.leave {
+            return Err(Leave);
+        }
+        // Stop and Pause can also come after the last words of an answer.
+        Ok((is_answer && !outcome.is_lost && !grant.stopped && !grant.paused, typed.queued))
+    }
+
+    /// Goes on with an unfinished question, or sends the ones that were held. Nothing else ever does. The words can say
+    /// how much more the question may use.
+    pub(super) fn go_on(&mut self, words: &str) -> Result<(), Leave> {
+        let Some(more) = settings::more(words) else {
+            self.note("Say how much more this question may use, such as /resume 15m 10 $2, or only /resume.");
+            return Ok(());
+        };
+        let runs = match self.unfinished() {
+            Ok(runs) => runs,
+            Err(failure) => {
+                self.explain(&failure, Place::Conversation);
+                return Ok(());
+            }
+        };
+        let Some(run) = runs.iter().find(|run| run.status == Status::Paused) else {
+            let message = |run: Run| Message { submission: run.submission, text: run.prompt };
+            let held: Vec<_> = runs.into_iter().map(message).collect();
+            if held.is_empty() {
+                self.note("There is nothing to go on with.");
+            } else if more != More::default() {
+                self.note("Only a question that is paused can get more. Type /resume to send this.");
+                return Ok(());
+            }
+            return self.send(held);
+        };
+        match self.reopen(run, &more) {
+            Ok(begun) => {
+                self.persist = false;
+                let (is_answered, queued) = self.work(begun)?;
+                if is_answered {
+                    return self.send(queued);
+                }
+                self.hold(&queued);
+                Ok(())
+            }
+            Err(failure) => {
+                self.explain(&failure, Place::Conversation);
+                Ok(())
+            }
+        }
+    }
+
+    fn reopen(&mut self, run: &Run, more: &More) -> Result<Begun, Failure> {
+        let store = self.store()?;
+        let mut store = lock(&store);
+        let (Some(open), Some(connection)) = (&self.open, &self.connection) else {
+            return Err(refused("unknown_conversation"));
+        };
+        if let Some(payer) = &connection.payer {
+            payer.check()?;
+        }
+        let saved = &open.saved.party;
+        if connection
+            .party
+            .as_ref()
+            .is_none_or(|party| (&party.payer, &party.provider) != (&saved.payer, &saved.provider))
+        {
+            return Err(refused("payer_changed"));
+        }
+        connection.allows(&run.limits).map_err(refused)?;
+        let tool = connection.checker.map(Checker::tool);
+        let reopened = store.extend(run, &open.saved, tool, connection.effort, None, more).map_err(refused)?;
+        self.conversation = reopened.conversation;
+        let Reopened { owned, work, limits, amendments, .. } = reopened;
+        let earlier = Some(work.counts().0);
+        Ok(Begun { owned, work, persist: run.persist, limits, amendments, earlier })
+    }
+
+    /// Ends the questions that are saved as paused, and says how many there were. This adds to the history. Whoever does
+    /// not get to the end of it has to read that again.
+    fn end_paused(&mut self) -> Result<usize, Failure> {
+        let mut runs = self.runs()?;
+        runs.retain(|run| run.status == Status::Paused);
+        let store = self.store()?;
+        let mut store = lock(&store);
+        if let Some(open) = self.open.as_ref().filter(|_| !runs.is_empty()) {
+            for run in &runs {
+                store.end(run, &open.saved, None).map_err(refused)?;
+            }
+            self.load(&mut store)?;
+        }
+        Ok(runs.len())
+    }
+
+    /// Ends what could still go on.
+    pub(super) fn give_up(&mut self) {
+        let runs = match self.unfinished() {
+            Ok(runs) if runs.is_empty() => return self.note("Nothing is running."),
+            Ok(runs) => runs,
+            Err(failure) => return self.explain(&failure, Place::Conversation),
+        };
+        let paused = runs.iter().filter(|run| run.status == Status::Paused).count();
+        // While there is an unfinished question, that is what somebody means.
+        let ended: Vec<_> = runs.iter().filter(|run| paused == 0 || run.status == Status::Paused).collect();
+        let end = || {
+            let store = self.store()?;
+            let mut store = lock(&store);
+            if let Some(open) = &self.open {
+                self.is_stale = true;
+                for run in &ended {
+                    if run.status == Status::Paused {
+                        // If the store is busy, that still counts.
+                        open.held.stop(run.key);
+                    }
+                    store.end(run, &open.saved, None).map_err(refused)?;
+                }
+            }
+            self.load(&mut store)
+        };
+        let mut end = end;
+        match end() {
+            Ok(()) if paused > 0 => self.note("Ended. The conversation stays, and you can ask something else."),
+            Ok(()) => ended.iter().for_each(|run| self.note(&format!("Dropped: {}", run.prompt))),
+            Err(failure) => self.explain(&failure, Place::Conversation),
+        }
+    }
+
+    /// What is saved about this conversation and waits for somebody.
+    pub(super) fn standing(&mut self) -> Vec<String> {
+        let mut lines: Vec<String> =
+            self.open.iter().map(|open| format!("Conversation {}. Saved on this computer.", open.saved.id)).collect();
+        let runs = self.runs().unwrap_or_default();
+        for run in &runs {
+            let prompt = screen::start(&run.prompt);
+            lines.push(match run.status {
+                Status::Paused => format!("Paused: {prompt} (/resume or /stop)"),
+                _ => format!("Not sent yet: {prompt}"),
+            });
+        }
+        lines
+    }
+
+    pub(super) fn usage(&mut self) {
+        let text = || {
+            self.check()?;
+            let store = self.store()?;
+            let store = lock(&store);
+            let Some(open) = &self.open else { return Ok(None) };
+            let Some(last) = store.latest(&open.saved).map_err(refused)? else { return Ok(None) };
+            let one = store.spent(&open.saved, Some(&last)).map_err(refused)?;
+            let all = store.spent(&open.saved, None).map_err(refused)?;
+            let mut text = format!("Last question: {}", screen::spent(&one));
+            if all.runs > 1 {
+                text += &format!("\nAll {} questions: {}", all.runs, screen::spent(&all));
+            }
+            if let Some([billing, ..]) = self.connection.as_ref().and_then(|one| one.auth).map(Auth::billing) {
+                text += &format!("\n{billing}");
+            }
+            Ok(Some(text))
+        };
+        let mut text = text;
+        match text() {
+            Ok(text) => self.note(&text.unwrap_or_else(|| "Nothing has been asked yet.".into())),
+            Err(failure) => self.explain(&failure, Place::Conversation),
+        }
+    }
+}
+
+fn first_paused(runs: Vec<Run>) -> Option<Run> {
+    runs.into_iter().find(|run| run.status == Status::Paused)
+}
+
+/// Whether a paused question ends as soon as something else is asked. Whatever a person or a crash has paused does not.
+fn gives_way(run: &Run) -> bool {
+    !matches!(run.code.as_deref(), Some("held" | "interrupted"))
+}
+
+/// How to go on with a question that has used up what it may use, by the code of that limit.
+fn more_of(code: Option<&str>) -> Option<&'static str> {
+    Some(match code? {
+        "time" => "Type, for example, /resume 15m to give this question 15 more minutes.",
+        "requests" => "Type, for example, /resume 10 to give this question 10 more requests.",
+        "cost" => "Type, for example, /resume $1 to give this question $1.00 more.",
+        _ => return None,
+    })
+}
+
+/// Why a run waits.
+fn waiting(run: &Run) -> Failure {
+    let code = run.code.clone().unwrap_or_else(|| "held".into());
+    let is_ours = matches!(&*code, "held" | "interrupted");
+    // Whatever stood in the way then, the person has to decide now.
+    Failure::new(Reason::Paused, if is_ours { code } else { "held".into() })
+}

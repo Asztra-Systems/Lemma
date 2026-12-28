@@ -10,6 +10,9 @@ use serde_json::Value;
 
 use super::PATIENCE;
 
+/// What a real server calls a request.
+pub const REQUEST_ID: &str = "req_0123456789abcdef0123456789abcdef";
+
 pub struct Server {
     address: SocketAddr,
     received: Arc<Mutex<Vec<Received>>>,
@@ -117,13 +120,25 @@ impl Reply<'_> {
         self.write(format!("{head}\r\n{body}").as_bytes());
     }
 
+    /// Announces more than there is and hangs up.
+    pub fn cut(&mut self, status: u16, body: &str) {
+        let head = format!("HTTP/1.1 {status} Scripted\r\ncontent-length: {}\r\n\r\n", body.len() + 100);
+        self.write(format!("{head}{body}").as_bytes());
+        self.hang_up();
+    }
+
     pub fn json(&mut self, status: u16, body: &Value) {
         self.full(status, &[("content-type", "application/json")], &body.to_string());
     }
 
     /// Starts a stream of events. [`Reply::end`] completes it.
     pub fn stream(&mut self) {
-        self.write(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-request-id: req_stream\r\n");
+        self.stream_as(REQUEST_ID);
+    }
+
+    /// Starts a stream whose request has this name.
+    pub fn stream_as(&mut self, id: &str) {
+        self.write(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-request-id: {id}\r\n").as_bytes());
         self.write(b"transfer-encoding: chunked\r\n\r\n");
     }
 

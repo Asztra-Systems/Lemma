@@ -5,159 +5,46 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use zeroize::Zeroizing;
 
 use crate::cancel::Cancel;
-use crate::engine::{Call, Failure, Item, Provider, REPORT, Request, Sample};
-use crate::http::{self, Client, Response, Trouble, is_harmless};
-use crate::sse::Decoder;
-use crate::turn::{Bound, Reason};
+use crate::context::NOTE;
+use crate::context::Room;
+use crate::engine::{Call, Cause, Failure, Fate, Item, Naming, Provider, REPORT, Request, Sample, Served, Told, Usage};
+use crate::http::{self, Client, Trouble, is_harmless};
+use crate::price::{Rates, Tariff};
+use crate::provider::{
+    Credential, EFFORTS, Facts, LIST_BYTES, LIST_TIME, Listed, Meaning, REMOVED, Removals, Thoughts, Traits, ask,
+    naming, receive, rejection, tokens, unanswered, with_usage,
+};
+use crate::turn::Reason;
 
-/// Everything that one response may send. Its last event repeats the complete output.
-const RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-const ERROR_BYTES: usize = 64 * 1024;
-const LIST_BYTES: usize = 4 * 1024 * 1024;
-const LIST_TIME: Duration = Duration::from_secs(30);
+pub const FACTS: Facts = Facts {
+    word: "openai",
+    name: "OpenAI",
+    api: "https://api.openai.com/v1",
+    keys: "https://platform.openai.com/settings/organization/api-keys",
+    billing: &["OpenAI API key"],
+    models: &MODELS,
+    // Its list says nothing about what a model can do, so nobody is kept from trying Persist.
+    traits: |model| {
+        let is_known = MODELS.iter().any(|(known, _)| *known == model);
+        let efforts = EFFORTS.iter().filter(|_| is_known).map(|(effort, _)| (*effort).to_owned());
+        let (context, output) = (is_known.then_some(1_050_000), is_known.then_some(128_000));
+        Traits { efforts: efforts.collect(), context, output, tools: true, ..Traits::default() }
+    },
+    tariff,
+    effort: Some("medium"),
+};
 
-/// Authorizes requests.
-pub trait Credential: Send {
-    /// Called before every request. Checks each time that the user still allows it.
-    fn bearer(&mut self, deadline: Option<Instant>, cancel: &Cancel) -> Result<Zeroizing<String>, Failure>;
-
-    /// Called once the server has rejected this bearer. The request is not repeated, whatever this finds out.
-    fn rejected(&mut self, _: &str, failure: Failure, _: Option<Instant>, _: &Cancel) -> Failure {
-        failure
-    }
-}
-
-/// A key that nobody has saved yet.
-impl Credential for Zeroizing<String> {
-    fn bearer(&mut self, _: Option<Instant>, _: &Cancel) -> Result<Zeroizing<String>, Failure> {
-        Ok(self.clone())
-    }
-}
-
-pub struct OpenAi {
-    pub client: Arc<Client>,
-    /// Such as `https://api.openai.com/v1`.
-    pub api: String,
-    pub model: String,
-    pub effort: Option<&'static str>,
-    pub instructions: &'static str,
-    pub credential: Box<dyn Credential>,
-}
-
-impl Provider for OpenAi {
-    fn sample(
-        &mut self,
-        request: &Request<'_>,
-        cancel: &Cancel,
-        text: &mut dyn FnMut(&str),
-    ) -> Result<Sample, Failure> {
-        let body = body(&self.model, self.effort, self.instructions, request.items);
-        let url = format!("{}/responses", self.api);
-        let bearer = self.credential.bearer(request.deadline, cancel)?;
-        let post = http::Request { url: &url, bearer: Some(&bearer), body: Some(("application/json", body)) };
-        let response = self.client.send(post, request.deadline, cancel)?;
-        if response.status == 401 {
-            return Err(self.credential.rejected(&bearer, rejection(response), request.deadline, cancel));
-        }
-        if response.status != 200 {
-            return Err(rejection(response));
-        }
-        let detail = trace(&response);
-        receive(response, text).map_err(|failure| Failure { detail: Some(detail), ..failure })
-    }
-}
-
-fn receive(mut response: Response, text: &mut dyn FnMut(&str)) -> Result<Sample, Failure> {
-    let (mut decoder, mut reply) = (Decoder::default(), Reply::default());
-    let mut total = 0;
-    while let Some(chunk) = response.chunk()? {
-        total += chunk.len();
-        let mut end = None;
-        let taken = decoder.push(&chunk, &mut |event| {
-            if end.is_none() {
-                end = reply.event(event, text).transpose();
-            }
-        });
-        if let Some(end) = end {
-            let sample = end?;
-            response.recycle();
-            return Ok(sample);
-        }
-        if taken.is_err() || total > RESPONSE_BYTES {
-            return Err(Trouble::TooLarge.into());
-        }
-    }
-    Err(Trouble::Broken.into())
-}
-
-/// Names a response for whoever has to look into it.
-fn trace(response: &Response) -> String {
-    let mut trace = format!("HTTP {}", response.status);
-    if let Some(id) = &response.id {
-        trace += &format!(", request {id}");
-    }
-    trace
-}
-
-/// Explains a response that is not a stream. Its body may have any shape.
-fn rejection(response: Response) -> Failure {
-    let (status, wait) = (response.status, response.retry_after);
-    let mut detail = trace(&response);
-    let error: Value =
-        response.bytes(ERROR_BYTES).ok().and_then(|body| serde_json::from_slice(&body).ok()).unwrap_or_default();
-    let code = error_field(&error, "code");
-    if let Some(parameter) = error_field(&error, "param") {
-        detail += &format!(", parameter {parameter}");
-    }
-    if let Some(seconds) = wait {
-        detail += &format!(", retry after {seconds} s");
-    }
-    let pause = matches!(status, 401 | 403 | 429) || code.is_some_and(is_pause);
-    Failure {
-        reason: if pause { Reason::Paused } else { Reason::Failed },
-        code: code.map_or_else(|| format!("http_{status}"), str::to_owned).into(),
-        detail: Some(detail),
-    }
-}
-
-/// What trouble means for anything but a question. That costs nobody anything and can simply be asked again.
-pub fn unanswered(trouble: Trouble) -> Failure {
-    match trouble {
-        Trouble::Late => Failure::new(Reason::Failed, "no_answer"),
-        Trouble::Broken | Trouble::TooLarge => Failure::new(Reason::Failed, "broken_answer"),
-        trouble => trouble.into(),
-    }
-}
-
-impl From<Trouble> for Failure {
-    fn from(trouble: Trouble) -> Self {
-        match trouble {
-            Trouble::Stopped => Self::new(Reason::Stopped, "stopped"),
-            Trouble::Late => Self::new(Reason::Limit(Bound::Time), "time"),
-            Trouble::Unreachable => Self::new(Reason::Failed, "unreachable"),
-            Trouble::Untrusted => Self::new(Reason::Failed, "untrusted"),
-            Trouble::Broken => Self::new(Reason::Interrupted, "connection_lost"),
-            Trouble::TooLarge => Self::new(Reason::Interrupted, "response_too_large"),
-        }
-    }
-}
-
-/// How much a model may think, for requests and for people. Every known model accepts all of these.
-pub const EFFORTS: [(&str, &str); 5] =
-    [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra High"), ("max", "Max")];
-
-/// Known models and their names, beginning with what OpenAI recommends for everyday work and its other current ones.
-pub const MODELS: [(&str, &str); 8] = [
+/// Beginning with what OpenAI recommends for everyday work and its other current ones.
+const MODELS: [(&str, &str); 8] = [
     ("gpt-6.2-sol", "GPT-6.2 Sol"),
     ("gpt-6.3-astra", "GPT-6.3 Astra"),
     ("gpt-6.1-terra", "GPT-6.1 Terra"),
@@ -168,11 +55,160 @@ pub const MODELS: [(&str, &str); 8] = [
     ("gpt-6-sol", "GPT-6 Sol"),
 ];
 
-/// A model that can be chosen.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Listed {
-    pub id: String,
-    pub name: Option<String>,
+/// From https://developers.openai.com/api/docs/pricing for the standard tier. `written` is the price for keeping
+/// something in the cache for half an hour, which happens without anybody asking for it.
+fn tariff(model: &str) -> Option<Tariff> {
+    let (usual, long) = match model {
+        "gpt-6.3-astra" | "gpt-6.2-astra" => ([8_000, 400, 10_000, 40_000], [16_000, 800, 20_000, 60_000]),
+        "gpt-6.2-sol" | "gpt-6.1-sol" => ([2_000, 100, 2_500, 10_000], [4_000, 200, 5_000, 15_000]),
+        "gpt-6.1-terra" => ([1_000, 50, 1_250, 5_000], [2_000, 100, 2_500, 7_500]),
+        "gpt-6-luna" => ([100, 10, 125, 500], [200, 20, 250, 750]),
+        "gpt-6-astra" => ([10_000, 1_000, 12_500, 50_000], [20_000, 2_000, 25_000, 75_000]),
+        "gpt-6-sol" => ([2_000, 200, 2_500, 10_000], [4_000, 400, 5_000, 15_000]),
+        _ => return None,
+    };
+    let rates = |[input, cached, written, output]: [i64; 4]| Rates::new(input, cached, written, output);
+    // Another region has another address, and Lemma only uses the one that has none.
+    Some(Tariff { usual: rates(usual), long: Some((272_000, rates(long))), regional: 100 })
+}
+
+pub struct OpenAi {
+    pub client: Arc<Client>,
+    /// Such as `https://api.openai.com/v1`.
+    pub api: String,
+    pub model: String,
+    pub effort: Option<&'static str>,
+    pub instructions: &'static str,
+    /// Missing if a plan pays.
+    pub tariff: Option<Tariff>,
+    pub credential: Box<dyn Credential>,
+    /// Somebody wants to know what becomes of the model's thoughts.
+    pub measures: bool,
+}
+
+impl Provider for OpenAi {
+    fn sample(
+        &mut self,
+        request: &Request<'_>,
+        cancel: &Cancel,
+        text: &mut dyn FnMut(&str),
+    ) -> Result<Sample, Failure> {
+        let mut thoughts = self.measures.then(|| Box::new(sent(request.items)));
+        let reply = self.exchange(request, cancel, text, thoughts.as_deref_mut());
+        match reply {
+            Ok(sample) => Ok(Sample { thoughts, ..sample }),
+            // What has not left has taken nothing along.
+            Err(failure) if failure.fate == Fate::Unsent => Err(failure),
+            Err(failure) => Err(Failure { thoughts, ..failure }),
+        }
+    }
+
+    fn measure(&mut self) {
+        self.measures = true;
+    }
+
+    fn room(&self) -> Room {
+        (FACTS.traits)(&self.model).room(self.instructions)
+    }
+
+    fn tariff(&self) -> Option<Tariff> {
+        self.tariff
+    }
+}
+
+impl OpenAi {
+    fn exchange(
+        &mut self,
+        request: &Request<'_>,
+        cancel: &Cancel,
+        text: &mut dyn FnMut(&str),
+        thoughts: Option<&mut Thoughts>,
+    ) -> Result<Sample, Failure> {
+        let body = body(&self.model, self.effort, self.instructions, request);
+        let url = format!("{}/responses", self.api);
+        let unsent = |failure| Failure { fate: Fate::Unsent, ..failure };
+        let bearer = self.credential.bearer(request.deadline, cancel).map_err(unsent)?;
+        let body = Some(("application/json", body));
+        let post = http::Request { url: &url, bearer: Some(&bearer), headers: &[], body };
+        let response = ask(&self.client, post, request.deadline, cancel)?;
+        if response.status == 401 {
+            let failure = self.credential.rejected(&bearer, rejection(response, explain), request.deadline, cancel);
+            return Err(Failure { fate: Fate::Rejected, ..failure });
+        }
+        if response.status != 200 {
+            return Err(rejection(response, explain));
+        }
+        let mut reply = Reply { thoughts, ..Reply::default() };
+        let result = receive(response, COMPLETED, text, &mut |event, text| reply.event(event, text));
+        with_usage(result, reply.has_odd_usage)
+    }
+}
+
+/// The thoughts that a request contains. This looks at what is there and copies nothing of it.
+fn sent(items: &[Item]) -> Thoughts {
+    let blocks = items.iter().filter_map(|item| if let Item::Model(blocks) = item { Some(blocks) } else { None });
+    let (mut thoughts, all) = (Thoughts::default(), blocks.flatten().filter_map(|block| sealed(block)));
+    for sealed in all {
+        thoughts.sent += 1;
+        thoughts.sealed += u32::from(sealed > 0);
+        thoughts.sealed_bytes += sealed;
+    }
+    thoughts
+}
+
+/// How long the sealed part of a thought is, if this is one. Nothing if it has none.
+fn sealed(item: &RawValue) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Thought<'a> {
+        #[serde(borrow, default, rename = "type")]
+        kind: Option<&'a RawValue>,
+        #[serde(borrow, default)]
+        encrypted_content: Option<&'a RawValue>,
+    }
+    let Thought { kind, encrypted_content } = serde_json::from_str(item.get()).ok()?;
+    let is_thought = kind?.get() == "\"reasoning\"";
+    // The marks around it do not count.
+    let text = encrypted_content.map(RawValue::get).filter(|text| text.starts_with('"'));
+    is_thought.then(|| text.map_or(0, |text| text.len() as u64 - 2))
+}
+
+/// What the provider says about thoughts that it has left out. The reasons are only counted, and those that have another
+/// name than Lemma knows count together.
+fn removals(report: Option<&Value>) -> Removals {
+    let records = match report {
+        None | Some(Value::Null) => return Removals::Unavailable,
+        Some(Value::Array(records)) => records,
+        Some(_) => return Removals::Malformed,
+    };
+    let mut counts = [0; REMOVED.len()];
+    for record in records {
+        let (Some(kind), Some(action)) = (record["type"].as_str(), record["action"].as_str()) else {
+            return Removals::Malformed;
+        };
+        if (kind, action) == ("reasoning", "removed") {
+            let known = REMOVED.iter().position(|reason| record["reason"] == *reason);
+            counts[known.unwrap_or(REMOVED.len() - 1)] += 1;
+        }
+    }
+    Removals::Known(counts)
+}
+
+/// What an error means that came instead of a stream.
+fn explain(status: u16, error: &Value) -> Meaning {
+    let code = error_field(error, "code");
+    Meaning {
+        pauses: matches!(status, 401 | 403 | 429) || code.is_some_and(is_pause),
+        is_refusal: matches!(
+            code,
+            Some("subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable")
+        ),
+        code: match code {
+            // Without any code this can be a key that may do nothing else. With an unknown one it can be anything.
+            Some(code) if status == 403 => meant(code).unwrap_or("forbidden").into(),
+            code => code.and_then(meant).map_or_else(|| format!("http_{status}").into(), Cow::Borrowed),
+        },
+        told: told(error, None),
+    }
 }
 
 /// Asks which models a plan or key can use, in the server's order. This runs no model.
@@ -203,18 +239,18 @@ pub fn list_models(
     let mut is_first = true;
     let response = loop {
         let bearer = credential.bearer(None, cancel)?;
-        let get = http::Request { url: &url, bearer: Some(&bearer), body: None };
+        let get = http::Request { url: &url, bearer: Some(&bearer), headers: &[], body: None };
         let response = client.send(get, Some(Instant::now() + LIST_TIME), cancel).map_err(unanswered)?;
         match response.status {
             200 => break response,
             401 => {
-                let failure = credential.rejected(&bearer, rejection(response), None, cancel);
+                let failure = credential.rejected(&bearer, rejection(response, explain), None, cancel);
                 // Unlike a question, this may be asked twice.
                 if failure.code != "sign_in_renewed" || !std::mem::take(&mut is_first) {
                     return Err(failure);
                 }
             }
-            _ => return Err(rejection(response)),
+            _ => return Err(rejection(response, explain)),
         }
     };
     let list = response.bytes(LIST_BYTES).map_err(unanswered)?;
@@ -223,14 +259,14 @@ pub fn list_models(
         List::Plan { models } => models
             .into_iter()
             .filter(|model| model.visibility.as_deref() == Some("list"))
-            .map(|model| Listed { id: model.slug, name: model.display_name })
+            .map(|model| Listed { id: model.slug, name: model.display_name, traits: None })
             .collect(),
-        List::Key { data } => data.into_iter().map(|model| Listed { id: model.id, name: None }).collect(),
+        List::Key { data } => data.into_iter().map(|model| Listed { id: model.id, name: None, traits: None }).collect(),
     };
     Ok(listed.into_iter().filter(|model| is_harmless(&model.id)).collect())
 }
 
-fn body(model: &str, effort: Option<&str>, instructions: &str, items: &[Item]) -> Vec<u8> {
+fn body(model: &str, effort: Option<&str>, instructions: &str, request: &Request<'_>) -> Vec<u8> {
     #[derive(Serialize)]
     struct Body<'a> {
         model: &'a str,
@@ -239,13 +275,26 @@ fn body(model: &str, effort: Option<&str>, instructions: &str, items: &[Item]) -
         stream: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning: Option<Reasoning<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_output_tokens: Option<u64>,
+        /// Without it a project can have chosen another tier for everything, at another price.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        service_tier: Option<&'a str>,
+        /// The tools stay where they are, so everything that was read before can be found again.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_choice: Option<&'a str>,
     }
     #[derive(Serialize)]
     struct Reasoning<'a> {
         effort: &'a str,
     }
     let reasoning = effort.map(|effort| Reasoning { effort });
-    let body = Body { model, input: Input { instructions, items }, store: false, stream: true, reasoning };
+    let (max_output_tokens, service_tier) = (request.output, request.output.map(|_| "default"));
+    let input = Input { instructions, items: request.items };
+    let has_tools = || request.items.iter().any(|item| matches!(item, Item::Offer(_)));
+    let tool_choice = (request.only_words && has_tools()).then_some("none");
+    let (store, stream) = (false, true);
+    let body = Body { model, input, store, stream, reasoning, max_output_tokens, service_tier, tool_choice };
     serde_json::to_vec(&body).expect("plain data")
 }
 
@@ -292,7 +341,7 @@ impl Serialize for Input<'_> {
                         input.serialize_element(item)?;
                     }
                 }
-                Item::Result { call, output } => {
+                Item::Result { call, output, .. } => {
                     input.serialize_element(&Entry::FunctionCallOutput { call_id: call, output })?;
                 }
             }
@@ -303,11 +352,15 @@ impl Serialize for Input<'_> {
 
 /// One response while it arrives.
 #[derive(Default)]
-struct Reply {
+struct Reply<'a> {
     /// Finished output items by their place in the output, exactly as they came.
     items: BTreeMap<usize, Box<RawValue>>,
     /// The items whose text is on display.
     shown: Vec<usize>,
+    /// Missing if nobody wants to know.
+    thoughts: Option<&'a mut Thoughts>,
+    /// Like [`Course::has_odd_usage`].
+    has_odd_usage: bool,
 }
 
 #[derive(Deserialize)]
@@ -333,7 +386,7 @@ struct Part {
     refusal: Option<String>,
 }
 
-impl Reply {
+impl Reply<'_> {
     /// Takes one event and returns the complete response with the last one.
     fn event(&mut self, data: &[u8], text: &mut dyn FnMut(&str)) -> Result<Option<Sample>, Failure> {
         #[derive(Deserialize)]
@@ -358,6 +411,12 @@ impl Reply {
         #[derive(Deserialize)]
         struct Whole {
             output: Option<Vec<Box<RawValue>>>,
+            usage: Option<Value>,
+            model: Option<String>,
+            service_tier: Option<String>,
+            reasoning: Option<Value>,
+            /// Whatever is wrong with this is no reason to give up an answer.
+            input_transformations: Option<Box<RawValue>>,
         }
         if data == b"[DONE]" {
             return Ok(None);
@@ -372,32 +431,76 @@ impl Reply {
                 let Done { output_index, item } = parse(data)?;
                 self.keep(output_index, item, text)?;
             }
-            "response.completed" => {
-                let Completed { response } = parse(data)?;
-                for (index, item) in response.output.into_iter().flatten().enumerate() {
-                    if !self.items.contains_key(&index) {
-                        self.keep(index, item, text)?;
-                    }
+            COMPLETED => {
+                // Nobody can read it, but the provider has said that this is all.
+                let Completed { response } = parse(data).map_err(|failure| Failure { fate: Fate::Ended, ..failure })?;
+                // Only the end of a response says what it has cost. Numbers before that would count some of it twice.
+                let served = served(response.service_tier.as_deref());
+                self.has_odd_usage = is_odd(response.usage.as_ref());
+                let usage = response.usage.as_ref().and_then(usage).map(|usage| Usage { served, ..usage });
+                let report = || match response.input_transformations.map(|report| serde_json::from_str(report.get())) {
+                    None => Removals::Unavailable,
+                    Some(report) => report.map_or(Removals::Malformed, |report| removals(Some(&report))),
+                };
+                self.hear(report, response.reasoning.as_ref());
+                let effort = response.reasoning.and_then(|how| how["effort"].as_str().map(str::to_owned));
+                let mut rest = response.output.into_iter().flatten().enumerate();
+                let kept = rest.try_for_each(|(index, item)| match self.items.contains_key(&index) {
+                    true => Ok(()),
+                    false => self.keep(index, item, text),
+                });
+                if let Some(thoughts) = &mut self.thoughts {
+                    thoughts.returned = Some(self.items.values().filter(|item| sealed(item).is_some()).count() as u32);
                 }
-                return self.finish().map(Some);
+                return match kept.and_then(|()| self.finish()) {
+                    Ok(sample) => Ok(Some(Sample { usage, model: response.model, effort, ..sample })),
+                    Err(failure) => Err(Failure { fate: Fate::Ended, usage: usage.map(Box::new), ..failure }),
+                };
             }
             "response.incomplete" => {
                 let event: Value = parse(data)?;
-                let reason = event.pointer("/response/incomplete_details/reason").and_then(Value::as_str);
-                let code = reason.filter(|reason| is_harmless(reason)).unwrap_or("unknown");
-                return Err(Failure::new(Reason::Incomplete, code.to_owned()));
+                self.hear_event(&event);
+                let details = event.pointer("/response/incomplete_details").unwrap_or_default();
+                let known = |name: &str| INCOMPLETE.into_iter().find(|known| *known == name);
+                let code = details["reason"].as_str().and_then(known).unwrap_or("unknown");
+                let is_broken = !details.is_null() && !details.is_object();
+                let naming = naming(details.get("reason"), |name| known(name).is_some());
+                let naming = if is_broken { Naming::Malformed } else { naming };
+                let (name, kind, parameter, cause) = (Some("response.incomplete"), None, None, None);
+                let told = Told { event: name, code: naming, kind, parameter, cause };
+                let failure = Failure::new(Reason::Incomplete, code);
+                return Err(ended(&event, Failure { told: Some(Box::new(told)), ..failure }));
             }
             "response.failed" | "error" => {
+                let name = if kind == "error" { "error" } else { "response.failed" };
                 let event: Value = parse(data)?;
-                let code = error_field(&event, "code").unwrap_or("unknown");
-                return Err(Failure::new(
-                    if is_pause(code) { Reason::Paused } else { Reason::Failed },
-                    code.to_owned(),
-                ));
+                self.hear_event(&event);
+                let code = error_field(&event, "code").unwrap_or_default();
+                let reason = if is_pause(code) { Reason::Paused } else { Reason::Failed };
+                let failure = Failure::new(reason, meant(code).unwrap_or("unknown"));
+                return Err(ended(&event, Failure { told: Some(Box::new(told(&event, Some(name)))), ..failure }));
             }
             _ => {}
         }
         Ok(None)
+    }
+
+    fn hear_event(&mut self, event: &Value) {
+        let response = &event["response"];
+        self.has_odd_usage = is_odd(response.get("usage"));
+        self.hear(|| removals(response.get("input_transformations")), response.get("reasoning"));
+    }
+
+    /// Takes down what became of earlier thoughts, if anybody wants to know.
+    fn hear(&mut self, removals: impl FnOnce() -> Removals, how: Option<&Value>) {
+        if let Some(thoughts) = &mut self.thoughts {
+            thoughts.removals = removals();
+            thoughts.context = match how.and_then(|how| how["context"].as_str()) {
+                Some("all_turns") => Some("all_turns"),
+                Some("current_turn") => Some("current_turn"),
+                other => other.map(|_| "other"),
+            };
+        }
     }
 
     fn show(&mut self, index: usize, piece: &str, text: &mut dyn FnMut(&str)) {
@@ -446,8 +549,11 @@ impl Reply {
                 Output::Other => {}
             }
         }
-        // Whoever asks for a check is not done, so unmarked text next to that is a remark. A report asks for nothing.
-        let text = if !answer.is_empty() || calls.iter().any(|call: &Call| call.name != REPORT.name) {
+        // Whoever asks for a check is not done, so unmarked text next to that is a remark. Neither a report nor a note
+        // asks for anything.
+        let asks = |call: &Call| ![REPORT.name, NOTE.name].contains(&&*call.name);
+        let said = answer.len() + unmarked.len() + remarks.len();
+        let text = if !answer.is_empty() || calls.iter().any(asks) {
             answer
         } else if !unmarked.is_empty() || !calls.is_empty() {
             unmarked
@@ -457,8 +563,52 @@ impl Reply {
         if text.is_empty() && calls.is_empty() && !refused {
             return Err(Failure::new(Reason::Incomplete, "empty_response"));
         }
-        Ok(Sample { text, refused, calls, replay: std::mem::take(&mut self.items).into_values().collect() })
+        let replay = std::mem::take(&mut self.items).into_values().collect();
+        let remarks = said - text.len();
+        Ok(Sample { text, refused, remarks, calls, replay, ..Sample::default() })
     }
+}
+
+/// A response that did not become an answer, with what it has cost all the same.
+fn ended(event: &Value, failure: Failure) -> Failure {
+    let served = served(event.pointer("/response/service_tier").and_then(Value::as_str));
+    let usage = event.pointer("/response/usage").and_then(usage).map(|usage| Box::new(Usage { served, ..usage }));
+    Failure { fate: Fate::Ended, usage, ..failure }
+}
+
+/// Every tier has prices of its own, and a project can have chosen one for everything.
+fn served(tier: Option<&str>) -> Served {
+    if matches!(tier, None | Some("default")) { Served::Usual } else { Served::Otherwise }
+}
+
+/// Whether there is something in the usage, or in its place, that makes no sense.
+fn is_odd(value: Option<&Value>) -> bool {
+    let Some(value) = value.filter(|value| !value.is_null()) else { return false };
+    let is_given = |path: &str| value.pointer(path).is_some_and(|count| !count.is_null());
+    let details = [
+        "/input_tokens_details/cached_tokens",
+        "/input_tokens_details/cache_write_tokens",
+        "/output_tokens_details/reasoning_tokens",
+    ];
+    let is_something_else =
+        |path: &str| value.pointer(path).is_some_and(|details| !details.is_null() && !details.is_object());
+    match usage(value) {
+        Some(Usage { cached, written, reasoning, .. }) => {
+            details.into_iter().zip([cached, written, reasoning]).any(|(path, count)| is_given(path) && count.is_none())
+                || ["/input_tokens_details", "/output_tokens_details"].into_iter().any(is_something_else)
+        }
+        None => !value.is_object() || ["/input_tokens", "/output_tokens"].into_iter().chain(details).any(is_given),
+    }
+}
+
+/// Reads what a response has used. If anything about it is odd, it counts as unknown and never as nothing.
+fn usage(value: &Value) -> Option<Usage> {
+    let count = |path: &str| value.pointer(path).and_then(tokens);
+    let (input, output) = (count("/input_tokens")?, count("/output_tokens")?);
+    let cached = count("/input_tokens_details/cached_tokens").filter(|cached| *cached <= input);
+    let written = count("/input_tokens_details/cache_write_tokens").filter(|written| *written <= input);
+    let reasoning = count("/output_tokens_details/reasoning_tokens").filter(|reasoning| *reasoning <= output);
+    Some(Usage { input, cached, written, output, reasoning, served: Served::Usual })
 }
 
 fn words(content: &[Part]) -> String {
@@ -473,14 +623,172 @@ fn unreadable(_: serde_json::Error) -> Failure {
     Failure::new(Reason::Interrupted, "unreadable_response")
 }
 
-/// A field of an error, wherever this kind of message keeps it. The error's own text is never used: it can quote what
-/// the user wrote or part of their key.
+/// A field of an error, wherever this kind of message keeps it. Nobody knows what a server puts there: it can quote what
+/// the user wrote or part of their key. So this is only for comparisons, and nothing of it is ever shown.
 pub(crate) fn error_field<'a>(error: &'a Value, name: &str) -> Option<&'a str> {
-    let place = ["/response/error/", "/error/", "/"].iter().find_map(|place| error.pointer(&format!("{place}{name}")));
-    place?.as_str().filter(|value| is_harmless(value))
+    error_value(error, name)?.as_str()
 }
 
-/// Whether the user can go on once their plan, account or key allows it again.
+/// The same, whatever it is.
+fn error_value<'a>(error: &'a Value, name: &str) -> Option<&'a Value> {
+    ["/response/error/", "/error/", "/"].iter().find_map(|place| error.pointer(&format!("{place}{name}")))
+}
+
+/// What an error says about itself, without anything that is only the server's.
+fn told(error: &Value, event: Option<&'static str>) -> Told {
+    let is_odd = |place: &str| error.pointer(place).is_some_and(|error| !error.is_null() && !error.is_object());
+    let code = match error_value(error, "code") {
+        None if !error.is_object() || is_odd("/response/error") || is_odd("/error") => Naming::Malformed,
+        code => naming(code, |code| known(code).is_some()),
+    };
+    let kind = error_field(error, "type").and_then(|kind| TYPES.into_iter().find(|known| *known == kind));
+    let parameter = error_field(error, "param").filter(|name| is_field(name)).map(str::to_owned);
+    let cause = cause(error, code, kind, parameter.as_deref());
+    Told { event, code, kind, parameter, cause }
+}
+
+/// What an error is about if its code does not say so. OpenAI documents that `invalid_prompt` can be a policy or a mistake,
+/// and that only the message tells which. It does not document the words. These are the ones that users have reported.
+fn cause(error: &Value, code: Naming, kind: Option<&str>, parameter: Option<&str>) -> Option<Cause> {
+    let is_prompt = error_field(error, "code") == Some("invalid_prompt");
+    let is_general = matches!(error_field(error, "code"), Some("invalid_type" | "invalid_value" | "unsupported_value"));
+    let speaks_for_itself =
+        !is_prompt && (code == Naming::Known || error_field(error, "code").and_then(meant).is_some());
+    if speaks_for_itself && !is_general {
+        return None;
+    }
+    let message = error_field(error, "message").unwrap_or_default().to_ascii_lowercase();
+    let says = |words: &str| message.contains(words);
+    let is_policy = says("polic");
+    if says("usage polic") || says("flagged") || is_policy && says("violat") {
+        return Some(Cause::Policy);
+    }
+    if speaks_for_itself {
+        return None;
+    }
+    // The whole input, or a whole item of it, can be named for what it says.
+    let is_field = |name: &str| !name.starts_with("input") || name.contains('.');
+    let is_mistake = parameter.is_some_and(is_field) && !is_policy && !says("violat");
+    // Without a type that Lemma knows it could be this kind of error, as soon as it says anything about the request.
+    let is_new = error_field(error, "type").is_some_and(|kind| !["error", "response.failed"].contains(&kind));
+    let says_something = is_new || is_policy || says("violat") || error_field(error, "param").is_some();
+    let could_be_invalid = is_prompt || kind.map_or(says_something, |kind| kind == "invalid_request_error");
+    could_be_invalid.then_some(if is_mistake { Cause::Input } else { Cause::Unknown })
+}
+
+/// The event that makes a response complete.
+const COMPLETED: &str = "response.completed";
+
+/// Why a response can end without being complete.
+const INCOMPLETE: [&str; 5] =
+    ["max_output_tokens", "max_messages", "content_filter", "steered", "reasoning_deadline_exceeded"];
+
+/// The kinds of errors that OpenAI documents.
+const TYPES: [&str; 4] = ["invalid_request_error", "rate_limit_error", "server_error", "service_unavailable_error"];
+
+/// The codes that OpenAI documents or uses in its own clients, or that Lemma can explain. Failures with any other code are
+/// named after their status, and `forbidden` is a 403 with a code that means nothing to Lemma. That a code is in here only
+/// gives it a name. What Lemma does about it is decided elsewhere.
+const CODES: [&str; 44] = [
+    "api_key_spend_limit_exceeded",
+    "array_above_max_length",
+    "bio_policy",
+    "chatpass_v2_invalid_authorization_context",
+    "chatpass_v2_scope_not_authorized",
+    "content_policy_violation",
+    "context_length_exceeded",
+    "credit_balance_exhausted",
+    "cyber_policy",
+    "data_residency_mismatch",
+    "inference_hook_denied",
+    "insufficient_permissions",
+    "insufficient_quota",
+    "invalid_api_key",
+    "invalid_encrypted_content",
+    "invalid_json_schema",
+    "invalid_prompt",
+    "invalid_type",
+    "invalid_value",
+    "misalignment_policy_violation",
+    "missing_required_parameter",
+    "missing_scope",
+    "model_not_found",
+    "organization_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+    "policy_capacity_unavailable",
+    "project_spend_limit_exceeded",
+    "rate_limit_exceeded",
+    "request_timeout",
+    "server_error",
+    "server_is_overloaded",
+    "slow_down",
+    "string_above_max_length",
+    "subscription_sharing_invalid_user",
+    "subscription_sharing_route_not_supported",
+    "subscription_sharing_unsupported_capability",
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_usage_unavailable",
+    "subscription_sharing_user_not_eligible",
+    "subscription_sharing_user_unavailable",
+    "unknown_parameter",
+    "unsupported_country_region_territory",
+    "unsupported_parameter",
+    "unsupported_value",
+];
+
+/// Lemma's own copy of a code, if it knows it.
+fn known(code: &str) -> Option<&'static str> {
+    CODES.into_iter().find(|known| *known == code)
+}
+
+/// What a code stands for. A policy can be new, but whoever names one does not want to work on this.
+fn meant(code: &str) -> Option<&'static str> {
+    known(code).or_else(|| code.contains("policy").then_some("content_policy_violation"))
+}
+
+/// Whether this is the name of a field in Lemma's requests, such as `input[1].tools`. That includes what is in the items of
+/// a model, because those go back with every request.
+fn is_field(name: &str) -> bool {
+    const FIELDS: [&str; 28] = [
+        "annotations",
+        "arguments",
+        "call_id",
+        "content",
+        "description",
+        "effort",
+        "encrypted_content",
+        "id",
+        "input",
+        "logprobs",
+        "max_output_tokens",
+        "model",
+        "name",
+        "output",
+        "parameters",
+        "phase",
+        "reasoning",
+        "role",
+        "service_tier",
+        "status",
+        "store",
+        "stream",
+        "strict",
+        "summary",
+        "text",
+        "tool_choice",
+        "tools",
+        "type",
+    ];
+    let is_part = |part: &str| {
+        let (field, index) = part.split_once('[').unwrap_or((part, "0]"));
+        let index = index.strip_suffix(']').unwrap_or_default();
+        FIELDS.contains(&field) && (1..=4).contains(&index.len()) && index.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    name.len() <= 100 && name.split('.').all(is_part)
+}
+
+/// Whether the user can go on once their plan, account or key allows it again. A code that Lemma has never heard of can
+/// still belong to a family that says so.
 fn is_pause(code: &str) -> bool {
     match code {
         "subscription_sharing_unsupported_capability" | "subscription_sharing_route_not_supported" => false,
@@ -505,6 +813,111 @@ mod tests {
         RawValue::from_string(json.to_owned()).unwrap()
     }
 
+    fn request(items: &[Item]) -> Request<'_> {
+        Request { items, deadline: None, output: None, only_words: false }
+    }
+
+    /// The words are the ones that users have reported. Nothing but the verdict is left of them.
+    #[test]
+    fn a_policy_is_told_from_a_mistake_only_if_something_says_so() {
+        const FLAGGED: &str =
+            "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again.";
+        const WRONG: &str = "Invalid value: 'SECRET'. Supported values are: 'a' and 'b'.";
+        let (prompt, new) = (json!("invalid_prompt"), json!("a_new_one"));
+        let (policy, input, unknown) = (Some(Cause::Policy), Some(Cause::Input), Some(Cause::Unknown));
+        for (code, message, parameter, expected) in [
+            (&prompt, json!(FLAGGED), json!(null), policy),
+            (&prompt, json!(FLAGGED.to_uppercase()), json!("input"), policy),
+            (&prompt, json!("This content may violate our Usage Policies."), json!("input[2].content"), policy),
+            (&prompt, json!(WRONG), json!("input[2].content"), input),
+            (&prompt, json!(WRONG), json!("reasoning.effort"), input),
+            // It names something, but what it has against that can still be what it says.
+            (&prompt, json!(WRONG), json!("input"), unknown),
+            (&prompt, json!(WRONG), json!("input[2]"), unknown),
+            (&prompt, json!("This violates something."), json!("input[2].content"), unknown),
+            (&prompt, json!("This prompt was rejected."), json!(null), unknown),
+            // A field with another name says nothing, and neither does what is not even text.
+            (&prompt, json!(WRONG), json!("input[2].SECRET"), unknown),
+            (&prompt, json!(null), json!(null), unknown),
+            (&prompt, json!(["flagged", "policy"]), json!(["input[2].content"]), unknown),
+            (&prompt, json!(""), json!(""), unknown),
+            // Without a code that Lemma knows, the same is worth knowing.
+            (&new, json!(FLAGGED), json!(null), policy),
+            (&json!(null), json!(FLAGGED), json!(null), policy),
+            (&json!(7), json!(FLAGGED), json!(null), policy),
+            (&new, json!(WRONG), json!("input[2].content"), input),
+            (&new, json!(WRONG), json!(null), unknown),
+            // This is how a client of OpenAI itself words a policy that came without a code.
+            (
+                &json!(null),
+                json!("This request has been flagged for possible cybersecurity risk."),
+                json!(null),
+                policy,
+            ),
+            // A code that only says what kind of mistake it is can stand for a policy as well.
+            (&json!("invalid_value"), json!(FLAGGED), json!("input[2].content"), policy),
+            (&json!("invalid_value"), json!(WRONG), json!("input[2].content"), None),
+            // Every other code speaks for itself.
+            (&json!("invalid_encrypted_content"), json!(FLAGGED), json!(null), None),
+            (&json!("cyber_policy"), json!(FLAGGED), json!(null), None),
+            (&json!("a_new_policy"), json!(FLAGGED), json!(null), None),
+            (&json!("server_error"), json!(FLAGGED), json!(null), None),
+        ] {
+            let error = json!({"type": "invalid_request_error", "code": code, "message": message, "param": parameter});
+            for whole in [
+                json!({"error": error}),
+                json!({"type": "error", "error": error}),
+                json!({"type": "response.failed", "response": {"error": error}}),
+            ] {
+                let told = told(&whole, None);
+                assert_eq!(told.cause, expected, "{whole}");
+                assert!(!format!("{told:?}").contains("SECRET"), "{told:?}");
+            }
+        }
+        // The form without an object of its own has no type, and neither does a server that has failed.
+        let flat =
+            |code: &str, message: &str| told(&json!({"type": "error", "code": code, "message": message}), None).cause;
+        assert_eq!((flat("invalid_prompt", FLAGGED), flat("invalid_prompt", "")), (policy, unknown));
+        assert_eq!((flat("a_new_one", FLAGGED), flat("a_new_one", "")), (policy, None));
+        for nothing in
+            [json!(null), json!("flagged by a policy"), json!({}), json!({"error": null}), json!({"error": "x"})]
+        {
+            assert_eq!(told(&nothing, None).cause, None, "{nothing}");
+        }
+    }
+
+    #[test]
+    fn only_what_lemma_knows_is_named() {
+        assert_eq!(known("insufficient_quota"), Some("insufficient_quota"));
+        for code in ["", "Insufficient_quota", "insufficient_quota ", "subscription_sharing_new", "secret"] {
+            assert_eq!(known(code), None, "{code}");
+        }
+        let own =
+            ["model", "tool_choice", "reasoning.effort", "input[1].tools[20].name", "input[1234]", "service_tier"];
+        // The items of the model go back as they are, so an error can also be about what is in those.
+        let of_the_model =
+            ["input[8].encrypted_content", "input[9].phase", "input[9].content[0].annotations", "input[9].id"];
+        for name in own.into_iter().chain(of_the_model) {
+            assert!(is_field(name), "{name}");
+        }
+        let others = [
+            "",
+            "secret",
+            "model.",
+            "model.secret",
+            "input[]",
+            "input[12345]",
+            "input[1]x",
+            "input[a]",
+            "[1]",
+            "input]",
+        ];
+        let long = ["input[1234]"; 10].join(".");
+        for name in others.into_iter().chain([&*long]) {
+            assert!(!is_field(name), "{name}");
+        }
+    }
+
     #[test]
     fn a_request_contains_the_whole_history_in_order() {
         // An unusual layout, to show that the item goes back exactly as it came.
@@ -514,10 +927,10 @@ mod tests {
             Item::Offer(tool),
             Item::User("prove \"it\"".into()),
             Item::Model(vec![raw(reasoning), raw(r#"{"type":"function_call","call_id":"c1"}"#)]),
-            Item::Result { call: "c1".into(), output: "accepted".into() },
+            Item::Result { call: "c1".into(), output: "accepted".into(), failed: false },
             Item::Guidance("note".into()),
         ];
-        let body = body("gpt-x", Some("high"), "be brief", &items);
+        let body = body("gpt-x", Some("high"), "be brief", &request(&items));
         assert!(String::from_utf8(body.clone()).unwrap().contains(reasoning));
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
@@ -543,8 +956,24 @@ mod tests {
     }
 
     #[test]
+    fn a_request_for_words_only_leaves_everything_else_as_it_was() {
+        let tool = Tool { name: "note", about: "Notes.", schema: r#"{"type":"object","properties":{}}"# };
+        let items = [Item::User("prove it".into()), Item::Offer(tool), Item::Guidance("go on".into())];
+        let send = |items: &[Item], only_words| {
+            let request = Request { only_words, ..request(items) };
+            String::from_utf8(body("gpt-x", Some("high"), "", &request)).unwrap()
+        };
+        let (free, bound) = (send(&items, false), send(&items, true));
+        assert!(!free.contains("tool_choice"));
+        // It comes last, and the tools stay. What was read before can be found again.
+        assert_eq!(bound, format!(r#"{},"tool_choice":"none"}}"#, free.strip_suffix('}').unwrap()));
+        // Without any tools there is nothing to choose from.
+        assert_eq!(send(&items[..1], true), send(&items[..1], false));
+    }
+
+    #[test]
     fn effort_is_left_to_the_model_unless_chosen() {
-        let body = body("gpt-x", None, "", &[]);
+        let body = body("gpt-x", None, "", &request(&[]));
         assert!(serde_json::from_slice::<Value>(&body).unwrap().get("reasoning").is_none());
     }
 
@@ -628,14 +1057,18 @@ mod tests {
             let (end, shown) = play(&events);
             let sample = end.unwrap().unwrap();
             assert_eq!((sample.text.as_str(), shown.as_str()), ("", "Let me check."));
+            assert_eq!(sample.remarks, "Let me check.".len());
             assert_eq!(sample.calls, [Call { id: "c1".into(), name: "check".into(), arguments: "{}".into() }]);
         }
         let events = [delta(0, "Let me check."), done(0, &remark), delta(1, "Yes."), done(1, &answer), completed(&[])];
         let (end, shown) = play(&events);
-        assert_eq!((end.unwrap().unwrap().text.as_str(), shown.as_str()), ("Yes.", "Let me check.\n\nYes."));
+        let sample = end.unwrap().unwrap();
+        assert_eq!((sample.text.as_str(), shown.as_str()), ("Yes.", "Let me check.\n\nYes."));
+        assert_eq!(sample.remarks, "Let me check.".len());
         // Commentary is all there is, so it is the answer.
         let (end, _) = play(&[done(0, &remark), completed(&[])]);
-        assert_eq!(end.unwrap().unwrap().text, "Let me check.");
+        let sample = end.unwrap().unwrap();
+        assert_eq!((sample.text.as_str(), sample.remarks), ("Let me check.", 0));
         // A final answer may come together with a call, such as a report.
         let (end, _) = play(&[done(0, &call("{}")), done(1, &answer), completed(&[])]);
         assert_eq!(end.unwrap().unwrap().text, "Yes.");
@@ -708,6 +1141,26 @@ mod tests {
     }
 
     #[test]
+    fn a_response_says_at_which_prices_it_was_served() {
+        let usage = json!({"input_tokens": 10, "output_tokens": 2});
+        for (tier, how) in [
+            (json!(null), Served::Usual),
+            (json!("default"), Served::Usual),
+            (json!("priority"), Served::Otherwise),
+            (json!("flex"), Served::Otherwise),
+        ] {
+            let said = done(0, &message(json!(null), "Hi."));
+            let whole = json!({"output": [], "usage": usage, "service_tier": tier});
+            let (end, _) = play(&[said, json!({"type": "response.completed", "response": whole})]);
+            assert_eq!(end.unwrap().unwrap().usage.unwrap().served, how, "{tier}");
+            let broken =
+                json!({"status": "failed", "error": {"code": "server_error"}, "usage": usage, "service_tier": tier});
+            let (end, _) = play(&[json!({"type": "response.failed", "response": broken})]);
+            assert_eq!(end.unwrap().unwrap_err().usage.unwrap().served, how, "{tier}");
+        }
+    }
+
+    #[test]
     fn an_incomplete_response_says_why() {
         let incomplete = |details: Value| {
             let response = json!({"status": "incomplete", "incomplete_details": details});
@@ -752,5 +1205,11 @@ mod tests {
         let call = json!({"type": "function_call", "name": "check", "arguments": "{}"});
         let (end, _) = play(&[done(0, &call), completed(&[])]);
         assert_eq!(failure(end), (Reason::Interrupted, "unreadable_response".into()));
+        // If it comes with the end, the provider has finished all the same, and has said what that has cost.
+        let mut last = completed(&[call]);
+        last["response"]["usage"] = json!({"input_tokens": 7, "output_tokens": 2});
+        let failure = play(&[last]).0.unwrap().unwrap_err();
+        assert_eq!((&*failure.code, failure.fate), ("unreadable_response", Fate::Ended));
+        assert_eq!(failure.usage.map(|usage| (usage.input, usage.output)), Some((7, 2)));
     }
 }

@@ -5,27 +5,33 @@ Apache License 2.0, see LICENSE.
 
 Used under the Apache License 2.0. Its text is in LICENSE.
 
-  base64                    https://github.com/marshallpierce/rust-base64
-  http                      https://github.com/hyperium/http
-  httparse                  https://github.com/seanmonstar/httparse
-  itoa                      https://github.com/dtolnay/itoa
-  log                       https://github.com/rust-lang/log
-  once_cell                 https://github.com/matklad/once_cell
-  percent-encoding          https://github.com/servo/rust-url/
-  rustls                    https://github.com/rustls/rustls
-  rustls-pki-types          https://github.com/rustls/pki-types
-  rustls-platform-verifier  https://github.com/rustls/rustls-platform-verifier
-  serde                     https://github.com/serde-rs/serde
-  serde_core                https://github.com/serde-rs/serde
-  serde_json                https://github.com/serde-rs/json
-  unicode-width             https://github.com/unicode-rs/unicode-width
-  ureq                      https://github.com/algesten/ureq
-  ureq-proto                https://github.com/algesten/ureq-proto
-  utf8-zero                 https://github.com/algesten/utf8-zero
-  windows-link              https://github.com/microsoft/windows-rs
-  windows-sys               https://github.com/microsoft/windows-rs
-  zeroize                   https://github.com/RustCrypto/utils
-  Rust standard library     https://github.com/rust-lang/rust
+  base64                       https://github.com/marshallpierce/rust-base64
+  bitflags                     https://github.com/bitflags/bitflags
+  fallible-iterator            https://github.com/sfackler/rust-fallible-iterator
+  fallible-streaming-iterator  https://github.com/sfackler/fallible-streaming-iterator
+  http                         https://github.com/hyperium/http
+  httparse                     https://github.com/seanmonstar/httparse
+  itoa                         https://github.com/dtolnay/itoa
+  log                          https://github.com/rust-lang/log
+  once_cell                    https://github.com/matklad/once_cell
+  percent-encoding             https://github.com/servo/rust-url/
+  rustls                       https://github.com/rustls/rustls
+  rustls-pki-types             https://github.com/rustls/pki-types
+  rustls-platform-verifier     https://github.com/rustls/rustls-platform-verifier
+  serde                        https://github.com/serde-rs/serde
+  serde_core                   https://github.com/serde-rs/serde
+  serde_json                   https://github.com/serde-rs/json
+  smallvec                     https://github.com/smallvec/smallvec
+  unicode-width                https://github.com/unicode-rs/unicode-width
+  ureq                         https://github.com/algesten/ureq
+  ureq-proto                   https://github.com/algesten/ureq-proto
+  utf8-zero                    https://github.com/algesten/utf8-zero
+  windows-link                 https://github.com/microsoft/windows-rs
+  windows-sys                  https://github.com/microsoft/windows-rs
+  zeroize                      https://github.com/RustCrypto/utils
+  Rust standard library        https://github.com/rust-lang/rust
+
+In the public domain: SQLite, https://sqlite.org/copyright.html
 
 Used under other terms, which follow.
 
@@ -304,12 +310,60 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
+libsqlite3-sys · https://github.com/rusqlite/rusqlite
+--------------------------------------------------------------------------------
+
+Copyright (c) 2014 The rusqlite developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+--------------------------------------------------------------------------------
 memchr · https://github.com/BurntSushi/memchr
 --------------------------------------------------------------------------------
 
 The MIT License (MIT)
 
 Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+rusqlite · https://github.com/rusqlite/rusqlite
+--------------------------------------------------------------------------------
+
+Copyright (c) 2014 The rusqlite developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

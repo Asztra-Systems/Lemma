@@ -35,7 +35,15 @@ fn a_conversation_takes_several_prompts() {
     terminal.prompt(2);
     terminal.press("/quit\r");
     assert_eq!(terminal.exit(), 0);
-    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0, "the demo left files behind");
+    let names = |path: &Path| {
+        let names = std::fs::read_dir(path).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.collect::<Vec<_>>()
+    };
+    // What the demo saves is apart from everything else.
+    assert_eq!(
+        (names(scratch.path()), names(&scratch.path().join("home"))),
+        (vec!["home".into()], vec!["demo".into()])
+    );
 }
 
 #[test]
@@ -301,11 +309,12 @@ fn a_command_acts_at_once() {
     terminal.press("wait\r");
     terminal.shows("Waiting until you stop me.");
     terminal.press("/persist\r");
-    terminal.shows("Persist on for this question. Further attempts can start within the next 15 minutes.");
+    terminal.shows("Persist on for this question: request 1 of 24, 14 minutes left.");
     terminal.press("/stop\rhel");
     terminal.shows("Stopped.");
     terminal.press("lo\r");
-    terminal.shows("Hello!");
+    // Until then the command would still be about the greeting.
+    terminal.prompt(2);
     terminal.press(&format!("/persist\r{QUESTION}\r"));
     terminal.shows("4 requests, 2 checks, 2 attempts");
 }
@@ -329,8 +338,8 @@ fn messages_typed_during_a_reply_are_not_sent_after_a_stop() {
     terminal.shows("Waiting until you stop me.");
     terminal.press("hello\r");
     terminal.shows("Queued until this answer is finished: hello");
-    terminal.press("/limits\r");
-    terminal.shows("/persist off");
+    terminal.press("/model\r");
+    terminal.shows("While an answer is running you can use");
     terminal.press("/stop\r");
     let stopped = terminal.shows("Not sent: hello");
     assert!(!stopped.contains("Hello!"), "{stopped}");
@@ -433,7 +442,9 @@ fn a_long_path_is_shortened_and_a_narrow_window_drops_the_mark() {
     let deep = scratch.path().join("a rather long directory name").join("研究ノート").join("final");
     std::fs::create_dir_all(&deep).unwrap();
     let start = |columns| {
-        let mut terminal = Terminal::start(Path::new(LEMMA), &["--demo"], &deep, &[], columns);
+        let home = scratch.path().join("home").to_string_lossy().into_owned();
+        let environment = [("LEMMA_HOME", &*home)];
+        let mut terminal = Terminal::start(Path::new(LEMMA), &["--demo"], &deep, &environment, columns);
         terminal.prompt(0);
         terminal.rows()
     };
@@ -450,10 +461,15 @@ fn a_long_path_is_shortened_and_a_narrow_window_drops_the_mark() {
 #[test]
 fn ctrl_c_ends_a_one_shot_run_with_130() {
     let scratch = Scratch::new();
-    let mut terminal = Terminal::start(Path::new(LEMMA), &["run", "--demo", "wait"], scratch.path(), &[], 80);
+    let run = ["run", "--demo", "--report", "stopped.json", "wait"];
+    let mut terminal = Terminal::start(Path::new(LEMMA), &run, scratch.path(), &[], 80);
     let text = terminal.shows("Waiting until you stop me.");
     assert!(!text.contains('▀') && !text.contains("Lemma CLI"), "{text}");
     terminal.interrupt();
     assert_eq!(terminal.exit(), 130);
     assert!(terminal.text().contains("Stopped."), "{}", terminal.text());
+    // Whoever stops an experiment still learns what it has used.
+    let report = std::fs::read(scratch.path().join("stopped.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!((&report["reason"], &report["answer"]), (&"stopped".into(), &"part".into()), "{report}");
 }

@@ -1,17 +1,22 @@
-//! Checks who signed in. An ID token counts if the issuer signed it for this registration and this attempt.
+//! Checks who signed in, and that a renewal is still about them.
+//!
+//! When somebody signs in, an ID token counts if the issuer signed it for this registration and this attempt. One that
+//! comes with a renewal has to agree with that first one (OpenID Connect Core 1.0, section 12.2). Its signature is not
+//! checked, because it comes straight from the token address over a connection on which the issuer has proved who it is
+//! (section 3.1.3.7). That would take another request each time and could only confirm the same thing. It excuses nothing
+//! else.
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Deserializer, Serialize};
 
-/// What this attempt asked for.
+/// Whom a token has to come from and be for.
 pub struct Expected<'a> {
     pub issuer: &'a str,
     pub client_id: &'a str,
-    pub nonce: &'a str,
     /// Seconds since 1970.
     pub now: u64,
 }
@@ -21,6 +26,16 @@ pub struct Identity {
     pub subject: String,
     /// Helps people to recognize an account. It identifies nobody.
     pub email: Option<String>,
+    pub original: Original,
+}
+
+/// What a renewal has to repeat, besides the person.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Original {
+    issuer: String,
+    /// In alphabetical order.
+    audience: Vec<String>,
+    nonce: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,8 +45,8 @@ pub enum Flaw {
     Other,
 }
 
-/// How far the clocks may be apart, in seconds. Many computers are off by more than a few, and the nonce already ties a
-/// token to this attempt.
+/// How far the clocks may be apart, in seconds. Many computers are off by more than a few, and the nonce already ties the
+/// first token to its attempt.
 const LEEWAY: u64 = 60;
 
 #[derive(Deserialize)]
@@ -42,9 +57,15 @@ struct Claims {
     azp: Option<String>,
     exp: u64,
     iat: u64,
+    #[serde(default, deserialize_with = "present")]
     nonce: Option<String>,
     sid: Option<String>,
     email: Option<String>,
+}
+
+/// Something that is there has to be a text. Otherwise `null` would look as if it were missing.
+fn present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -54,60 +75,83 @@ enum Audience {
     Several(Vec<String>),
 }
 
-impl Claims {
-    /// Whether this issuer names somebody to this client.
-    fn are_for(&self, issuer: &str, client_id: &str) -> bool {
-        let audience = match &self.aud {
-            Audience::One(audience) => std::slice::from_ref(audience),
+/// A token before anybody has looked at what it says.
+struct Parts<'a> {
+    signed: &'a str,
+    claims: &'a str,
+    key: String,
+    signature: Vec<u8>,
+}
+
+impl<'a> Parts<'a> {
+    fn of(token: &'a str) -> Result<Self, Flaw> {
+        #[derive(Deserialize)]
+        struct Header {
+            alg: String,
+            kid: String,
+            /// Names extensions that have to be understood. None are.
+            crit: Option<IgnoredAny>,
+        }
+        let (signed, signature) = token.rsplit_once('.').ok_or(Flaw::Other)?;
+        let (header, claims) = signed.split_once('.').ok_or(Flaw::Other)?;
+        let header: Header = decode(header)?;
+        let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| Flaw::Other)?;
+        if header.alg != "RS256" || header.kid.is_empty() || header.crit.is_some() || signature.is_empty() {
+            return Err(Flaw::Other);
+        }
+        Ok(Self { signed, claims, key: header.kid, signature })
+    }
+
+    /// What it says, if that is about somebody and for this client. This much is the same for every token.
+    fn claims(&self, issuer: &str, client_id: &str, now: u64) -> Result<(Claims, Vec<String>), Flaw> {
+        let mut claims: Claims = decode(self.claims)?;
+        let mut audience = match std::mem::replace(&mut claims.aud, Audience::Several(Vec::new())) {
+            Audience::One(audience) => vec![audience],
             Audience::Several(audience) => audience,
         };
-        let is_authorized = match &self.azp {
+        audience.sort_unstable();
+        let is_authorized = match &claims.azp {
             Some(party) => party == client_id,
             None => audience.len() == 1,
         };
-        self.iss == issuer && !self.sub.is_empty() && audience.iter().any(|name| name == client_id) && is_authorized
+        let is_named = claims.iss == issuer && !claims.sub.is_empty() && claims.sid.as_deref() != Some("");
+        if !is_named || !is_authorized || !audience.iter().any(|name| name == client_id) {
+            return Err(Flaw::Other);
+        }
+        if claims.exp.saturating_add(LEEWAY) < now || claims.iat > now.saturating_add(LEEWAY) {
+            return Err(Flaw::Time);
+        }
+        Ok((claims, audience))
     }
 }
 
-/// Whether a token that came with a renewal is about the same person. The connection to the issuer vouches for it, as
-/// OpenID Connect Core 1.0 allows in section 3.1.3.7, so its signature is not checked.
-pub fn names(token: &str, issuer: &str, client_id: &str, subject: &str) -> bool {
-    let claims = token.split('.').nth(1).and_then(|claims| decode::<Claims>(claims).ok());
-    claims.is_some_and(|claims| claims.are_for(issuer, client_id) && claims.sub == subject)
-}
-
-/// `keys` is the issuer's published key set.
-pub fn verify(token: &str, keys: &[u8], expected: &Expected<'_>) -> Result<Identity, Flaw> {
-    #[derive(Deserialize)]
-    struct Header {
-        alg: String,
-        kid: String,
-        /// Names extensions that have to be understood. None are.
-        crit: Option<IgnoredAny>,
-    }
-    let (signed, signature) = token.rsplit_once('.').ok_or(Flaw::Other)?;
-    let (header, claims) = signed.split_once('.').ok_or(Flaw::Other)?;
-    let header: Header = decode(header)?;
-    if header.alg != "RS256" || header.kid.is_empty() || header.crit.is_some() {
-        return Err(Flaw::Other);
-    }
-    let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| Flaw::Other)?;
-    public_key(keys, &header.kid)?
-        .verify(&RSA_PKCS1_2048_8192_SHA256, signed.as_bytes(), &signature)
+/// Checks the token of somebody who has just signed in. `keys` is the issuer's published key set, and `nonce` belongs to
+/// this attempt.
+pub fn verify(token: &str, keys: &[u8], expected: &Expected<'_>, nonce: &str) -> Result<Identity, Flaw> {
+    let parts = Parts::of(token)?;
+    public_key(keys, &parts.key)?
+        .verify(&RSA_PKCS1_2048_8192_SHA256, parts.signed.as_bytes(), &parts.signature)
         .map_err(|_| Flaw::Other)?;
+    let (claims, audience) = parts.claims(expected.issuer, expected.client_id, expected.now)?;
+    let nonce = claims.nonce.filter(|given| is_same(given, nonce)).ok_or(Flaw::Other)?;
+    Ok(Identity {
+        subject: claims.sub,
+        email: claims.email.filter(|email| (1..=254).contains(&email.len())),
+        original: Original { issuer: claims.iss, audience, nonce },
+    })
+}
 
-    let claims: Claims = decode(claims)?;
-    let nonce = claims.nonce.as_deref().unwrap_or_default();
-    let valid = claims.are_for(expected.issuer, expected.client_id)
-        && verify_slices_are_equal(nonce.as_bytes(), expected.nonce.as_bytes()).is_ok()
-        && claims.sid.as_deref() != Some("");
-    if !valid {
-        return Err(Flaw::Other);
-    }
-    if claims.exp.saturating_add(LEEWAY) < expected.now || claims.iat > expected.now.saturating_add(LEEWAY) {
-        return Err(Flaw::Time);
-    }
-    Ok(Identity { subject: claims.sub, email: claims.email.filter(|email| (1..=254).contains(&email.len())) })
+/// Checks a token that came with a renewal: it has to say the same as the first one about the same person.
+pub fn confirm(token: &str, expected: &Expected<'_>, subject: &str, original: &Original) -> Result<(), Flaw> {
+    let (claims, audience) = Parts::of(token)?.claims(expected.issuer, expected.client_id, expected.now)?;
+    // It should not repeat the nonce, but it may.
+    let is_same_attempt = claims.nonce.is_none_or(|nonce| is_same(&nonce, &original.nonce));
+    let is_same_audience = claims.iss == original.issuer && audience == original.audience;
+    (claims.sub == subject && is_same_audience && is_same_attempt).then_some(()).ok_or(Flaw::Other)
+}
+
+fn is_same(one: &str, other: &str) -> bool {
+    verify_slices_are_equal(one.as_bytes(), other.as_bytes()).is_ok()
 }
 
 fn decode<T: DeserializeOwned>(part: &str) -> Result<T, Flaw> {
@@ -158,6 +202,7 @@ mod tests {
 
     static KEY: LazyLock<KeyPair> = LazyLock::new(|| KeyPair::generate(KeySize::Rsa2048).unwrap());
     const NOW: u64 = 1_790_000_000;
+    const EXPECTED: Expected<'_> = Expected { issuer: "https://issuer.test", client_id: "oaiapp_1", now: NOW };
 
     fn encode(bytes: impl AsRef<[u8]>) -> String {
         URL_SAFE_NO_PAD.encode(bytes)
@@ -186,8 +231,7 @@ mod tests {
     }
 
     fn check(token: &str, keys: &Value) -> Result<Identity, Flaw> {
-        let expected = Expected { issuer: "https://issuer.test", client_id: "oaiapp_1", nonce: "n1", now: NOW };
-        verify(token, json!({"keys": keys}).to_string().as_bytes(), &expected)
+        verify(token, json!({"keys": keys}).to_string().as_bytes(), &EXPECTED, "n1")
     }
 
     fn with(mut value: Value, field: &str, new: Value) -> Value {
@@ -200,7 +244,16 @@ mod tests {
 
     #[test]
     fn a_token_for_this_attempt_names_its_person() {
-        let identity = |email: Option<&str>| Identity { subject: "user-1".into(), email: email.map(str::to_owned) };
+        let original = |audience: &[&str]| Original {
+            issuer: "https://issuer.test".into(),
+            audience: audience.iter().map(|name| (*name).to_owned()).collect(),
+            nonce: "n1".into(),
+        };
+        let identity = |email: Option<&str>| Identity {
+            subject: "user-1".into(),
+            email: email.map(str::to_owned),
+            original: original(&["oaiapp_1"]),
+        };
         let other = json!({"kty": "EC", "kid": "k0", "crv": "P-256", "x": "AA", "y": "AA"});
         assert_eq!(
             check(&sign(&header(), &claims()), &json!([other, key()])),
@@ -208,7 +261,8 @@ mod tests {
         );
         let several = with(with(claims(), "aud", json!(["other", "oaiapp_1"])), "azp", json!("oaiapp_1"));
         let few = with(with(several, "email", json!(null)), "sid", json!(null));
-        assert_eq!(check(&sign(&header(), &few), &json!([key()])), Ok(identity(None)));
+        let shared = Identity { original: original(&["oaiapp_1", "other"]), ..identity(None) };
+        assert_eq!(check(&sign(&header(), &few), &json!([key()])), Ok(shared));
         // Small differences between clocks do not matter, and neither do fields a key leaves out.
         let edge = with(with(claims(), "iat", json!(NOW + 60)), "exp", json!(NOW - 60));
         let bare = with(with(key(), "alg", json!(null)), "use", json!(null));
@@ -242,6 +296,35 @@ mod tests {
             let token = sign(&header(), &with(claims(), field, json!(value)));
             assert_eq!(check(&token, &json!([key()])), Err(Flaw::Time), "{field}");
         }
+    }
+
+    #[test]
+    fn a_renewal_has_to_say_the_same_at_about_the_same_time() {
+        let original = check(&sign(&header(), &claims()), &json!([key()])).unwrap().original;
+        let confirm =
+            |claims: &Value, original: &Original| confirm(&sign(&header(), claims), &EXPECTED, "user-1", original);
+        for (field, value) in [
+            ("nonce", json!("n1")),
+            ("nonce", json!(null)),
+            ("aud", json!(["oaiapp_1"])),
+            ("exp", json!(NOW - 60)),
+            ("iat", json!(NOW + 60)),
+        ] {
+            assert_eq!(confirm(&with(claims(), field, value.clone()), &original), Ok(()), "{field} {value}");
+        }
+        for (field, value, flaw) in [
+            ("nonce", json!(""), Flaw::Other),
+            ("nonce", json!("n2"), Flaw::Other),
+            ("sub", json!("user-2"), Flaw::Other),
+            ("aud", json!("other"), Flaw::Other),
+            ("exp", json!(NOW - 61), Flaw::Time),
+            ("iat", json!(NOW + 61), Flaw::Time),
+        ] {
+            assert_eq!(confirm(&with(claims(), field, value.clone()), &original), Err(flaw), "{field} {value}");
+        }
+        // The issuer that this build uses is not enough. It has to be the one from back then.
+        let elsewhere = Original { issuer: "https://other.test".into(), ..original };
+        assert_eq!(confirm(&claims(), &elsewhere), Err(Flaw::Other));
     }
 
     #[test]
@@ -304,8 +387,7 @@ mod tests {
             assert_eq!(check(&changed, &json!([key()])), Err(Flaw::Other), "{changed}");
         }
         for keys in ["", "{}", "[]", r#"{"keys":1}"#] {
-            let expected = Expected { issuer: "https://issuer.test", client_id: "oaiapp_1", nonce: "n1", now: NOW };
-            assert_eq!(verify(&token, keys.as_bytes(), &expected), Err(Flaw::Other));
+            assert_eq!(verify(&token, keys.as_bytes(), &EXPECTED, "n1"), Err(Flaw::Other));
         }
     }
 }

@@ -10,14 +10,14 @@ use lemma::cancel::Cancel;
 use lemma::http::{Client, Request, Response, Trouble};
 use serde_json::json;
 use support::PATIENCE;
-use support::server::{Gate, Server};
+use support::server::{Gate, REQUEST_ID, Server};
 
 fn post(url: &str) -> Request<'_> {
-    Request { url, bearer: Some("synthetic-token"), body: Some(("application/json", b"{}".to_vec())) }
+    Request { url, bearer: Some("synthetic-token"), headers: &[], body: Some(("application/json", b"{}".to_vec())) }
 }
 
 fn get(url: &str) -> Request<'_> {
-    Request { url, bearer: None, body: None }
+    Request { url, bearer: None, headers: &[], body: None }
 }
 
 fn client() -> Client {
@@ -31,10 +31,10 @@ fn send(client: &Client, request: Request<'_>) -> Result<Response, Trouble> {
 #[test]
 fn a_request_carries_what_it_was_given_and_nothing_else() {
     let server = Server::start(|_, reply| {
-        reply.full(201, &[("x-request-id", "req_1"), ("retry-after", "7")], "created");
+        reply.full(201, &[("x-request-id", REQUEST_ID), ("retry-after", "7")], "created");
     });
     let response = send(&client(), post(&format!("{}/v1/x", server.url()))).unwrap();
-    assert_eq!((response.status, response.id.as_deref(), response.retry_after), (201, Some("req_1"), Some(7)));
+    assert_eq!((response.status, response.id.as_deref(), response.retry_after), (201, Some(REQUEST_ID), Some(7)));
     assert_eq!(response.bytes(100).unwrap(), b"created");
     let request = server.received().remove(0);
     assert_eq!((request.method.as_str(), request.path.as_str(), request.body.as_str()), ("POST", "/v1/x", "{}"));
@@ -43,6 +43,10 @@ fn a_request_carries_what_it_was_given_and_nothing_else() {
     assert_eq!(names, ["accept", "authorization", "content-length", "content-type", "host", "user-agent"]);
     assert_eq!(request.header("authorization"), "Bearer synthetic-token");
     assert_eq!(request.header("user-agent"), concat!("lemma/", env!("CARGO_PKG_VERSION")));
+
+    // A name that something on the way has added does not hide the one that helps.
+    let other = Server::start(|_, reply| reply.full(200, &[("x-request-id", "a b"), ("request-id", REQUEST_ID)], ""));
+    assert_eq!(send(&client(), get(&other.url())).unwrap().id.as_deref(), Some(REQUEST_ID));
 
     send(&client(), get(&server.url())).unwrap();
     let request = server.received().remove(1);
@@ -157,7 +161,7 @@ fn a_deadline_covers_the_whole_exchange() {
         reply.closed_by_client();
     });
     let start = Instant::now();
-    let soon = || Some(Instant::now() + Duration::from_millis(80));
+    let soon = || Some(Instant::now() + Duration::from_millis(500));
     let (client, cancel) = (client(), Cancel::default());
     assert_eq!(client.send(post(&server.url()), soon(), &cancel).err(), Some(Trouble::Late));
     let response = client.send(post(&format!("{}/body", server.url())), soon(), &cancel).unwrap();
@@ -165,7 +169,7 @@ fn a_deadline_covers_the_whole_exchange() {
     assert!(start.elapsed() < PATIENCE / 6, "{:?}", start.elapsed());
     let passed = Some(Instant::now());
     let before = server.received().len();
-    assert_eq!(client.send(post(&server.url()), passed, &cancel).err(), Some(Trouble::Late));
+    assert_eq!(client.send(post(&server.url()), passed, &cancel).err(), Some(Trouble::TooLate));
     assert_eq!(server.received().len(), before, "sent after the deadline");
 }
 

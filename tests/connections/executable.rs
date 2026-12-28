@@ -7,11 +7,15 @@ use std::os::windows::fs::OpenOptionsExt;
 use lemma::vault::Protected;
 use support::vault::{forget, save};
 
+use super::providers::{CLAUDE_KEY, HOST_CLAUDE_KEY, claude};
 use super::*;
+
+const OPENAI: &str = "api.openai.com";
+const ANTHROPIC: &str = "api.anthropic.com";
 
 pub const TESTS: &[(&str, fn())] = tests![
     a_host_gets_nothing_from_the_person_at_the_keyboard,
-    a_credential_is_shown_to_nobody_but_openai,
+    a_credential_is_shown_to_nobody_but_its_provider,
     help_and_version_need_nothing,
     only_a_sign_in_loads_what_opens_browsers,
 ];
@@ -45,10 +49,18 @@ impl Desk {
             lemma.env(variable, self.trap.url());
         }
         // Other programs would take these as an invitation.
-        for variable in ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_ACCESS_TOKEN"] {
+        for variable in [
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "OPENAI_ACCESS_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
             lemma.env(variable, "sk-synthetic-from-the-environment");
         }
-        for variable in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_REFRESH_TOKEN_URL_OVERRIDE"] {
+        for variable in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_REFRESH_TOKEN_URL_OVERRIDE", "ANTHROPIC_BASE_URL"]
+        {
             lemma.env(variable, "http://lemma.invalid/v1");
         }
         lemma.args(arguments);
@@ -69,10 +81,19 @@ fn a_host_gets_nothing_from_the_person_at_the_keyboard() {
     // This does keep everybody out.
     let done = finish(&mut desk.lemma(&["run", "--auth", "api-key", "hello"]), b"");
     assert_eq!((done.code(), done.stdout.as_str()), (2, ""), "{}", done.stderr);
-    for profile in [&[][..], &["--profile", "exposition"], &["--profile", "cli"]] {
+    for profile in [
+        &[][..],
+        &["--profile", "exposition"],
+        &["--profile", "cli"],
+        &["--profile", "exposition", "--provider", "anthropic"],
+        &["--provider", "anthropic"],
+    ] {
         let mut host = Host::start(&mut desk.lemma(&[&["serve", "--stdio"], profile].concat()));
         host.send(r#"{"v":1,"op":"hello","id":"h1","client":"lemma-cli","capabilities":["chatgpt","auth"]}"#);
-        assert_eq!(host.line(), READY, "{profile:?}");
+        let ready = host.event();
+        assert_eq!(ready["auth_methods"], json!(["api_key"]), "{ready}");
+        let provider = profile.contains(&"--provider").then(|| json!("anthropic"));
+        assert_eq!(ready.get("provider"), provider.as_ref(), "{ready}");
         host.send(&start("s1", Some("chatgpt")));
         assert_eq!(host.line(), error("s1", "auth_not_allowed"), "{profile:?}");
         for auth in [Some("api_key"), None] {
@@ -85,42 +106,54 @@ fn a_host_gets_nothing_from_the_person_at_the_keyboard() {
     assert!(visits.is_empty(), "{visits:?}");
 }
 
-fn a_credential_is_shown_to_nobody_but_openai() {
+fn a_credential_is_shown_to_nobody_but_its_provider() {
     let desk = Desk::new();
     save(&desk.vault(), "host-exposition/openai", HOST_KEY.as_bytes());
-    let mut host = Host::start(&mut desk.lemma(&["serve", "--stdio", "--profile", "exposition"]));
-    host.hello();
-    host.send(&start("s1", None));
-    let events = host.until("finished");
-    assert_eq!(events[0]["auth"], "api_key");
-    assert_eq!(
-        events[1..],
-        [json!({"v": 1, "event": "finished", "run": "r1", "seq": 2, "reason": "failed", "code": "untrusted"})]
-    );
-    let mut output = json!(events).to_string() + &shut_down(host);
+    save(&desk.vault(), "host-exposition/anthropic", HOST_CLAUDE_KEY.as_bytes());
+    save(&desk.vault(), "cli/anthropic", CLAUDE_KEY.as_bytes());
+    let last = settings::load(&desk.world.home()).auth.unwrap();
+    desk.world.choose(&last, |settings| {
+        settings.anthropic_api_key = Some(claude("claude-opus-5-6", "Claude Opus 5.6", None));
+    });
+    let mut output = String::new();
+    for provider in ["openai", "anthropic"] {
+        let arguments = ["serve", "--stdio", "--profile", "exposition", "--provider", provider];
+        let mut host = Host::start(&mut desk.lemma(&arguments));
+        host.hello();
+        host.send(&start("s1", None));
+        let events = host.until("finished");
+        assert_eq!(events[0]["auth"], "api_key");
+        assert_eq!(
+            events[1..],
+            [json!({"v": 1, "event": "finished", "run": "r1", "seq": 2, "reason": "failed", "code": "untrusted"})]
+        );
+        output += &json!(events).to_string();
+        output += &shut_down(host);
+    }
 
-    let mut ask = |auth: &str| {
-        let done = finish(&mut desk.lemma(&["run", "--auth", auth, "hello"]), b"");
+    let mut ask = |provider: &str, auth: &str| {
+        let done = finish(&mut desk.lemma(&["run", "--provider", provider, "--auth", auth, "hello"]), b"");
         assert_eq!((done.code(), done.stdout.as_str()), (1, ""), "{}", done.stderr);
         output += &done.stderr;
     };
-    ask("api-key");
+    ask("openai", "api-key");
+    ask("anthropic", "api-key");
     #[cfg(feature = "chatgpt")]
     {
-        ask("chatgpt");
+        ask("openai", "chatgpt");
         // A session whose time is up goes to the sign-in service, and survives the disappointment.
         let name = format!("cli/{}", settings::load(&desk.world.home()).chatgpt.unwrap().account.unwrap());
         let record = || serde_json::from_slice::<Value>(&desk.vault().read(&name).unwrap().unwrap()).unwrap();
         let mut expired = record();
         *expired.pointer_mut("/standing/signed_in/expires_at").unwrap() = 0.into();
         save(&desk.vault(), &name, expired.to_string().as_bytes());
-        ask("chatgpt");
+        ask("openai", "chatgpt");
         assert_eq!(record(), expired);
     }
     let destinations: &[_] = if cfg!(feature = "chatgpt") {
-        &["api.openai.com", "api.openai.com", "api.openai.com", "auth.openai.com"]
+        &[OPENAI, ANTHROPIC, OPENAI, ANTHROPIC, OPENAI, "auth.openai.com"]
     } else {
-        &["api.openai.com", "api.openai.com"]
+        &[OPENAI, ANTHROPIC, OPENAI, ANTHROPIC]
     };
 
     let visits = desk.trap.visits();

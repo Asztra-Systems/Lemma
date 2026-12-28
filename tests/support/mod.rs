@@ -1,6 +1,8 @@
 //! Helpers that drive the compiled executable from outside.
 #![allow(dead_code)]
 
+pub mod dialect;
+pub mod fibers;
 pub mod fixture;
 #[cfg(feature = "chatgpt")]
 pub mod issuer;
@@ -182,8 +184,13 @@ impl Host {
         self.event()
     }
 
+    /// Everything that is still to come, up to the end of the output.
+    pub fn rest(&mut self) -> Vec<Value> {
+        self.lines.as_ref().unwrap().iter().map(|line| serde_json::from_str(&line).unwrap()).collect()
+    }
+
     /// Asserts that the output has ended, then returns the exit status and standard error.
-    pub fn end(mut self) -> (ExitStatus, String) {
+    pub fn end(&mut self) -> (ExitStatus, String) {
         let rest: Vec<_> = self.lines.take().unwrap().into_iter().collect();
         assert!(rest.is_empty(), "unexpected output: {rest:?}");
         let status = wait(&mut self.child);

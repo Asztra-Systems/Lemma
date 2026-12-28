@@ -17,7 +17,6 @@ pub const TESTS: &[(&str, fn())] = tests![
     a_restricted_key_can_still_be_used,
     a_deleted_key_is_gone,
     another_key_is_another_payer,
-    a_key_from_another_window_does_not_take_over,
     the_key_that_was_entered_is_the_one_that_pays,
     a_key_that_is_pasted_twice_stays_hidden,
     a_key_stays_hidden_in_a_burst,
@@ -59,6 +58,10 @@ pub const TESTS: &[(&str, fn())] = tests![
     another_account_is_another_payer,
     #[cfg(feature = "chatgpt")]
     a_limit_pauses_the_conversation_and_keeps_it,
+    what_persist_may_use_is_shown_and_kept,
+    #[cfg(feature = "chatgpt")]
+    a_plan_has_no_limit_in_dollars,
+    commands_answer_while_something_is_running,
     #[cfg(feature = "chatgpt")]
     an_interrupted_sign_out_is_finished_at_the_next_start,
     #[cfg(feature = "chatgpt")]
@@ -79,17 +82,17 @@ pub const TESTS: &[(&str, fn())] = tests![
 const COLUMNS: u16 = 80;
 
 /// A person at a terminal.
-struct Desk {
-    terminal: Terminal,
+pub struct Desk {
+    pub terminal: Terminal,
     prompts: usize,
 }
 
 impl Desk {
-    fn at(world: &World) -> Self {
+    pub fn at(world: &World) -> Self {
         Self::with(world, &[], &[])
     }
 
-    fn with(world: &World, arguments: &[&str], environment: &[(&str, &str)]) -> Self {
+    pub fn with(world: &World, arguments: &[&str], environment: &[(&str, &str)]) -> Self {
         Self::watching("lemma", world, arguments, environment)
     }
 
@@ -104,7 +107,7 @@ impl Desk {
     }
 
     /// Waits for the next prompt and returns what is new above it.
-    fn ready(&mut self) -> String {
+    pub fn ready(&mut self) -> String {
         let text = self.terminal.prompt(self.prompts);
         let mut seen = 0;
         let is_new = |line: &&str| {
@@ -124,24 +127,24 @@ impl Desk {
         new
     }
 
-    fn enter(&mut self, line: &str) -> String {
+    pub fn enter(&mut self, line: &str) -> String {
         self.terminal.press(&format!("{line}\r"));
         self.ready()
     }
 
-    fn interrupt(&mut self) -> String {
+    pub fn interrupt(&mut self) -> String {
         self.terminal.interrupt();
         self.ready()
     }
 
-    fn leave(mut self) {
+    pub fn leave(mut self) {
         self.terminal.press("/quit\r");
         assert_eq!(self.terminal.exit(), 0);
     }
 
     /// Agrees to sign in, and returns the address that the browser gets.
     #[cfg(feature = "chatgpt")]
-    fn agree(&mut self, world: &World) -> String {
+    pub fn agree(&mut self, world: &World) -> String {
         self.terminal.press("\r");
         let start = Instant::now();
         loop {
@@ -158,16 +161,16 @@ impl Desk {
 }
 
 /// What the model was sent after Lemma's own instructions.
-fn input(request: &Received) -> Vec<Value> {
+pub fn input(request: &Received) -> Vec<Value> {
     request.json()["input"].as_array().unwrap()[1..].to_vec()
 }
 
-fn user(text: &str) -> Value {
+pub fn user(text: &str) -> Value {
     json!({"role": "user", "content": text})
 }
 
 /// Whether everything is there, wherever lines may break.
-fn holds(text: &str, parts: &[&str]) {
+pub fn holds(text: &str, parts: &[&str]) {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     for part in parts {
         assert!(text.contains(part) || flat.contains(part), "{part:?} is missing:\n{text}");
@@ -175,6 +178,10 @@ fn holds(text: &str, parts: &[&str]) {
 }
 
 const STATUS: &str = "Persist off · /help";
+/// Where the menu of a first start has the key.
+const KEY: &str = if cfg!(feature = "chatgpt") { "2" } else { "1" };
+/// Where the menu has it once somebody has signed in.
+pub const SAVED_KEY: &str = if cfg!(feature = "chatgpt") { "3" } else { "1" };
 const PAYER: &str = if cfg!(feature = "chatgpt") { "Using ChatGPT plan" } else { "OpenAI API key" };
 #[cfg(feature = "chatgpt")]
 const USAGE: &str = "Manage usage: https://chatgpt.com/settings/usage";
@@ -185,15 +192,12 @@ fn start_with_a_key(desk: &mut Desk) -> String {
     // There is nothing to go back to yet.
     holds(&opening, &["Lemma CLI", "Not connected", "Ctrl+C leaves."]);
     assert!(!opening.contains("goes back"), "{opening}");
-    if cfg!(feature = "chatgpt") {
-        holds(&opening, &["1  Continue with ChatGPT", "2  Use an OpenAI API key"]);
-        let asked = desk.enter("2");
-        holds(&asked, &["Ctrl+C goes back."]);
-        asked
-    } else {
-        assert!(!opening.contains("ChatGPT"), "{opening}");
-        opening
-    }
+    let offered = format!("{KEY}  Use an OpenAI API key · billed to its owner");
+    assert_eq!(opening.contains("1  Continue with ChatGPT"), cfg!(feature = "chatgpt"), "{opening}");
+    holds(&opening, &["Connect a model to begin.", &offered, "Use an Anthropic API key · billed to its owner"]);
+    let asked = desk.enter(KEY);
+    holds(&asked, &["Ctrl+C goes back."]);
+    asked
 }
 
 fn a_key_is_connected_and_never_shown() {
@@ -221,7 +225,7 @@ fn a_key_is_connected_and_never_shown() {
     assert!(!screen.contains("sk-") && !screen.contains("synthetic"), "{screen}");
     let settings = fs::read_to_string(world.home().join("cli/settings.json")).unwrap();
     assert!(!settings.contains("sk-") && settings.contains("gpt-6.2-sol"), "{settings}");
-    assert_eq!(**world.vault().read("cli/openai").unwrap().unwrap(), *OTHER_KEY.as_bytes());
+    assert_eq!(world.key("cli/openai"), OTHER_KEY);
     let questions = world.questions();
     assert_eq!((questions.len(), questions[0].header("authorization")), (1, &*format!("Bearer {OTHER_KEY}")));
     assert_eq!(questions[0].json()["reasoning"]["effort"], "medium");
@@ -249,11 +253,8 @@ fn a_key_is_only_saved_once_it_works() {
     assert!(world.vault().read("cli/openai").unwrap().is_none());
     let text = desk.terminal.text();
     assert!(!text.contains("sk-") && !text.contains("secret key"), "{text}");
+    holds(&desk.interrupt(), &["Use an OpenAI API key"]);
     desk.terminal.interrupt();
-    if cfg!(feature = "chatgpt") {
-        holds(&desk.ready(), &["1  Continue with ChatGPT"]);
-        desk.terminal.interrupt();
-    }
     assert_eq!(desk.terminal.exit(), 0);
     assert!(!world.home().join("cli/settings.json").exists());
 }
@@ -288,8 +289,8 @@ fn a_deleted_key_is_gone() {
     if cfg!(feature = "chatgpt") {
         // The plan is there, but nobody has chosen it.
         holds(&deleted, &["ada@example.com", "OpenAI API key"]);
-        desk.enter("3");
     }
+    desk.enter(SAVED_KEY);
     // Whether this is the same key is not known any more, so nothing that was said before is sent.
     holds(&desk.enter(OTHER_KEY), &["new conversation", "GPT-6.2 Sol · High"]);
     desk.enter("fresh");
@@ -306,48 +307,19 @@ fn another_key_is_another_payer() {
     let mut replace = |key| {
         let menu = desk.enter("/account");
         holds(&menu, &["Ctrl+C goes back."]);
-        if cfg!(feature = "chatgpt") {
-            holds(&menu, &["OpenAI API key · in use", "Press Enter for 3"]);
-            holds(&desk.enter(""), &["keep the saved key"]);
-        }
+        holds(&menu, &["OpenAI API key · in use", &format!("Press Enter for {SAVED_KEY}")]);
+        holds(&desk.enter(""), &["keep the saved key"]);
         desk.enter(key)
     };
     for same in ["", OTHER_KEY] {
         assert!(!replace(same).contains("new conversation"), "{same}");
     }
     holds(&replace(NEW_KEY), &["new conversation", "GPT-6.2 Sol · High"]);
-    assert_eq!(world.vault().read("cli/openai").unwrap().unwrap().as_slice(), NEW_KEY.as_bytes());
+    assert_eq!(world.key("cli/openai"), NEW_KEY);
     desk.enter("fresh");
     let last = world.questions().pop().unwrap();
     assert_eq!(last.header("authorization"), format!("Bearer {NEW_KEY}"));
     assert_eq!(input(&last), [user("fresh")]);
-    desk.leave();
-}
-
-/// The same person may have two windows, or two people may share an account on a computer.
-fn a_key_from_another_window_does_not_take_over() {
-    let world = World::new(model);
-    world.choose("api_key", |_| {});
-    let mut desk = Desk::at(&world);
-    desk.ready();
-    for (key, command, choice) in [(NEW_KEY, "/effort", "5"), (OTHER_KEY, "/model", "")] {
-        desk.enter("hello");
-        world.save("cli/openai", key);
-        let before = world.questions().len();
-        let refused = desk.enter("more");
-        holds(&refused, &["no longer the one this conversation began with, so nothing was sent.", "Type /account"]);
-        assert_eq!(world.questions().len(), before);
-        desk.enter(command);
-        holds(&desk.enter(choice), &["new conversation"]);
-        desk.enter("fresh");
-        let last = world.questions().pop().unwrap();
-        let expected = (&*format!("Bearer {key}"), vec![user("fresh")]);
-        assert_eq!((last.header("authorization"), input(&last)), expected, "{command}");
-    }
-    let before = world.questions().len();
-    world.forget("cli/openai");
-    holds(&desk.enter("more"), &["There is no OpenAI API key saved. Type /account to enter one."]);
-    assert_eq!(world.questions().len(), before);
     desk.leave();
 }
 
@@ -357,9 +329,7 @@ fn the_key_that_was_entered_is_the_one_that_pays() {
     world.save("cli/openai", OTHER_KEY);
     let mut desk = Desk::at(&world);
     desk.ready();
-    if cfg!(feature = "chatgpt") {
-        desk.enter("2");
-    }
+    desk.enter(KEY);
     holds(&desk.enter(OTHER_KEY), &["Which model should answer?"]);
     world.save("cli/openai", NEW_KEY);
     desk.enter("");
@@ -390,9 +360,11 @@ fn a_key_that_is_pasted_twice_stays_hidden() {
     holds(&models, &["does not say which models", "1  GPT-6.2 Sol"]);
     assert!(!models.contains("sk-"), "{models}");
     // Somebody who pastes it here can see it, but it is not taken for a model, which would be saved for all to read.
-    let refused = desk.enter(OTHER_KEY);
-    holds(&refused, &["That looks like an API key, not like a model."]);
-    assert!(!refused.contains("sk-"), "{refused}");
+    for pasted in [OTHER_KEY.to_owned(), format!("\"{OTHER_KEY}\""), format!("OPENAI_API_KEY={OTHER_KEY}")] {
+        let refused = desk.enter(&pasted);
+        holds(&refused, &["That looks like an API key, not like a model."]);
+        assert!(!refused.contains("sk-"), "{refused}");
+    }
     holds(&desk.enter(""), &["GPT-6.2 Sol · Medium"]);
     desk.leave();
 }
@@ -401,23 +373,17 @@ fn a_key_that_is_pasted_twice_stays_hidden() {
 fn a_key_stays_hidden_in_a_burst() {
     let world = World::empty(model);
     let mut desk = Desk::at(&world);
-    if cfg!(feature = "chatgpt") {
-        desk.ready();
-        let refused = desk.enter(&format!("2\r{OTHER_KEY}"));
-        holds(&refused, &["That was more than one line, so none of it was used."]);
-        // With a pause that a slow connection can cause, the key comes after the answer has turned out to be none.
-        desk.terminal.press_at_a_pace(&["2\r\r", &format!("{OTHER_KEY}\r")], Duration::from_millis(60));
-        holds(&desk.ready(), &["That was more than one line, so none of it was used."]);
-        desk.enter("2");
-    } else {
-        desk.ready();
-    }
+    desk.ready();
+    let refused = desk.enter(&format!("{KEY}\r{OTHER_KEY}"));
+    holds(&refused, &["That was more than one line, so none of it was used."]);
+    // With a pause that a slow connection can cause, the key comes after the answer has turned out to be none.
+    desk.terminal.press_at_a_pace(&[&format!("{KEY}\r\r"), &format!("{OTHER_KEY}\r")], Duration::from_millis(60));
+    holds(&desk.ready(), &["That was more than one line, so none of it was used."]);
+    desk.enter(KEY);
     holds(&desk.enter(&format!("{OTHER_KEY}\r{NEW_KEY}")), &["That was more than one line, so none of it was used."]);
     desk.terminal.press(&format!("{}\x03", format!("{OTHER_KEY}\r").repeat(400)));
-    if cfg!(feature = "chatgpt") {
-        holds(&desk.ready(), &["1  Continue with ChatGPT"]);
-        desk.terminal.press("/quit\r");
-    }
+    holds(&desk.ready(), &["Use an OpenAI API key"]);
+    desk.terminal.press("/quit\r");
     assert_eq!(desk.terminal.exit(), 0);
     let text = desk.terminal.text();
     assert!(!text.contains("sk-"), "{text}");
@@ -505,18 +471,13 @@ fn a_key_needs_a_terminal_that_can_hide_it() {
     let world = World::empty(model);
     let mut desk = Desk::watching("piped", &world, &[], &[]);
     let explained = ["This terminal cannot hide what you type", "Windows Terminal"];
-    if cfg!(feature = "chatgpt") {
-        desk.ready();
-        let answer = desk.enter("2");
-        holds(&answer, &explained);
-        holds(&answer, &["1  Continue with ChatGPT"]);
-        assert!(!answer.contains("Paste"), "{answer}");
-        desk.terminal.interrupt();
-        assert_eq!(desk.terminal.exit(), 0);
-    } else {
-        assert_eq!(desk.terminal.exit(), 0);
-        holds(&desk.terminal.text(), &explained);
-    }
+    desk.ready();
+    let answer = desk.enter(KEY);
+    holds(&answer, &explained);
+    holds(&answer, &["Use an OpenAI API key"]);
+    assert!(!answer.contains("Paste"), "{answer}");
+    desk.terminal.interrupt();
+    assert_eq!(desk.terminal.exit(), 0);
     assert_eq!(world.connections(), 0);
 }
 
@@ -576,7 +537,27 @@ fn another_effort_keeps_the_conversation_and_another_model_starts_one() {
         assert!(!desk.enter(same).contains("new conversation"));
     }
     desk.leave();
-    holds(&Desk::at(&world).ready(), &[&format!("{name} · Max")]);
+    let mut desk = Desk::at(&world);
+    holds(&desk.ready(), &[&format!("{name} · Max")]);
+    // Leaving it to the model is a choice as well, and another model does not take it back.
+    desk.enter("/effort");
+    holds(&desk.enter("model default"), &[&format!("{name} · {STATUS}")]);
+    desk.enter("/model");
+    holds(&desk.enter("1"), &[&format!(" · {STATUS}")]);
+    desk.enter("free");
+    assert!(world.questions().pop().unwrap().json()["reasoning"].get("effort").is_none());
+    desk.leave();
+
+    // Nobody has chosen that for a model of which Lemma does not know any efforts.
+    world.choose("api_key", |settings| {
+        let choice = settings.api_key.as_mut().unwrap();
+        (choice.model, choice.name, choice.effort, choice.traits) = ("other-1".into(), "other-1".into(), None, None);
+    });
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    desk.enter("/model");
+    holds(&desk.enter("GPT-6.2 Sol"), &["GPT-6.2 Sol · Medium"]);
+    desk.leave();
 }
 
 fn a_held_answer_can_be_stopped() {
@@ -801,13 +782,104 @@ fn the_console_is_left_as_it_was() {
     assert_eq!(desk.terminal.exit(), 0, "{}", desk.terminal.text());
 }
 
+fn what_persist_may_use_is_shown_and_kept() {
+    let world = World::new(model);
+    world.choose("api_key", |_| {});
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    holds(&desk.enter("/limits"), &["Persist may use up to 15 minutes, 24 requests or $2.00 for one question."]);
+    holds(&desk.enter("/limits 30m 40 $5"), &["up to 30 minutes, 40 requests or $5.00 for one question."]);
+    holds(&desk.enter("/limits 5 dollars"), &["Give a time, a number of requests or an amount"]);
+    holds(
+        &desk.enter("/status"),
+        &["Persist off. /persist gives your next question up to 30 minutes, 40 requests or $5.00."],
+    );
+    // One command, and no form.
+    holds(&desk.enter("/persist"), &["Persist on · 30 minutes · 40 requests · $5.00", "OpenAI API key"]);
+    let done = desk.enter("think");
+    holds(
+        &done,
+        &[
+            "attempt 2 · request 2 of 40 · 29 minutes left · $",
+            " of $5.00",
+            "2 requests, 0 checks, 2 attempts, $",
+            STATUS,
+        ],
+    );
+    // The next question is an ordinary one again.
+    let done = desk.enter("hello");
+    assert!(!done.contains("attempt"), "{done}");
+    let limits =
+        "SELECT group_concat(max_requests || '-' || coalesce(cap, 'none') || '-' || (deadline IS NULL)) FROM run";
+    let database = rusqlite::Connection::open(world.home().join("cli/conversations.db")).unwrap();
+    let limits: String = database.query_row(limits, [], |row| row.get(0)).unwrap();
+    assert_eq!(limits, "40-5000000000000-0,24-none-1");
+    holds(&desk.enter("/usage"), &["What nobody knows may have cost up to $1."]);
+    desk.leave();
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    holds(&desk.enter("/limits $off"), &["up to 30 minutes or 40 requests for one question."]);
+    holds(&desk.enter("/limits default"), &["up to 15 minutes, 24 requests or $2.00 for one question."]);
+    desk.leave();
+}
+
+#[cfg(feature = "chatgpt")]
+fn a_plan_has_no_limit_in_dollars() {
+    let world = World::new(model);
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    let shown = desk.enter("/persist");
+    let why = "A plan has no price for each request, so there is no limit in dollars.";
+    holds(&shown, &["for up to 15 minutes or 24 requests.", why, "Persist on · 15 minutes · 24 requests · /help"]);
+    assert!(!shown.contains('$'), "{shown}");
+    holds(&desk.enter("/limits $1"), &["up to 15 minutes or 24 requests for one question.", why]);
+    holds(&desk.enter("/status"), &["Using ChatGPT plan", "Persist on for your next question", why]);
+    desk.leave();
+}
+
+fn commands_answer_while_something_is_running() {
+    let gate = Gate::new();
+    let held = gate.clone();
+    let world = World::new(move |request, reply| {
+        if request.path == "/v1/responses" && input(request).last() == Some(&user("hold")) {
+            held.hold();
+        }
+        model(request, reply);
+    });
+    world.choose("api_key", |_| {});
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    desk.terminal.press("hold\r");
+    gate.reached(1);
+    for (line, answer) in [
+        ("/status", "Working, attempt 1, request 1 of 24"),
+        ("/queue", "Nothing is queued."),
+        ("/queue first", "Queued until this answer is finished: first"),
+        ("second", "Queued until this answer is finished: second"),
+        ("/queue", "Queued: second"),
+        ("/status", "Persist off, 2 queued. GPT-6.2 Sol, High, OpenAI API key."),
+        ("/persist", "Persist on for this question: request 1 of 24, 14 minutes left, $"),
+        ("/limits", "Persist may use up to 15 minutes, 24 requests or $2.00"),
+        ("/limits 1m", "What is running keeps its limits."),
+    ] {
+        desk.terminal.press(&format!("{line}\r"));
+        desk.terminal.until(answer, |text| text.split_whitespace().collect::<Vec<_>>().join(" ").contains(answer));
+    }
+    gate.open();
+    // The question is not settled, so what was queued waits. It has gained nothing from the one before it.
+    desk.terminal.shows("Not sent: second");
+    let database = rusqlite::Connection::open(world.home().join("cli/conversations.db")).unwrap();
+    let kept = "SELECT group_concat(prompt || persist || (cap IS NOT NULL)) FROM run";
+    assert_eq!(database.query_row(kept, [], |row| row.get::<_, String>(0)).unwrap(), "hold11,first00,second00");
+}
+
 fn persist_shows_who_pays() {
     let world = World::new(model);
     let mut desk = Desk::at(&world);
     desk.ready();
     holds(&desk.enter("/persist"), &["Persist on", PAYER]);
     let done = desk.enter("think");
-    holds(&done, &[&format!("attempt 2 · {PAYER}"), "2 requests", STATUS, PAYER]);
+    holds(&done, &["attempt 2 · request 2 of 24 · 14 minutes left ·", PAYER, "2 requests", STATUS, PAYER]);
     assert_eq!(world.questions().len(), 2);
     desk.leave();
 }
@@ -836,10 +908,8 @@ fn answers_can_go_to_a_file() {
     // Somebody still watches, so everything but the answers looks as usual.
     let opening = desk.ready();
     assert!(!opening.contains("Lemma CLI") && !opening.contains("lemma: "), "{opening}");
-    if cfg!(feature = "chatgpt") {
-        holds(&opening, &["\n  1  Continue with ChatGPT - uses your plan\n  2  Use an OpenAI API key"]);
-        desk.enter("2");
-    }
+    holds(&opening, &[&format!("\n  {KEY}  Use an OpenAI API key - billed to its owner\n")]);
+    desk.enter(KEY);
     desk.enter(OTHER_KEY);
     holds(&desk.enter(""), &["  OpenAI API key\n", "  Try: "]);
     assert!(!desk.enter("hello").contains("Hello from"));
@@ -851,16 +921,14 @@ fn answers_can_go_to_a_file() {
 fn without_protected_storage_nothing_is_asked_for() {
     let world = World::empty(model);
     let mut desk = Desk::with(&world, &[], &[("LOCKED_OUT", "1")]);
-    if cfg!(feature = "chatgpt") {
-        desk.ready();
-        for choice in ["1", "2"] {
-            let answer = desk.enter(choice);
-            holds(&answer, &["protected storage", "1  Continue with ChatGPT"]);
-            assert_eq!(answer.matches("protected storage").count(), 1, "{answer}");
-            assert!(!answer.contains("Paste") && !answer.contains("browser"), "{answer}");
-        }
-        desk.terminal.interrupt();
+    desk.ready();
+    for choice in ["1", "2"] {
+        let answer = desk.enter(choice);
+        holds(&answer, &["protected storage", "Use an Anthropic API key"]);
+        assert_eq!(answer.matches("protected storage").count(), 1, "{answer}");
+        assert!(!answer.contains("Paste") && !answer.contains("browser"), "{answer}");
     }
+    desk.terminal.interrupt();
     assert_eq!(desk.terminal.exit(), 0);
     holds(&desk.terminal.text(), &["protected storage"]);
     assert_eq!(world.connections(), 0);
@@ -1145,7 +1213,7 @@ fn an_interrupted_sign_out_is_finished_at_the_next_start() {
 
 /// A plan whose sign-in has to be renewed before the next question. The gate holds that.
 #[cfg(feature = "chatgpt")]
-fn in_need_of_a_renewal() -> (World, Arc<Gate>) {
+pub fn in_need_of_a_renewal() -> (World, Arc<Gate>) {
     let world = World::empty(model);
     let account = world.sign_in(&Person { expires_in: 60, ..Person::new("ada") });
     let plan = Choice { account: Some(account), ..choice("gpt-6.3-astra", "GPT-6.3 Astra", "medium") };
@@ -1163,7 +1231,7 @@ fn in_need_of_a_renewal() -> (World, Arc<Gate>) {
 
 /// The old refresh token is used up. Without the new one this would be the end of the session.
 #[cfg(feature = "chatgpt")]
-fn still_works(world: &World) {
+pub fn still_works(world: &World) {
     let done = finish(&mut world.lemma(&["run", "hello"]), b"");
     assert_eq!((done.code(), done.stdout.as_str()), (0, "Hello from the model.\n"), "{}", done.stderr);
     assert_eq!(world.issuer.forms(TOKEN).iter().filter(|form| form["grant_type"] == "refresh_token").count(), 1);
@@ -1181,7 +1249,10 @@ fn a_rejection_that_lasts_is_not_blamed_on_the_sign_in() {
         let refused = desk.enter("unknown user");
         holds(
             &refused,
-            &["OpenAI did not accept this ChatGPT account. Type /account to use", "(HTTP 401, request req_7)"],
+            &[
+                "OpenAI did not accept this ChatGPT account. Type /account to use",
+                &format!("(HTTP 401, request {REQUEST_ID}, subscription_sharing_invalid_user)"),
+            ],
         );
         assert!(!refused.contains("renewed"), "{refused}");
     }
