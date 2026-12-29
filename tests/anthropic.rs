@@ -1,6 +1,8 @@
 //! The Anthropic adapter against a scripted server on this computer. The keys are made up.
 
 mod support;
+#[path = "anthropic/web.rs"]
+mod web;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,11 +12,13 @@ use std::time::{Duration, Instant};
 use lemma::anthropic::{Anthropic, list_models};
 use lemma::cancel::Cancel;
 use lemma::engine::{
-    Control, Conversation, Event, Failure, Fate, Item, Job, Limits, Outcome, Provider, Request, Sample, Served, run,
+    Control, Conversation, Event, Failure, Fate, Item, Job, Limits, Outcome, Provider, Request, Sample, Served, Show,
+    run,
 };
 use lemma::http::Client;
 use lemma::provider::{Credential, EFFORTS, Listed, Traits, Vendor};
 use lemma::turn::{Bound, Reason};
+use lemma::web::Web;
 use serde_json::{Value, json};
 use support::PATIENCE;
 use support::dialect::{Dialect, RING, Ring, Turn};
@@ -45,6 +49,7 @@ fn provider(server: &Server) -> Anthropic {
             context: Some(1_000_000),
             output: Some(128_000),
             tools: true,
+            web: None,
         },
         effort: Some("low"),
         instructions: "Be brief.",
@@ -76,8 +81,13 @@ fn once(server: &Server) -> (Outcome, String) {
 /// What one request brings, without anybody who decides what it means.
 fn sample(server: &Server) -> (Result<Sample, Failure>, String) {
     let (items, mut shown) = ([Item::User("Hello".into())], String::new());
-    let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
-    let sample = provider(server).sample(&request, &Cancel::default(), &mut |text| shown.push_str(text));
+    let request =
+        Request { items: &items, deadline: None, output: None, only_words: false, is_native: false, web: Web::Off };
+    let sample = provider(server).sample(&request, &Cancel::default(), &mut |show| {
+        if let Show::Text(text) = show {
+            shown.push_str(text);
+        }
+    });
     (sample, shown)
 }
 
@@ -207,6 +217,8 @@ fn a_rejected_request_is_never_repeated() {
         (403, error("permission_error"), Reason::Paused, "permission_error"),
         (404, error("not_found_error"), Reason::Failed, "not_found_error"),
         (413, error("request_too_large"), Reason::Failed, "request_too_large"),
+        // It does not have to be the provider itself that says so.
+        (413, json!("SECRET"), Reason::Failed, "request_too_large"),
         (429, error("rate_limit_error"), Reason::Paused, "rate_limit_error"),
         (429, spend, Reason::Paused, "enforced_spend_limit_reached"),
         (500, error("api_error"), Reason::Failed, "api_error"),
@@ -443,7 +455,8 @@ fn results_follow_their_calls_in_order_whenever_they_arrive() {
     items.push(Item::Guidance("More.".into()));
     let mut provider = provider(&server);
     let mut again = |items: &[Item]| {
-        let request = Request { items, deadline: None, output: None, only_words: false, is_native: false };
+        let request =
+            Request { items, deadline: None, output: None, only_words: false, is_native: false, web: Web::Off };
         provider.sample(&request, &Cancel::default(), &mut |_| {}).map(|sample| sample.text)
     };
     assert_eq!(again(&items), Ok("Done.".into()));
@@ -679,11 +692,18 @@ fn a_model_list_comes_in_pages() {
     let efforts = ["low", "medium", "high"].map(str::to_owned).to_vec();
     assert_eq!(
         traits[0],
-        Traits { efforts, adaptive: true, context: Some(1_000_000), output: Some(128_000), tools: true }
+        Traits { efforts, adaptive: true, context: Some(1_000_000), output: Some(128_000), tools: true, web: None }
     );
     assert_eq!(
         traits[1],
-        Traits { efforts: vec![], adaptive: false, context: Some(1_000_000), output: Some(128_000), tools: true }
+        Traits {
+            efforts: vec![],
+            adaptive: false,
+            context: Some(1_000_000),
+            output: Some(128_000),
+            tools: true,
+            web: None
+        }
     );
     // The list says nothing about these. One is in the documentation, and nobody guesses about the other.
     assert_eq!(traits[2], Traits { context: Some(1_000_000), output: Some(128_000), ..Traits::default() });

@@ -21,7 +21,7 @@ const FIRST: &str = if cfg!(feature = "chatgpt") { "3" } else { "2" };
 const SECOND: &str = if cfg!(feature = "chatgpt") { "4" } else { "2" };
 
 fn a_key_for_anthropic_is_connected_like_any_other() {
-    let world = World::empty(either);
+    let world = World::empty(either).without_the_web();
     let mut desk = Desk::at(&world);
     holds(&desk.ready(), &[&format!("{FIRST}  Anthropic API key · Pay for usage through your Anthropic API account.")]);
     let asked = desk.enter(FIRST);
@@ -66,7 +66,7 @@ fn a_key_for_anthropic_is_connected_like_any_other() {
 }
 
 fn a_key_for_an_organization_needs_a_workspace() {
-    let world = World::empty(either);
+    let world = World::empty(either).without_the_web();
     let mut desk = Desk::at(&world);
     desk.ready();
     desk.enter(FIRST);

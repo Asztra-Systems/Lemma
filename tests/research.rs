@@ -12,10 +12,10 @@ use lemma::cancel::Cancel;
 use lemma::context::{self, NOTE, RECALL, Room, Task};
 use lemma::engine::{
     self, Ask, CUT_OFF, Call, Cause, Checked, Checker, Control, Conversation, Entry, Event, Failure, Fate, Item, Job,
-    Journal, Limits, Naming, Origin, Outcome, Permit, Provider, REPORT, Request, Sample, Told, Tool, Tools, Usage,
-    Work,
+    Journal, Limits, Naming, Origin, Outcome, Permit, Provider, REPORT, Request, Sample, Show, Told, Tool, Tools,
+    Usage, Work,
 };
-use lemma::price::{Rates, Tariff};
+use lemma::price::{Rates, SEARCH, Tariff};
 use lemma::record::Recorder;
 use lemma::store::{More, Party, Place, Question, Saved, Status, Store, wall};
 use lemma::turn::{Bound, Reason};
@@ -103,14 +103,14 @@ struct Script {
 }
 
 impl Provider for Script {
-    fn sample(&mut self, request: &Request<'_>, _: &Cancel, text: &mut dyn FnMut(&str)) -> Result<Sample, Failure> {
+    fn sample(&mut self, request: &Request<'_>, _: &Cancel, text: &mut dyn FnMut(Show<'_>)) -> Result<Sample, Failure> {
         whole(request.items);
         self.seen.push(request.items.iter().map(|item| format!("{item:?}")).collect());
         self.sizes.push(request.items.iter().map(lemma::context::size).sum());
         self.only_words.push(request.only_words);
         let live = Live { items: request.items, run: self.run.as_ref().unwrap() };
         let reply = self.replies.pop_front().expect("one request too many")(&live)?;
-        text(&reply.text);
+        text(Show::Text(&reply.text));
         Ok(reply)
     }
 
@@ -310,6 +310,7 @@ impl World {
                 Event::Addressed { item, .. } => format!("addressed {item}"),
                 Event::Rolled(item) => format!("rolled {item}"),
                 Event::Withheld => "withheld".into(),
+                Event::Web(act) => format!("web {:?}", act.stage),
                 Event::Drafted(_) | Event::Settled(..) | Event::Hosted(_) => return,
             });
         });
@@ -1884,7 +1885,8 @@ fn a_long_question_keeps_its_window() {
 #[test]
 fn a_new_window_has_to_leave_out_something_worth_it() {
     let room = Room { context: 300_000, output: 32_000, base: 1_000, tools: true };
-    let task = Task { question: 1, added: &[], findings: &[], persist: true, changes: false, served: &[] };
+    let task =
+        Task { question: 1, added: &[], findings: &[], persist: true, changes: false, served: &[], is_halfway: false };
     for (rest, expected) in [(12_000, false), (50_000, true)] {
         let mut conversation = Conversation::default();
         conversation.items.push(Item::User("x".repeat(240_000)));
@@ -2387,7 +2389,12 @@ fn a_history_that_was_found_wrong_does_not_go_out_with_the_next_question_either(
 /// A question can be over at that moment for a reason of its own. The history is still wrong.
 #[test]
 fn what_ends_a_question_does_not_hide_that_its_history_is_wrong() {
-    let tariff = Tariff { usual: Rates { input: 1, cached: 1, written: 1, output: 10 }, long: None, regional: 100 };
+    let tariff = Tariff {
+        usual: Rates { input: 1, cached: 1, written: 1, output: 10 },
+        long: None,
+        regional: 100,
+        search: SEARCH,
+    };
     for ends in ["stopped", "too costly"] {
         let mut world = World::recovering();
         world.script.tariff = Some(tariff);
@@ -2506,7 +2513,12 @@ fn a_limit_only_moves_if_somebody_says_how_far() {
 /// What nobody knows counts as if it had cost the most that it could.
 #[test]
 fn a_lost_request_still_counts_toward_the_amount() {
-    let tariff = Tariff { usual: Rates { input: 1, cached: 1, written: 1, output: 10 }, long: None, regional: 100 };
+    let tariff = Tariff {
+        usual: Rates { input: 1, cached: 1, written: 1, output: 10 },
+        long: None,
+        regional: 100,
+        search: SEARCH,
+    };
     let mut world = World::recovering();
     world.script.tariff = Some(tariff);
     let cap = 120_000;
@@ -2548,7 +2560,12 @@ fn calls_of_earlier_windows_are_forgotten() {
 /// Then nobody knows what a request can cost, so more money is no way to go on.
 #[test]
 fn a_request_that_has_cost_too_much_is_the_last_one() {
-    let tariff = Tariff { usual: Rates { input: 1, cached: 1, written: 1, output: 10 }, long: None, regional: 100 };
+    let tariff = Tariff {
+        usual: Rates { input: 1, cached: 1, written: 1, output: 10 },
+        long: None,
+        regional: 100,
+        search: SEARCH,
+    };
     let mut world = World::recovering();
     world.script.tariff = Some(tariff);
     let costly = then(|live| {
@@ -2573,7 +2590,12 @@ fn a_request_that_has_cost_too_much_is_the_last_one() {
 /// Somebody can want to spend less than what is gone already. What comes on top of that is still more.
 #[test]
 fn more_money_is_more_than_what_has_been_spent() {
-    let tariff = Tariff { usual: Rates { input: 1, cached: 1, written: 1, output: 10 }, long: None, regional: 100 };
+    let tariff = Tariff {
+        usual: Rates { input: 1, cached: 1, written: 1, output: 10 },
+        long: None,
+        regional: 100,
+        search: SEARCH,
+    };
     let mut world = World::recovering();
     world.script.tariff = Some(tariff);
     world.ask_within(PROBLEM, true, Limits { cost: Some(120_000), ..LIMITS }, vec![say(FIRST), lost()]);

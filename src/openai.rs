@@ -21,15 +21,17 @@ use crate::cancel::Cancel;
 use crate::context::NOTE;
 use crate::context::Room;
 use crate::engine::{
-    Call, Cause, Failure, Fate, Item, Naming, Native, Provider, REPORT, Request, Rest, Sample, Served, Told, Usage,
+    Call, Cause, Failure, Fate, Item, Naming, Native, Provider, REPORT, Request, Rest, Sample, Served, Show, Told,
+    Usage,
 };
 use crate::http::{self, Client, Trouble, is_harmless};
-use crate::price::{Rates, Tariff};
+use crate::price::{self, Rates, Tariff};
 use crate::provider::{
     Credential, EFFORTS, Facts, LIST_BYTES, LIST_TIME, Listed, Meaning, REMOVED, Removals, Thoughts, Traits, ask,
     naming, receive, rejection, tokens, unanswered, with_usage,
 };
 use crate::turn::Reason;
+use crate::web::{self, Act, Counts, Stage, Web};
 
 pub const FACTS: Facts = Facts {
     word: "openai",
@@ -75,7 +77,7 @@ fn tariff(model: &str) -> Option<Tariff> {
     };
     let rates = |[input, cached, written, output]: [i64; 4]| Rates::new(input, cached, written, output);
     // Another region has another address, and Lemma only uses the one that has none.
-    Some(Tariff { usual: rates(usual), long: Some((272_000, rates(long))), regional: 100 })
+    Some(Tariff { usual: rates(usual), long: Some((272_000, rates(long))), regional: 100, search: price::SEARCH })
 }
 
 pub struct OpenAi {
@@ -99,10 +101,10 @@ impl Provider for OpenAi {
         &mut self,
         request: &Request<'_>,
         cancel: &Cancel,
-        text: &mut dyn FnMut(&str),
+        show: &mut dyn FnMut(Show<'_>),
     ) -> Result<Sample, Failure> {
         let mut thoughts = self.measures.then(|| Box::new(sent(request.items)));
-        let reply = self.exchange(request, cancel, text, thoughts.as_deref_mut());
+        let reply = self.exchange(request, cancel, show, thoughts.as_deref_mut());
         match reply {
             Ok(sample) => Ok(Sample { thoughts, ..sample }),
             // What has not left has taken nothing along.
@@ -127,6 +129,12 @@ impl Provider for OpenAi {
         self.native.then_some(native::NATIVE)
     }
 
+    /// Its guide describes both for its current models. Whether a plan can do it depends on the model and the account, and
+    /// nothing but the answer to a question says so.
+    fn searches(&self, web: Web) -> bool {
+        web.is_on()
+    }
+
     fn is_timed(&self, items: &[Item]) -> bool {
         native::is_timed(items)
     }
@@ -137,7 +145,7 @@ impl OpenAi {
         &mut self,
         request: &Request<'_>,
         cancel: &Cancel,
-        text: &mut dyn FnMut(&str),
+        show: &mut dyn FnMut(Show<'_>),
         thoughts: Option<&mut Thoughts>,
     ) -> Result<Sample, Failure> {
         let unsent = |failure| Failure { fate: Fate::Unsent, ..failure };
@@ -158,7 +166,9 @@ impl OpenAi {
             return Err(rejection(response, explain));
         }
         let mut reply = Reply { thoughts, is_native: request.is_native, ..Reply::default() };
-        let result = receive(response, COMPLETED, text, &mut |event, text| reply.event(event, text));
+        let result = receive(response, COMPLETED, show, &mut |event, show| reply.event(event, show));
+        let web = reply.web();
+        let result = result.map_err(|failure| Failure { web, ..failure });
         with_usage(result, reply.has_odd_usage)
     }
 }
@@ -302,12 +312,14 @@ fn body(model: &str, effort: Option<&str>, instructions: &str, request: &Request
         /// The tools stay where they are, so everything that was read before can be found again.
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_choice: Option<&'a str>,
-        /// The rest is only for a question that OpenAI itself keeps the model at.
+        /// Only what runs at OpenAI. Everything else is offered where it belongs in the history.
         #[serde(skip_serializing_if = "Option::is_none")]
-        tools: Option<[Clock<'a>; 1]>,
-        /// OpenAI's guide for this asks for the thoughts by name, although they come without it as well.
+        tools: Option<[Hosted<'a>; 1]>,
+        /// The addresses of what a search has brought come only if somebody asks for them. The thoughts come without it as
+        /// well, but nobody says that they still do for whoever asks for something else.
         #[serde(skip_serializing_if = "Option::is_none")]
-        include: Option<[&'a str; 1]>,
+        include: Option<&'a [&'a str]>,
+        /// This is only for a question that OpenAI itself keeps the model at.
         #[serde(skip_serializing_if = "Option::is_none")]
         max_tool_calls: Option<u64>,
     }
@@ -318,8 +330,11 @@ fn body(model: &str, effort: Option<&str>, instructions: &str, request: &Request
         Native(&'a RawValue),
     }
     #[derive(Serialize)]
-    struct Clock<'a> {
+    struct Hosted<'a> {
         r#type: &'a str,
+        /// Whether a search may fetch anything, or has to do with what OpenAI has kept.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        external_web_access: Option<bool>,
     }
     let is_native = request.is_native;
     let reasoning = match effort {
@@ -332,6 +347,15 @@ fn body(model: &str, effort: Option<&str>, instructions: &str, request: &Request
     let has_tools = || request.items.iter().any(|item| matches!(item, Item::Offer(_)));
     let tool_choice = (request.only_words && has_tools()).then_some("none");
     let (store, stream) = (false, true);
+    let hosted = |r#type, external_web_access| Some([Hosted { r#type, external_web_access }]);
+    const SOUGHT: [&str; 2] = ["reasoning.encrypted_content", "web_search_call.action.sources"];
+    // A model that does not think can turn down a request that asks for its thoughts.
+    let sought = if effort.is_some() { &SOUGHT[..] } else { &SOUGHT[1..] };
+    let (tools, include) = match request.web {
+        _ if is_native => (hosted("clock", None), Some(&["reasoning.encrypted_content"][..])),
+        Web::Off => (None, None),
+        web => (hosted("web_search", Some(web == Web::Live)), Some(sought)),
+    };
     let body = Body {
         model,
         input,
@@ -341,8 +365,8 @@ fn body(model: &str, effort: Option<&str>, instructions: &str, request: &Request
         max_output_tokens,
         service_tier,
         tool_choice,
-        tools: is_native.then_some([Clock { r#type: "clock" }]),
-        include: is_native.then_some(["reasoning.encrypted_content"]),
+        tools,
+        include,
         max_tool_calls: is_native.then_some(native::LOOKS),
     };
     serde_json::to_vec(&body).expect("plain data")
@@ -412,6 +436,8 @@ struct Reply<'a> {
     /// Like [`Course::has_odd_usage`].
     has_odd_usage: bool,
     is_native: bool,
+    /// The searches and pages that somebody has been told of, by their places. Those are true that have ended.
+    looked: BTreeMap<usize, bool>,
 }
 
 #[derive(Deserialize)]
@@ -443,7 +469,7 @@ struct Part {
 
 impl Reply<'_> {
     /// Takes one event and returns the complete response with the last one.
-    fn event(&mut self, data: &[u8], text: &mut dyn FnMut(&str)) -> Result<Option<Sample>, Failure> {
+    fn event(&mut self, data: &[u8], show: &mut dyn FnMut(Show<'_>)) -> Result<Option<Sample>, Failure> {
         #[derive(Deserialize)]
         struct Kind<'a> {
             #[serde(borrow, default, rename = "type")]
@@ -480,11 +506,17 @@ impl Reply<'_> {
         match &*kind {
             "response.output_text.delta" | "response.refusal.delta" => {
                 let Delta { output_index, delta } = parse(data)?;
-                self.show(output_index, &delta, text);
+                self.show(output_index, &delta, show);
+            }
+            // The other events about a search say nothing more than these two.
+            "response.output_item.added" => {
+                if let Ok(Done { output_index, item }) = parse(data) {
+                    self.look(output_index, &item, true, show);
+                }
             }
             "response.output_item.done" => {
                 let Done { output_index, item } = parse(data)?;
-                self.keep(output_index, item, text)?;
+                self.keep(output_index, item, show)?;
             }
             COMPLETED => {
                 // Nobody can read it, but the provider has said that this is all.
@@ -502,7 +534,7 @@ impl Reply<'_> {
                 let mut rest = response.output.into_iter().flatten().enumerate();
                 let kept = rest.try_for_each(|(index, item)| match self.items.contains_key(&index) {
                     true => Ok(()),
-                    false => self.keep(index, item, text),
+                    false => self.keep(index, item, show),
                 });
                 if let Some(thoughts) = &mut self.thoughts {
                     thoughts.returned = Some(self.items.values().filter(|item| sealed(item).is_some()).count() as u32);
@@ -527,7 +559,7 @@ impl Reply<'_> {
                 // Hours of work can be complete although the response is not.
                 let goes_on = self.is_native && ["reasoning_deadline_exceeded", "max_output_tokens"].contains(&code);
                 if goes_on {
-                    self.catch_up(&event["response"]["output"], text);
+                    self.catch_up(&event["response"]["output"], show);
                 }
                 let (rest, refused) = if goes_on { self.rest() } else { (None, false) };
                 // Whoever has declined does not get the same question again.
@@ -567,37 +599,62 @@ impl Reply<'_> {
         }
     }
 
-    fn show(&mut self, index: usize, piece: &str, text: &mut dyn FnMut(&str)) {
+    fn show(&mut self, index: usize, piece: &str, show: &mut dyn FnMut(Show<'_>)) {
         if piece.is_empty() {
             return;
         }
         if self.shown.last() != Some(&index) {
             if !self.shown.is_empty() {
-                text("\n\n");
+                show(Show::Text("\n\n"));
             }
             self.shown.push(index);
         }
-        text(piece);
+        show(Show::Text(piece));
     }
 
-    fn keep(&mut self, index: usize, item: Box<RawValue>, text: &mut dyn FnMut(&str)) -> Result<(), Failure> {
+    /// Tells of a search or a page once when it begins and once when it has ended.
+    fn look(&mut self, index: usize, item: &RawValue, has_begun: bool, show: &mut dyn FnMut(Show<'_>)) {
+        let is_known = |ended: &bool| *ended || has_begun;
+        if !item.get().contains("\"web_search_call\"") || self.looked.get(&index).is_some_and(is_known) {
+            return;
+        }
+        let act = serde_json::from_str(item.get()).ok().and_then(|item| web::act(&item, &mut Vec::new()));
+        if let Some(act) = act {
+            self.looked.insert(index, !has_begun);
+            show(Show::Web(&if has_begun { Act { stage: Stage::Begun, ..act } } else { act }));
+        }
+    }
+
+    /// What the provider has looked at. Of whatever has not ended, nobody knows more than that it had begun.
+    fn web(&self) -> Option<Box<Counts>> {
+        let ended = self.items.values().filter(|item| item.get().contains("\"web_search_call\""));
+        let mut counts = Counts::default();
+        for act in ended.filter_map(|item| web::act(&serde_json::from_str(item.get()).ok()?, &mut Vec::new())) {
+            counts.count(&act);
+        }
+        counts.others += self.looked.iter().filter(|(index, _)| !self.items.contains_key(index)).count() as u32;
+        Some(counts).filter(Counts::is_any).map(Box::new)
+    }
+
+    fn keep(&mut self, index: usize, item: Box<RawValue>, show: &mut dyn FnMut(Show<'_>)) -> Result<(), Failure> {
         if let Output::Message { content, .. } = parse(item.get().as_bytes())?
             && !self.shown.contains(&index)
         {
-            self.show(index, &words(&content), text);
+            self.show(index, &words(&content), show);
         }
+        self.look(index, &item, false, show);
         self.items.insert(index, item);
         Ok(())
     }
 
     /// Takes over what only the end of a response has. An item that does not say how far it has come may have broken off.
-    fn catch_up(&mut self, output: &Value, text: &mut dyn FnMut(&str)) {
+    fn catch_up(&mut self, output: &Value, show: &mut dyn FnMut(Show<'_>)) {
         for (index, item) in output.as_array().into_iter().flatten().enumerate() {
             if item["status"].is_string()
                 && !self.items.contains_key(&index)
                 && let Ok(item) = serde_json::value::to_raw_value(item)
             {
-                let _ = self.keep(index, item, text);
+                let _ = self.keep(index, item, show);
             }
         }
     }
@@ -626,7 +683,8 @@ impl Reply<'_> {
         if sample.text.is_empty() && sample.calls.is_empty() && !sample.refused {
             return Err(Failure::new(Reason::Incomplete, "empty_response"));
         }
-        Ok(Sample { replay: std::mem::take(&mut self.items).into_values().collect(), ..sample })
+        let web = self.web().map(|counts| *counts).unwrap_or_default();
+        Ok(Sample { replay: std::mem::take(&mut self.items).into_values().collect(), web, ..sample })
     }
 
     /// What the finished items say.
@@ -852,7 +910,8 @@ fn meant(code: &str) -> Option<&'static str> {
 /// Whether this is the name of a field in Lemma's requests, such as `input[1].tools`. That includes what is in the items of
 /// a model, because those go back with every request.
 fn is_field(name: &str) -> bool {
-    const FIELDS: [&str; 33] = [
+    const FIELDS: [&str; 43] = [
+        "action",
         "annotations",
         "arguments",
         "call_id",
@@ -861,7 +920,9 @@ fn is_field(name: &str) -> bool {
         "description",
         "effort",
         "encrypted_content",
+        "end_index",
         "experimental",
+        "external_web_access",
         "id",
         "include",
         "input",
@@ -872,20 +933,27 @@ fn is_field(name: &str) -> bool {
         "name",
         "output",
         "parameters",
+        "pattern",
         "persistent",
         "phase",
+        "queries",
+        "query",
         "reasoning",
         "role",
         "service_tier",
+        "sources",
+        "start_index",
         "status",
         "store",
         "stream",
         "strict",
         "summary",
         "text",
+        "title",
         "tool_choice",
         "tools",
         "type",
+        "url",
     ];
     let is_part = |part: &str| {
         let (field, index) = part.split_once('[').unwrap_or((part, "0]"));
@@ -922,7 +990,7 @@ mod tests {
     }
 
     fn request(items: &[Item]) -> Request<'_> {
-        Request { items, deadline: None, output: None, only_words: false, is_native: false }
+        Request { items, deadline: None, output: None, only_words: false, is_native: false, web: Web::Off }
     }
 
     /// The words are the ones that users have reported. Nothing but the verdict is left of them.
@@ -1081,6 +1149,125 @@ mod tests {
     }
 
     #[test]
+    fn a_search_is_offered_only_if_somebody_allows_it_and_changes_nothing_else() {
+        let tool = Tool { name: "note", about: "Notes.", schema: r#"{"type":"object","properties":{}}"# };
+        let items = [Item::User("prove it".into()), Item::Offer(tool)];
+        let send = |web| {
+            let request = Request { web, ..request(&items) };
+            String::from_utf8(body("gpt-x", Some("high"), "be brief", &request)).unwrap()
+        };
+        let off = send(Web::Off);
+        for word in ["web", "\"tools\":[{\"type\":\"web", "include", "external"] {
+            assert!(!off.contains(word), "{word}");
+        }
+        for (web, is_live) in [(Web::Live, true), (Web::Cached, false)] {
+            // It comes last, so everything before it is what it would have been.
+            let more = format!(
+                r#""tools":[{{"type":"web_search","external_web_access":{is_live}}}],"include":["reasoning.encrypted_content","web_search_call.action.sources"]"#
+            );
+            assert_eq!(send(web), format!("{},{more}}}", off.strip_suffix('}').unwrap()));
+        }
+        // A native question has the clock and nothing else.
+        let native = Request { web: Web::Live, is_native: true, ..request(&items) };
+        let native = String::from_utf8(body("gpt-x", None, "", &native)).unwrap();
+        assert!(!native.contains("web_search") && native.contains("clock"));
+    }
+
+    fn looking(id: &str, status: &str, action: Value) -> Value {
+        json!({"type": "web_search_call", "id": id, "status": status, "action": action})
+    }
+
+    fn added(index: u32, item: &Value) -> Value {
+        json!({"type": "response.output_item.added", "output_index": index, "item": item})
+    }
+
+    #[test]
+    fn a_search_shows_when_it_begins_and_when_it_ends_and_goes_back_as_it_came() {
+        let search = looking(
+            "ws_1",
+            "completed",
+            json!({"type": "search", "query": "one", "queries": ["one", "two"],
+            "sources": [{"type": "url", "url": "https://example.org/a"}], "new": {"field": 1}}),
+        );
+        let open = looking("ws_2", "completed", json!({"type": "open_page", "url": "https://example.org/a"}));
+        let find = looking(
+            "ws_3",
+            "completed",
+            json!({"type": "find_in_page", "url": "https://example.org/a", "pattern": "x"}),
+        );
+        let answer = json!({"type": "message", "id": "msg", "role": "assistant", "status": "completed",
+            "phase": "final_answer", "content": [{"type": "output_text", "text": "It holds.", "annotations": [
+                {"type": "url_citation", "url": "https://example.org/a", "title": "A", "start_index": 0, "end_index": 9}]}]});
+        let state = |name: &str| json!({"type": format!("response.web_search_call.{name}"), "output_index": 0, "item_id": "ws_1"});
+        let begun = json!({"type": "web_search_call", "id": "ws_1", "status": "in_progress"});
+        let output = [search.clone(), open.clone(), find.clone(), answer.clone()];
+        let events = [
+            added(0, &begun),
+            state("in_progress"),
+            state("searching"),
+            // Somebody can say the same twice.
+            added(0, &begun),
+            state("completed"),
+            done(0, &search),
+            done(0, &search),
+            done(1, &open),
+            delta(3, "It holds."),
+            json!({"type": "response.output_text.annotation.added", "output_index": 3, "annotation": {}}),
+            done(3, &answer),
+            // One of them only comes with the end.
+            completed(&output),
+        ];
+        let (end, shown) = play(&events);
+        let sample = end.unwrap().unwrap();
+        assert_eq!(shown, "[Other Begun][Search Done][Open Done]It holds.[Find Done]");
+        assert_eq!(sample.text, "It holds.");
+        assert_eq!(sample.web, Counts { searches: 1, queries: 2, pages: 1, finds: 1, ..Counts::default() });
+        assert!(sample.calls.is_empty() && !sample.continues, "nobody here has to answer a search");
+        let replay: Vec<Value> = sample.replay.iter().map(|item| serde_json::from_str(item.get()).unwrap()).collect();
+        assert_eq!(replay, output);
+        let body = body("gpt-x", None, "", &request(&[Item::User("hi".into()), Item::Model(sample.replay)]));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["input"].as_array().unwrap()[2..], output);
+    }
+
+    #[test]
+    fn a_search_that_fails_or_makes_no_sense_takes_no_answer_away() {
+        for (item, looked) in [
+            (
+                looking("ws", "failed", json!({"type": "search", "query": "one"})),
+                Counts { searches: 1, queries: 1, failed: 1, ..Counts::default() },
+            ),
+            (looking("ws", "completed", Value::Null), Counts { others: 1, ..Counts::default() }),
+            (looking("ws", "completed", json!("search")), Counts { others: 1, ..Counts::default() }),
+            (looking("ws", "completed", json!({"type": "dream", "url": 7})), Counts { others: 1, ..Counts::default() }),
+            (
+                looking("ws", "completed", json!({"type": "search", "queries": [1, "", null]})),
+                Counts { searches: 1, ..Counts::default() },
+            ),
+        ] {
+            let output = [item.clone(), message(json!("final_answer"), "It holds.")];
+            let sample = play(&[added(0, &item), done(0, &item), completed(&output)]).0.unwrap().unwrap();
+            assert_eq!((sample.text.as_str(), sample.web), ("It holds.", looked), "{item}");
+        }
+        // Nothing but searches is no answer.
+        let only = [looking("ws", "completed", json!({"type": "search"}))];
+        let failure = play(&[completed(&only)]).0.unwrap().unwrap_err();
+        assert_eq!((failure.fate, &*failure.code), (Fate::Ended, "empty_response"));
+    }
+
+    #[test]
+    fn what_was_searched_for_a_response_that_broke_off_is_still_counted() {
+        let mut reply = Reply::default();
+        let search = looking("ws_1", "completed", json!({"type": "search", "query": "one"}));
+        for event in [done(0, &search), added(1, &json!({"type": "web_search_call", "id": "ws_2"})), delta(2, "It")] {
+            assert!(reply.event(event.to_string().as_bytes(), &mut |_| {}).unwrap().is_none());
+        }
+        // Of the second one, nobody knows more than that it had begun.
+        assert_eq!(reply.web().as_deref(), Some(&Counts { searches: 1, queries: 1, others: 1, ..Counts::default() }));
+        assert_eq!(Reply::default().web(), None);
+    }
+
+    #[test]
     fn a_native_request_says_so_and_leaves_the_effort_to_the_model() {
         let tool = Tool { name: "check", about: "Checks.", schema: r#"{"type":"object","properties":{}}"# };
         let items = [Item::Offer(tool), Item::User("prove it".into())];
@@ -1145,7 +1332,10 @@ mod tests {
     fn play(events: &[Value]) -> (Option<Result<Sample, Failure>>, String) {
         let (mut reply, mut shown) = (Reply::default(), String::new());
         for event in events {
-            let result = reply.event(event.to_string().as_bytes(), &mut |text| shown.push_str(text));
+            let result = reply.event(event.to_string().as_bytes(), &mut |show| match show {
+                Show::Text(text) => shown.push_str(text),
+                Show::Web(act) => shown.push_str(&format!("[{:?} {:?}]", act.what, act.stage)),
+            });
             if let Some(end) = result.transpose() {
                 return (Some(end), shown);
             }

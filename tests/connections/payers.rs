@@ -227,7 +227,7 @@ fn a_refused_renewal_leaves_no_persist_behind() {
     let mut desk = Desk::at(&world);
     desk.ready();
     desk.enter("/persist on");
-    holds(&desk.enter("/model"), &["Is the clock of this computer right?", "Persist off · /help"]);
+    holds(&desk.enter("/model"), &["Is the clock of this computer right?", dialogs::AT_FIRST]);
     holds(&desk.enter("hello"), &["You are signed out of ChatGPT."]);
     assert_eq!(world.questions().len(), 0);
     desk.leave();

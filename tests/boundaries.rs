@@ -11,7 +11,7 @@ use lemma::cancel::Cancel;
 use lemma::cancel::lock;
 use lemma::connect::Connection;
 use lemma::demo::{QUESTION, Script, SquareZero};
-use lemma::engine::{Checked, Checker, Failure, Item, Provider, Request, Sample, Tool};
+use lemma::engine::{Checked, Checker, Failure, Item, Provider, Request, Sample, Show, Tool};
 use lemma::stdio::{self, Host};
 use lemma::store::{self, Store};
 use serde_json::{Value, json};
@@ -65,7 +65,7 @@ impl Provider for Gated {
         &mut self,
         request: &Request<'_>,
         cancel: &Cancel,
-        text: &mut dyn FnMut(&str),
+        text: &mut dyn FnMut(Show<'_>),
     ) -> Result<Sample, Failure> {
         let number = REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
         match request.items.last() {
@@ -79,7 +79,7 @@ impl Provider for Gated {
                     if number == 16 {
                         hold("flooding");
                     }
-                    text(&"x".repeat(16_000));
+                    text(Show::Text(&"x".repeat(16_000)));
                 }
             }
             _ => {}

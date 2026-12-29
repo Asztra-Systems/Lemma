@@ -613,6 +613,7 @@ impl Session {
         if recovers {
             let is_there = head.wants("workspace");
             let executes = is_there && head.wants(workspace::EXECUTION) && (self.host.executes)();
+            all.extend(head.wants("web").then_some("web"));
             all.extend(workspace::capabilities(|name| head.wants(name) && (is_there || name == "models"), executes));
         }
         all
@@ -738,7 +739,9 @@ impl Session {
                     Event::Attempt(attempt) => send(&|seq| line(Body::Attempt { run, seq, attempt })),
                     // Only a saved run can be amended, and only its host can read what a record leaves out.
                     Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } => {}
-                    Event::Hosted(_) | Event::Rolled(_) | Event::Withheld | Event::Drafted(_) | Event::Settled(..) => {}
+                    // Nobody has allowed a search here.
+                    Event::Hosted(_) | Event::Rolled(_) | Event::Withheld | Event::Web(_) => {}
+                    Event::Drafted(_) | Event::Settled(..) => {}
                 }
             })
         }));
@@ -756,6 +759,7 @@ impl Session {
             checks: 0,
             attempts: 0,
             idle: Idle::default(),
+            begins: 0,
             draft: None,
             is_open: false,
             is_lost: false,
@@ -801,7 +805,7 @@ fn pieces(mut text: &str, limit: usize) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Failure, Provider, Request, Sample};
+    use crate::engine::{Failure, Provider, Request, Sample, Show};
     use std::io::{BufReader, Cursor, Read};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
@@ -858,7 +862,12 @@ mod tests {
     struct Flood(Sender<&'static str>);
 
     impl Provider for Flood {
-        fn sample(&mut self, _: &Request<'_>, cancel: &Cancel, text: &mut dyn FnMut(&str)) -> Result<Sample, Failure> {
+        fn sample(
+            &mut self,
+            _: &Request<'_>,
+            cancel: &Cancel,
+            text: &mut dyn FnMut(Show<'_>),
+        ) -> Result<Sample, Failure> {
             // Large pieces, so that the text alone fills the queue as soon as text and framing together do.
             let piece = "x".repeat(16_000);
             for number in 0.. {
@@ -868,7 +877,7 @@ mod tests {
                 if number == TEXT_BYTES / piece.len() {
                     self.0.send("overflowing").unwrap();
                 }
-                text(&piece);
+                text(Show::Text(&piece));
             }
             self.0.send("stopped").unwrap();
             Err(Failure::new(Reason::Stopped, "stopped"))
@@ -992,12 +1001,12 @@ mod tests {
     struct Quick(u32);
 
     impl Provider for Quick {
-        fn sample(&mut self, _: &Request<'_>, _: &Cancel, text: &mut dyn FnMut(&str)) -> Result<Sample, Failure> {
+        fn sample(&mut self, _: &Request<'_>, _: &Cancel, text: &mut dyn FnMut(Show<'_>)) -> Result<Sample, Failure> {
             self.0 = self.0.wrapping_sub(1);
             if self.0 == 0 {
                 std::panic::resume_unwind(Box::new(()));
             }
-            text("Hello!");
+            text(Show::Text("Hello!"));
             Ok(Sample { text: format!("Hello {}!", self.0), ..Sample::default() })
         }
     }

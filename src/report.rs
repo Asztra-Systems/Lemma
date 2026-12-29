@@ -16,6 +16,7 @@ use crate::provider::{self, REMOVED, Removals, Thoughts};
 use crate::screen::{count, grouped};
 use crate::store::{self, wall};
 use crate::turn::Reason;
+use crate::web::{Counts, Web};
 use crate::{price, screen};
 
 /// What a run was to be. Whatever is missing was left to the model, or there is no model.
@@ -25,6 +26,7 @@ pub struct Plan {
     pub effort: Option<&'static str>,
     pub mode: Mode,
     pub limits: Limits,
+    pub web: Web,
 }
 
 /// Makes a file that has not been there. Nothing that somebody has is ever written over.
@@ -103,7 +105,7 @@ impl Report {
             Event::Rolled(_) => self.condensed += 1,
             Event::Settled(settled, asked) => self.settled.push(((*settled).clone(), *asked)),
             Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } | Event::Hosted(_) => {}
-            Event::Withheld | Event::Drafted(_) => {}
+            Event::Withheld | Event::Drafted(_) | Event::Web(_) => {}
         }
     }
 
@@ -209,7 +211,18 @@ impl Report {
         if *mode == Mode::Native {
             report["native"] = true.into();
         }
+        let looked = self.looked();
+        if self.plan.web.is_on() || looked.is_any() {
+            // Only numbers. What was searched for is nobody's business here.
+            report["web"] = json!({"asked": self.plan.web.word(), "looked": looked});
+        }
         report
+    }
+
+    fn looked(&self) -> Counts {
+        let mut looked = Counts::default();
+        self.settled.iter().for_each(|(settled, _)| looked.add(&settled.looked));
+        looked
     }
 
     /// The effort that somebody has chosen for this. The provider itself manages that of a native question.
@@ -258,6 +271,7 @@ impl Report {
             work += &format!(" {} brought no more than notes.", count(outcome.idle.notes.into(), "response"));
         }
         lines.push(work);
+        lines.extend(self.looked().words().map(|looked| format!("Web: {looked}.")));
         let used = self.used();
         let open = self.settled.iter().filter(|(settled, _)| settled.cost.is_none()).count() as i64;
         match self.cost(outcome) {
@@ -333,6 +347,7 @@ impl Report {
             "http_status": course.and_then(|course| course.status),
             "request_id": course.and_then(|course| course.id),
             "tools": settled.tools,
+            "web": settled.web.is_on().then(|| json!({"allowed": settled.web.word(), "looked": settled.looked})),
             "model": settled.model,
             "effort": settled.effort,
             "calls": is_known.then_some(asked),

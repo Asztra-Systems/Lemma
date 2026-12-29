@@ -11,6 +11,7 @@ use crate::os;
 use crate::report::Report;
 use crate::screen::{self, Escaper, Place};
 use crate::turn::Reason;
+use crate::web::{Research, Web};
 
 pub struct Once {
     pub prompt: String,
@@ -20,12 +21,15 @@ pub struct Once {
     pub counts: bool,
     /// Missing if nobody has asked for one.
     pub report: Option<Report>,
+    /// How far the model may look around in public.
+    pub web: Web,
     /// Gets the last work that is no answer. An empty file, or missing if nobody has asked for one.
     pub attempt: Option<AttemptFile>,
 }
 
 pub fn run(mut once: Once, mut connection: Connection) -> i32 {
     let control = Arc::new(Control::new(once.mode == Mode::Persist, once.limits));
+    control.set_web(once.web);
     let stopper = control.clone();
     os::on_interrupt(Some(Box::new(move || stopper.stop())));
 
@@ -68,6 +72,8 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
         return 1;
     }
     let vendor = connection.auth.map(Auth::vendor);
+    let research = Research::of((1..).zip(&conversation.items));
+    cited(&research, outcome.span()).iter().for_each(|line| note(line));
     let mut notes: Vec<String> = screen::ending(&outcome, vendor, Place::Shell).into_iter().collect();
     if once.counts || outcome.requests > 1 {
         notes.push(format!("{}.", screen::work(&outcome)));
@@ -97,6 +103,17 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
         Reason::Stopped => 130,
         _ => 1,
     }
+}
+
+/// What these items cite, a line for each address. That comes first, because a title can be anything. Nobody but the model
+/// has compared the two.
+fn cited(research: &Research, (after, last): (u64, u64)) -> Vec<String> {
+    let lines = research.cited(after, last).map(|(source, form)| match form.title.as_deref().or(source.title()) {
+        Some(title) => format!("source: {} {title:?}", form.url),
+        None => format!("source: {}", form.url),
+    });
+    let left_out = research.unlisted.iter().filter(|item| **item > after && **item <= last).count();
+    lines.chain(screen::unlisted(left_out)).collect()
 }
 
 /// Writes a line to standard error. A closed standard error is not worth failing for.
@@ -179,6 +196,7 @@ impl Answer {
             Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } | Event::Drafted(_) | Event::Settled(..) => {}
             Event::Rolled(_) => note(screen::ROLLED),
             Event::Hosted(_) => {}
+            Event::Web(act) => act.words().iter().for_each(|words| note(words)),
             Event::Withheld => note(screen::WITHHELD),
             Event::Attempt(number) => {
                 let earlier = self.held.as_mut().map(std::mem::take).unwrap_or_default();

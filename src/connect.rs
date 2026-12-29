@@ -19,6 +19,7 @@ use crate::settings::{self, Choice};
 use crate::store::{self, Party, Refusal};
 use crate::turn::Reason;
 use crate::vault::{Locked, MOMENT, Protected, Vault, is_plain, opaque};
+use crate::web::Web;
 use crate::{anthropic, openai};
 
 #[cfg(feature = "chatgpt")]
@@ -283,6 +284,18 @@ impl Connection {
             _ => {}
         }
         self.allows(limits)
+    }
+
+    /// Whether the model can look around in public like that here. Nobody gets less than they have asked for without knowing.
+    pub fn searches(&self, web: Web, mode: Mode, limits: &Limits) -> Result<(), Refusal> {
+        match web {
+            Web::Off => Ok(()),
+            _ if mode == Mode::Native => Err("web_native"),
+            Web::Cached if self.provider.searches(Web::Live) && !self.provider.searches(web) => Err("web_not_cached"),
+            web if !self.provider.searches(web) => Err("web_unsupported"),
+            _ if limits.cost.is_some() => Err("web_uncapped"),
+            _ => Ok(()),
+        }
     }
 
     /// Whether this can keep to these limits. Nobody accepts a limit that could turn out to be none.

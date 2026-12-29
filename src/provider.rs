@@ -10,10 +10,11 @@ use zeroize::Zeroizing;
 
 use crate::cancel::Cancel;
 use crate::context::Room;
-use crate::engine::{Cause, Failure, Fate, Naming, Sample, Told};
+use crate::engine::{Cause, Failure, Fate, Naming, Sample, Show, Told};
 use crate::http::{self, Client, Course, Response, Trouble, has_key, is_harmless};
 use crate::price::Tariff;
 use crate::turn::{Bound, Reason};
+use crate::web::Web;
 use crate::{anthropic, openai};
 
 /// Everything that one response may send.
@@ -67,6 +68,16 @@ impl Vendor {
     pub fn named(word: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|vendor| vendor.facts().word == word)
     }
+
+    /// Whether a model with these traits can look around in public like that, as far as its provider says. Its account may
+    /// still not allow it, and only the answer to a question says so. Anthropic cannot be told to stay with what it has
+    /// kept from before.
+    pub fn searches(self, web: Web, traits: &Traits) -> bool {
+        match self {
+            Self::OpenAi => web.is_on(),
+            Self::Anthropic => web == Web::Live && traits.web != Some(false),
+        }
+    }
 }
 
 /// How much a model may think, for requests and for people.
@@ -87,6 +98,8 @@ pub struct Traits {
     pub output: Option<u64>,
     /// It can call tools. Persist needs that.
     pub tools: bool,
+    /// It can search the web at its provider. Missing if nobody has said anything about that.
+    pub web: Option<bool>,
 }
 
 impl Traits {
@@ -182,14 +195,14 @@ pub fn ask(
 
 /// Takes the data of one event and returns the complete response with the last one. Whatever a person can read goes to
 /// the function that comes along.
-type Take<'a> = dyn FnMut(&[u8], &mut dyn FnMut(&str)) -> Result<Option<Sample>, Failure> + 'a;
+type Take<'a> = dyn FnMut(&[u8], &mut dyn FnMut(Show<'_>)) -> Result<Option<Sample>, Failure> + 'a;
 
 /// Reads a stream until `event` returns the complete response. Whatever comes after that is of no interest. `complete` is
 /// the event with which this provider ends a response, unless it says something else.
 pub fn receive(
     mut response: Response,
     complete: &'static str,
-    text: &mut dyn FnMut(&str),
+    show: &mut dyn FnMut(Show<'_>),
     event: &mut Take<'_>,
 ) -> Result<Sample, Failure> {
     let trace = trace(&response);
@@ -202,9 +215,11 @@ pub fn receive(
             let (at, mut end) = (response.course.data, None);
             let taken = decoder.push(&chunk, &mut |data| {
                 if end.is_none() {
-                    let result = event(data, &mut |words| {
-                        first = first.or(at);
-                        text(words);
+                    let result = event(data, &mut |part| {
+                        if matches!(part, Show::Text(_)) {
+                            first = first.or(at);
+                        }
+                        show(part);
                     });
                     if result.as_ref().map_or_else(|failure| failure.fate == Fate::Ended, |_| true) {
                         (events, first_event, last) = (events + 1, first_event.or(at), at);
@@ -354,6 +369,7 @@ pub fn rejection(mut response: Response, explain: fn(u16, &Value) -> Meaning) ->
         course: Some(Box::new(course)),
         thoughts: None,
         rest: None,
+        web: None,
     }
 }
 

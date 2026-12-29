@@ -4,8 +4,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cancel::Cancel;
-use crate::engine::{Call, Checked, Checker, Failure, Item, Provider, REPORT, Request, Sample, Tool};
+use crate::engine::{Call, Checked, Checker, Failure, Item, Provider, REPORT, Request, Sample, Show, Tool};
 use crate::turn::{Bound, Reason};
+#[cfg(test)]
+use crate::web::Web;
 
 pub const QUESTION: &str = "Find a nonzero element whose square is zero in ℚ[x]/(x²), and check it.";
 
@@ -18,7 +20,7 @@ impl Provider for Script {
         &mut self,
         request: &Request<'_>,
         cancel: &Cancel,
-        text: &mut dyn FnMut(&str),
+        text: &mut dyn FnMut(Show<'_>),
     ) -> Result<Sample, Failure> {
         let start = request.items.iter().rposition(|item| matches!(item, Item::User(_))).unwrap_or(0);
         let turn = &request.items[start..];
@@ -38,7 +40,7 @@ impl Provider for Script {
         match (prompt.trim().trim_end_matches(['.', '!', '?']).to_lowercase().as_str(), received) {
             ("hello" | "hi", _) => settled(say("Hello!", text)),
             ("wait", _) => {
-                text("Waiting until you stop me.");
+                text(Show::Text("Waiting until you stop me."));
                 Err(halted(cancel.wait_until(request.deadline)))
             }
             ("count", _) => {
@@ -46,7 +48,7 @@ impl Provider for Script {
                     if cancel.tripped() {
                         return Err(halted(true));
                     }
-                    text(&format!("{number}\n"));
+                    text(Show::Text(&format!("{number}\n")));
                 }
                 settled(say("That is all of them.", text))
             }
@@ -69,8 +71,8 @@ impl Provider for Script {
 }
 
 /// Streams a complete reply word by word.
-fn say(reply: &str, text: &mut dyn FnMut(&str)) -> Sample {
-    reply.split_inclusive(' ').for_each(text);
+fn say(reply: &str, text: &mut dyn FnMut(Show<'_>)) -> Sample {
+    reply.split_inclusive(' ').for_each(|word| text(Show::Text(word)));
     Sample { text: reply.into(), ..Sample::default() }
 }
 
@@ -179,7 +181,7 @@ mod tests {
             Event::Check { result, .. } => checks.push(result.accepted),
             Event::Attempt(_) | Event::Amended(_) => text.push('|'),
             Event::Left(_) | Event::Addressed { .. } | Event::Rolled(_) => {}
-            Event::Hosted(_) | Event::Withheld | Event::Drafted(_) | Event::Settled(..) => {}
+            Event::Hosted(_) | Event::Withheld | Event::Web(_) | Event::Drafted(_) | Event::Settled(..) => {}
         });
         (outcome, text, checks)
     }
@@ -246,7 +248,14 @@ mod tests {
             if offered {
                 items.insert(0, Item::Offer(REPORT));
             }
-            let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
+            let request = Request {
+                items: &items,
+                deadline: None,
+                output: None,
+                only_words: false,
+                is_native: false,
+                web: Web::Off,
+            };
             Script.sample(&request, &Cancel::default(), &mut |_| {}).unwrap()
         };
         assert!(hello(false).calls.is_empty());
@@ -270,7 +279,8 @@ mod tests {
             Item::Model(Vec::new()),
             Item::Result { call: "call_2".into(), output: "{}".into(), failed: false },
         ];
-        let request = Request { items: &items, deadline: None, output: None, only_words: false, is_native: false };
+        let request =
+            Request { items: &items, deadline: None, output: None, only_words: false, is_native: false, web: Web::Off };
         let sample = Script.sample(&request, &Cancel::default(), &mut |_| {}).unwrap();
         assert!(sample.text.contains("no accepted witness"), "{}", sample.text);
     }

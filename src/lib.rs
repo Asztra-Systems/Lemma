@@ -30,4 +30,5 @@ pub mod stdio;
 pub mod store;
 pub mod turn;
 pub mod vault;
+pub mod web;
 pub mod workspace;

@@ -4,6 +4,7 @@
 //! can reach a run that is waiting for its model. Ctrl+C arrives on a third one, and only that decides what it means.
 //! A terminal that can show more than lines gets a [place to write](crate::live) that stays, with a thread of its own.
 
+mod public;
 mod saved;
 mod setup;
 
@@ -27,6 +28,7 @@ use crate::report::Log;
 use crate::screen::{self, Escaper, Line, Look, Place, Wrap};
 use crate::settings::{self, Choice};
 use crate::store::Store;
+use crate::web::Web;
 
 /// Longer lines are hard to read.
 const PROSE: usize = 97;
@@ -63,6 +65,10 @@ const HELP: &str = "\
 /pause         Let the current step finish and then wait
 /resume        Go on with what is paused or was not sent. More for it: /resume 15m 10 $2
 /attempt       Show the last work on a question that has no answer
+/web           Choose whether the model can look things up: /web live, cached or off
+/research TEXT Look into something without anything else from this conversation
+/back          Go back from there
+/sources       Show what was looked up, and what became of it
 /now TEXT      Add this to the question that is being answered or paused
 /queue TEXT    Ask this next. During an answer, plain messages do the same
 /status        Show what is going on, who pays and what is left
@@ -105,10 +111,15 @@ pub fn run(
         paper,
         mode: Mode::Usual,
         preset: settings::Preset::default(),
+        web: Web::Off,
+        here: None,
+        is_turned_down: false,
+        aside: None,
         log,
     };
     if let Some(services) = &chat.services {
-        chat.preset = settings::load(&services.home).persist;
+        let settings = settings::load(&services.home);
+        (chat.web, chat.preset) = (settings.web(), settings.persist);
     }
     let problem = match id.map(|id| chat.open(id)) {
         None => chat.resume().err(),
@@ -183,6 +194,13 @@ struct Chat {
     mode: Mode,
     /// What it may use then, unless it is a usual one.
     preset: settings::Preset,
+    /// How far the model may look around in public, and what counts instead for the conversation that is here.
+    web: Web,
+    here: Option<Web>,
+    /// The provider has said that it has no search for this model or account.
+    is_turned_down: bool,
+    /// The conversation that a question with one of its own has left behind.
+    aside: Option<public::Aside>,
     /// Missing if nobody has asked for one.
     log: Option<Log>,
 }
@@ -259,9 +277,10 @@ impl Chat {
     /// What there is to know and to do around the place to write.
     fn scene(&mut self) -> Scene {
         let paused = self.standing_question();
+        let web = self.web_state();
         let mut menu = Vec::new();
         let mut offer = |is_offered: bool, name: &'static str, about: &'static str| {
-            menu.extend(is_offered.then_some(Entry { name, about, takes_text: false }));
+            menu.extend(is_offered.then_some(Entry { name, about, takes_text: name == "/research" }));
         };
         let connection = self.connection.as_ref();
         let has_accounts = self.services.is_some();
@@ -279,6 +298,10 @@ impl Chat {
         offer(connection.is_some() && has_accounts, "/model", "Choose the model");
         offer(connection.is_some() && has_accounts, "/effort", "Choose how much the model thinks");
         offer(connection.is_some(), "/limits", "See or change what Persist may use");
+        offer(connection.is_some() && has_accounts, "/web", "Choose whether the model can look things up");
+        offer(connection.is_some() && has_accounts, "/research", "Look into something without the rest of this");
+        offer(self.aside.is_some(), "/back", "Go back to the conversation from before");
+        offer(self.open.is_some() && has_accounts, "/sources", "Show what was looked up, and what became of it");
         offer(connection.is_some(), "/status", "Show what is going on, who pays and what is left");
         offer(connection.is_some() && self.open.is_some(), "/usage", "Show what this conversation has used");
         offer(self.open.is_some(), "/attempt", "Show the last work on a question that has no answer");
@@ -294,6 +317,10 @@ impl Chat {
         state.push(if self.mode == Mode::Usual { "Persist off".into() } else { "Persist on".into() });
         if self.mode != Mode::Usual {
             state.push(format!("up to {}", screen::either(&screen::limits(&self.limits()))));
+        }
+        state.extend(web.map(str::to_owned));
+        if self.aside.is_some() {
+            state.push("/back to the other conversation".into());
         }
         let billing = connection.auth.map_or(&[][..], Auth::billing).iter().map(|part| (*part).to_owned()).collect();
         let suggestion = if self.conversation.items.is_empty() { connection.suggestion } else { "" };
@@ -324,6 +351,8 @@ impl Chat {
                 Mode::Native => None,
             });
             state.extend(limits.iter().map(String::as_str));
+            state.extend(self.web_state());
+            state.extend(self.aside.as_ref().map(|_| "/back"));
             state.push("/help");
             let billing = connection.auth.map_or(&[][..], Auth::billing);
             for parts in [&state[..], billing] {
@@ -352,7 +381,9 @@ impl Chat {
             }
             // These have panels, and those say everything.
             let is_panel = matches!(command, Command::Account | Command::Model | Command::Effort);
-            let is_panel = is_panel || command == Command::Limits && rest(&text).is_empty();
+            let is_panel = is_panel || matches!(command, Command::Limits | Command::Web) && rest(&text).is_empty();
+            // What it asks is shown as a question.
+            let is_panel = is_panel || command == Command::Research && !rest(&text).is_empty();
             if !is_panel && command != Command::Quit {
                 live.echo(&text);
             }
@@ -383,7 +414,15 @@ impl Chat {
 
     fn entered(&mut self, line: String) -> Result<(), Leave> {
         let command = Command::of(&line);
-        let needs_nobody = [Command::Account, Command::Attempt, Command::Status, Command::Help, Command::Quit];
+        let needs_nobody = [
+            Command::Account,
+            Command::Attempt,
+            Command::Sources,
+            Command::Back,
+            Command::Status,
+            Command::Help,
+            Command::Quit,
+        ];
         if self.connection.is_none() && command.is_some_and(|command| !needs_nobody.contains(&command)) {
             self.note(NOT_CONNECTED);
             return Ok(());
@@ -396,6 +435,10 @@ impl Chat {
             Some(Command::Usage) => self.usage(),
             Some(Command::Status) => self.status(),
             Some(Command::Limits) => self.set_limits(rest(&line)),
+            Some(Command::Web) => self.set_web(rest(&line))?,
+            Some(Command::Research) => self.research(rest(&line))?,
+            Some(Command::Sources) => self.sources(),
+            Some(Command::Back) => self.back(),
             Some(Command::Queue) => match rest(&line) {
                 // Nothing is running that this would have to wait for.
                 text if !text.is_empty() => {
@@ -429,9 +472,10 @@ impl Chat {
             Some(Command::Persist(true)) => {
                 self.mode = Mode::Persist;
                 self.note(&format!(
-                    "Persist on for your next question, for up to {}. /persist off to cancel.{}",
+                    "Persist on for your next question, for up to {}. /persist off to cancel.{}{}",
                     screen::either(&screen::limits(&self.limits())),
-                    self.why_no_dollars()
+                    self.why_no_dollars(),
+                    self.why_no_web()
                 ));
             }
             Some(Command::Persist(false)) => {
@@ -556,6 +600,7 @@ impl Chat {
             Mode::Native => format!("Native Persist on for your next question, for up to {limits}."),
         };
         let mut lines = vec![self.paper.look.own(&who(connection, self.mode)), persist + &self.why_no_dollars()];
+        lines.extend(self.services.is_some().then(|| self.web_status()));
         lines.extend(self.standing());
         if self.paper.look == Look::Plain && std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
             lines.push("There are no colors here, because NO_COLOR is set.".into());
@@ -596,6 +641,12 @@ enum Command {
     Now,
     Queue,
     Limits,
+    /// What follows it is how far the model may look around.
+    Web,
+    /// What follows it is a question for a conversation of its own.
+    Research,
+    Sources,
+    Back,
     Status,
     Usage,
     Model,
@@ -609,7 +660,7 @@ enum Command {
 
 /// What follows the command in a line.
 fn rest(line: &str) -> &str {
-    line.split_once(' ').map_or("", |(_, rest)| rest.trim())
+    line.split_once(char::is_whitespace).map_or("", |(_, rest)| rest.trim())
 }
 
 /// What somebody has written in a message, without the command that says where it goes. Other commands have nothing of
@@ -617,7 +668,7 @@ fn rest(line: &str) -> &str {
 pub(crate) fn words(text: &str) -> &str {
     match Command::of(text) {
         None | Some(Command::Unknown) => text,
-        Some(Command::Now | Command::Queue) => rest(text),
+        Some(Command::Now | Command::Queue | Command::Research) => rest(text),
         Some(_) => "",
     }
 }
@@ -634,9 +685,11 @@ impl Command {
         matches!(self, Self::Persist(_) | Self::Native | Self::Stop | Self::Pause | Self::Resume | Self::Now)
     }
 
-    /// A command is a single line that starts with a slash. Anything else is a message.
+    /// A command is a single line that starts with a slash. Anything else is a message. Only what is to be looked into on
+    /// its own can have more lines, because it must not end up with everything else.
     fn of(line: &str) -> Option<Self> {
-        if !line.starts_with('/') || line.contains('\n') {
+        let first = line.split(char::is_whitespace).next().unwrap_or_default();
+        if !line.starts_with('/') || line.contains('\n') && first != "/research" {
             return None;
         }
         Some(match line.trim_end() {
@@ -648,21 +701,23 @@ impl Command {
             "/attempt" => Self::Attempt,
             "/usage" => Self::Usage,
             "/status" => Self::Status,
-            line if ["/now", "/queue", "/limits", "/resume"].contains(&line.split(' ').next().unwrap_or_default()) => {
-                match line.as_bytes()[1] {
-                    b'n' => Self::Now,
-                    b'q' => Self::Queue,
-                    b'r' => Self::Resume,
-                    _ => Self::Limits,
-                }
-            }
+            "/sources" => Self::Sources,
+            "/back" => Self::Back,
             "/model" => Self::Model,
             "/effort" => Self::Effort,
             "/account" | "/login" => Self::Account,
             "/logout" => Self::Logout,
             "/help" => Self::Help,
             "/quit" | "/exit" => Self::Quit,
-            _ => Self::Unknown,
+            _ => match first {
+                "/now" => Self::Now,
+                "/queue" => Self::Queue,
+                "/limits" => Self::Limits,
+                "/resume" => Self::Resume,
+                "/web" => Self::Web,
+                "/research" => Self::Research,
+                _ => Self::Unknown,
+            },
         })
     }
 }
@@ -855,6 +910,18 @@ impl Transcript {
                 self.paper.note(screen::WITHHELD);
                 self.wait();
             }
+            Event::Web(act) => match act.words() {
+                Some(words) => {
+                    self.end_line();
+                    self.paper.note(&words);
+                    self.wait();
+                }
+                None => {
+                    if let Some(live) = self.paper.live {
+                        live.set_phase(Phase::Searching);
+                    }
+                }
+            },
             Event::Settled(_, asked) if asked.checks > 0 => {
                 if let Some(live) = self.paper.live {
                     live.set_phase(Phase::Checking);
@@ -1007,6 +1074,8 @@ struct Running {
     /// The model can call tools, and Persist needs that.
     can_persist: bool,
     is_native: bool,
+    /// Where the settings are, if there are any.
+    home: Option<PathBuf>,
     /// What Persist may use if somebody turns it on now.
     limits: Limits,
     /// Who answers and who pays.
@@ -1017,6 +1086,10 @@ struct Running {
     /// These as well, and now they are a part of the question.
     promoted: Vec<Message>,
     leave: bool,
+    /// Whether the next request can look anything up, as far as anybody knows here.
+    has_web: bool,
+    /// Somebody has turned that off since, for everything that follows.
+    is_web_off: bool,
     /// Tells the questions of this window apart, where the place to write stays. Nobody needs that elsewhere.
     number: u64,
 }
@@ -1027,6 +1100,12 @@ impl Running {
             Some(recorder) => recorder.stop(&self.control),
             None => self.control.stop(),
         }
+    }
+
+    /// Whether its next request can still look something up.
+    fn searches(&self) -> bool {
+        let grant = self.control.grant();
+        self.has_web && grant.web.is_on() && grant.cost.is_none()
     }
 
     fn set_persist(&self, on: bool) {
@@ -1433,6 +1512,14 @@ impl Reader {
         drop(state);
         let Some(Reply { mut text, about }) = reply else { return };
         let live = self.paper.live;
+        if let About::Web(Some(home)) = &about
+            && settings::update(home, |all| all.web = Some(Web::Off.word().into())).is_err()
+        {
+            text += " This could not be saved, so it counts for this window only.";
+        }
+        if let (About::Web(_), Some(recorder)) = (&about, &recorder) {
+            recorder.seal();
+        }
         // Nobody is told that something is so before it is.
         let saved = recorder.as_ref().map_or(Ok(()), |recorder| recorder.confirm(&control));
         // Once the run is over, nobody tries to save anything of it again.
@@ -1487,6 +1574,10 @@ impl Reader {
                 });
             }
             (About::Remark, Some(live)) => return live.remark(&text),
+            (About::Unsent(words), Some(live)) => {
+                live.give_back(words);
+                return live.remark(&text);
+            }
             (About::Edit(words), Some(live)) => return live.edit(words),
             (About::Addition(words) | About::Promotion(words), Some(live)) => live.added(&words),
             _ => {}
@@ -1530,6 +1621,10 @@ enum About {
     /// This is only of interest for a moment.
     Remark,
     Persist,
+    /// The web is off from now on, and these settings should say so.
+    Web(Option<PathBuf>),
+    /// This has to wait for the end of the question.
+    Unsent(String),
     /// These words were added to the question.
     Addition(String),
     /// These were in the queue before.
@@ -1562,7 +1657,12 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             Reply::late(words.to_owned())
         });
     }
-    let about = if matches!(command, Some(Command::Persist(_))) { About::Persist } else { About::Other };
+    let about = match command {
+        Some(Command::Persist(_)) => About::Persist,
+        Some(Command::Web) if rest(&message) == Web::Off.word() => About::Web(run.home.clone()),
+        Some(Command::Research) => About::Unsent(message.clone()),
+        _ => About::Other,
+    };
     let text = match command {
         None if message.trim().is_empty() => return None,
         None => queue(run, message),
@@ -1585,7 +1685,8 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
                 0 => String::new(),
                 number => format!(", {number} queued"),
             };
-            format!("{}.\n{persist}{queued}. {}.", parts.join(", "), run.who.replace(" · ", ", "))
+            let web = if run.searches() { format!(", web {}", run.control.grant().web.word()) } else { String::new() };
+            format!("{}.\n{persist}{web}{queued}. {}.", parts.join(", "), run.who.replace(" · ", ", "))
         }
         Some(Command::Limits) if rest(&message).is_empty() => {
             format!(
@@ -1597,6 +1698,22 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
         Some(Command::Limits) => {
             "What is running keeps its limits. Change them for the next question once this one is finished.".into()
         }
+        Some(Command::Web) if rest(&message) == Web::Off.word() => {
+            // Whatever has begun already is with the provider. No further request offers it.
+            let was_on = run.searches();
+            run.control.set_web(Web::Off);
+            run.is_web_off = true;
+            let late = if was_on { " The request on its way can still have searched." } else { "" };
+            format!("Web off.{late}")
+        }
+        Some(Command::Web) => {
+            "/web off counts at once. Anything else about the web can be changed once this answer is finished.".into()
+        }
+        Some(Command::Research) => {
+            "This was not sent, because it needs a conversation of its own. Send it once this answer is finished."
+                .into()
+        }
+        Some(Command::Sources) => "/sources shows everything once this answer is finished.".into(),
         Some(Command::Now) => "Type /now and what you want to add.".into(),
         Some(Command::Pause) => {
             run.control.pause();
@@ -1619,19 +1736,21 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             screen::failure("persist_unsupported", None, None, Place::Menu)
         }
         Some(Command::Persist(true)) => {
-            let before = run.control.grant().cost;
+            let (before, had_web) = (run.control.grant().cost, run.searches());
             run.set_persist(true);
             let limits = allowance(&run.control).join(", ");
             let is_late = run.control.grant().cost != before;
             let late = if is_late { " The request on its way is not held to the amount." } else { "" };
-            format!("Persist on for this question: {limits}.{late}")
+            let gone = had_web && !run.searches();
+            let web = if gone { format!(" Web off for it. {}", screen::no_web("web_uncapped")) } else { String::new() };
+            format!("Persist on for this question: {limits}.{late}{web}")
         }
         Some(Command::Persist(false)) => {
             run.set_persist(false);
             "Persist off. No further attempt will start.".into()
         }
         Some(_) => "While an answer is running you can use /stop, /pause, /now, /queue, /status, /limits, /persist, \
-                /persist off and /quit."
+                /persist off, /web off and /quit."
             .into(),
     };
     Some(Reply { text, about })
@@ -1663,7 +1782,7 @@ fn moved(run: &mut Running, name: &str, how: Move) -> Option<Reply> {
 }
 
 /// The commands that can be used while there is an answer to wait for.
-fn menu_during(can_persist: bool, is_native: bool) -> Vec<Entry> {
+fn menu_during(can_persist: bool, is_native: bool, has_web: bool) -> Vec<Entry> {
     let entry = |name, about| Entry { name, about, takes_text: matches!(name, "/now" | "/queue") };
     let mut menu = vec![
         entry("/stop", "Stop this answer, like Ctrl+C"),
@@ -1674,6 +1793,9 @@ fn menu_during(can_persist: bool, is_native: bool) -> Vec<Entry> {
     if can_persist && !is_native {
         menu.push(entry("/persist", "Keep working on this question until it is settled"));
         menu.push(entry("/persist off", "Begin no further attempt"));
+    }
+    if has_web {
+        menu.push(entry("/web off", "Let no further request look anything up"));
     }
     menu.push(entry("/status", "Show what is going on, who pays and what is left"));
     menu.push(entry("/limits", "Show what is left for this question"));
@@ -1709,22 +1831,45 @@ mod tests {
     }
 
     fn watched(keyboard: &Keyboard) -> Arc<Control> {
-        let control = Arc::new(Control::new(false, Limits::standard(false)));
-        keyboard.watch(Running {
-            control: control.clone(),
+        let run = running();
+        let control = run.control.clone();
+        keyboard.watch(run);
+        control
+    }
+
+    fn running() -> Running {
+        Running {
+            control: Arc::new(Control::new(false, Limits::standard(false))),
             transcript: Arc::new(Mutex::new(Transcript::begin(PAPER, None, None))),
             recorder: None,
             can_persist: true,
             is_native: false,
+            home: None,
             limits: Limits::standard(true),
             who: String::new(),
             queued: Vec::new(),
             withdrawn: Vec::new(),
             promoted: Vec::new(),
             leave: false,
+            has_web: false,
+            is_web_off: false,
             number: 0,
-        });
-        control
+        }
+    }
+
+    #[test]
+    fn a_search_that_an_amount_ends_is_not_said_to_go_on() {
+        for (cost, stays) in [(None, true), (Some(1), false)] {
+            let mut run = Running { has_web: true, limits: Limits { cost, ..Limits::standard(true) }, ..running() };
+            run.control.set_web(Web::Live);
+            let mut say = |words: &str| match during_a_run(&mut run, words.into(), false) {
+                Some(reply) => reply.text,
+                None => String::new(),
+            };
+            assert!(say("/status").contains(", web live"));
+            assert_eq!(say("/persist").contains("Web off for it."), !stays);
+            assert_eq!(say("/status").contains(", web live"), stays);
+        }
     }
 
     #[test]
@@ -1827,6 +1972,20 @@ mod tests {
         }
         assert_eq!((Command::of("/limits 30m $5"), rest("/limits 30m  $5 ")), (Some(Command::Limits), "30m  $5"));
         assert_eq!((Command::of("/status now"), rest("/queue")), (Some(Command::Unknown), ""));
+        assert_eq!((Command::of("/web cached"), Command::of("/web")), (Some(Command::Web), Some(Command::Web)));
+        assert_eq!((Command::of("/sources"), Command::of("/back")), (Some(Command::Sources), Some(Command::Back)));
+        assert_eq!(
+            (Command::of("/sources all"), Command::of("/webs")),
+            (Some(Command::Unknown), Some(Command::Unknown))
+        );
+        assert_eq!(
+            (Command::of("/research on cubes"), words("/research on cubes")),
+            (Some(Command::Research), "on cubes")
+        );
+        // Whatever is in the first line would otherwise go to everything else that was said here.
+        let long = "/research\non cubes\n\nand squares";
+        assert_eq!((Command::of(long), rest(long)), (Some(Command::Research), "on cubes\n\nand squares"));
+        assert_eq!((words("/web live"), words("/sources")), ("", ""));
         for message in ["", " /stop", "stop", "/stop\nhere", "/stop\n"] {
             assert_eq!(Command::of(message), None, "{message:?}");
         }

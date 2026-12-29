@@ -3,6 +3,7 @@
 //! Every conversation and every run says who pays for it. What somebody else may see or do is for the caller to decide.
 //! Every function is at most one short transaction. None of them waits for a provider, a person or a pipe.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,15 +24,17 @@ use crate::price;
 use crate::provider::Traits;
 use crate::turn::{Bound, Reason};
 use crate::vault::{self, MOMENT, opaque};
+use crate::web::{Counts, Research};
 use crate::workspace::{self, Workspace};
 
 /// Each step leads from one version of the schema to the next. What has been released never changes.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     include_str!("store/1.sql"),
     include_str!("store/2.sql"),
     include_str!("store/3.sql"),
     include_str!("store/4.sql"),
     include_str!("store/5.sql"),
+    include_str!("store/6.sql"),
 ];
 /// Marks the file as one of Lemma's.
 const APPLICATION: i64 = 0x4c45_4d41;
@@ -242,6 +245,14 @@ pub struct Shown {
     pub body: String,
 }
 
+/// The request whose response an item is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lookup {
+    pub time: i64,
+    pub run: String,
+    pub request: u32,
+}
+
 /// What was used, as far as anybody knows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spent {
@@ -273,7 +284,16 @@ pub struct Spent {
     pub unpriced: i64,
     /// Whether any of the requests has or had a price, or a limit for one.
     pub is_priced: bool,
+    /// How often a provider has looked around in public.
+    pub looked: Counts,
+    /// Requests that could do that and have no known end, so there can have been more than what they have reported.
+    pub unknown_looks: i64,
 }
+
+/// The sums of what [`Counts`] counts, in its order.
+const LOOKED: &str = "total(looked ->> 'searches'), total(looked ->> 'queries'), total(looked ->> 'pages'), \
+    total(looked ->> 'finds'), total(looked ->> 'failed'), total(looked ->> 'others'), \
+    total(web <> 'off' AND state IN ('sent', 'unknown'))";
 
 fn refusal(error: rusqlite::Error) -> Refusal {
     if error.sqlite_error().is_some_and(|error| error.extended_code.get() == SQLITE_CONSTRAINT_UNIQUE) {
@@ -584,7 +604,7 @@ impl Store {
                 let Party { payer, auth, provider, model, label, traits } = party;
                 let traits = traits.as_ref().map(|traits| serde_json::to_string(traits).expect("plain data"));
                 let sql = "INSERT INTO conversation (id, payer, auth, provider, model, label, title, created, \
-                    updated, traits) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)";
+                    updated, traits, sealed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 0)";
                 let values = params![id, payer, auth, provider, model, label, title(question.prompt), now, traits];
                 transaction.execute(sql, values).map_err(refusal)?;
                 transaction.last_insert_rowid()
@@ -950,6 +970,51 @@ impl Store {
         transaction.commit().map_err(refusal)
     }
 
+    /// Says whether a provider that searches may see what this conversation contains. Only a person can allow that.
+    pub fn set_sealed(&mut self, conversation: &Saved, sealed: bool) -> Result<(), Refusal> {
+        let sql = "UPDATE conversation SET sealed = ?2 WHERE key = ?1";
+        self.db.execute(sql, params![conversation.key, sealed]).map(drop).map_err(refusal)
+    }
+
+    /// Says that somebody has turned the web off during this run. What comes from then on stays away from it, even if this
+    /// process gets no further.
+    pub fn seal(&mut self, owned: &Owned) -> Result<(), Refusal> {
+        let sql = "UPDATE conversation SET sealed = 1 WHERE key = (SELECT conversation FROM run WHERE key = ?1)";
+        self.db.execute(sql, [owned.run]).map(drop).map_err(refusal)
+    }
+
+    /// Whether nothing of this conversation may get into a search.
+    pub fn is_sealed(&self, conversation: &Saved) -> Result<bool, Refusal> {
+        standing(&self.db, conversation.key).map(|(_, _, mood)| mood.sealed)
+    }
+
+    /// Everything that was looked up in public for a conversation, and by which request, by the number of the item that
+    /// says so. It comes from what the provider has said then, so this asks nobody.
+    pub fn research(&self, conversation: &Saved) -> Result<(Research, BTreeMap<u64, Lookup>), Refusal> {
+        let sql = format!(
+            "SELECT {ITEM} WHERE conversation = ?1 AND kind IN ('model', 'guidance') AND EXISTS (SELECT 1 FROM dispatch \
+                JOIN run ON run.key = dispatch.run WHERE run.conversation = ?1 AND looked IS NOT NULL) ORDER BY number"
+        );
+        let mut list = self.db.prepare(&sql).map_err(refusal)?;
+        let mut rows = list.query([conversation.key]).map_err(refusal)?;
+        let mut research = Research::default();
+        while let Some(row) = rows.next().map_err(refusal)? {
+            let (number, item) = item(row, &[])?;
+            research.read(number, &item);
+        }
+        // What an answer cites can have been found by an earlier request, so this has all of them.
+        let sql = "SELECT dispatch.items + 1, coalesce(settled, sent), run.id, dispatch.number FROM dispatch \
+            JOIN run ON run.key = dispatch.run WHERE conversation = ?1 AND state = 'answered' ORDER BY run.key, number";
+        let mut list = self.db.prepare(sql).map_err(refusal)?;
+        let read = |row: &Row<'_>| {
+            let lookup = Lookup { time: row.get(1)?, run: row.get(2)?, request: row.get(3)? };
+            Ok((row.get::<_, i64>(0)?.unsigned_abs(), lookup))
+        };
+        let lookups = list.query_map([conversation.key], read);
+        let lookups = lookups.and_then(|lookups| lookups.collect::<rusqlite::Result<_>>()).map_err(refusal)?;
+        Ok((research, lookups))
+    }
+
     /// Holds what was to follow by itself.
     pub fn hold_queue(&mut self, conversation: &Saved) -> Result<(), Refusal> {
         let sql = "UPDATE run SET status = 'held' WHERE conversation = ?1 AND status = 'queued'";
@@ -1106,7 +1171,8 @@ impl Store {
                 total(cost), total(CASE WHEN cost IS NULL AND input IS NULL THEN reserved END), \
                 total(written), total(input IS NOT NULL AND written IS NULL), \
                 total(cost IS NULL AND (reserved IS NULL OR input IS NOT NULL) AND state <> 'rejected'), \
-                total(cost > 0 OR reserved > 0 AND state <> 'rejected') > 0 \
+                total(cost > 0 OR reserved > 0 AND state <> 'rejected') > 0, \
+                {LOOKED} \
                 FROM dispatch WHERE state <> 'unsent' AND run IN (SELECT key FROM run WHERE {which})"
         );
         let read = |row: &Row<'_>| {
@@ -1118,6 +1184,17 @@ impl Store {
             (spent.cost, spent.reserved) = (whole(row, 9)?, whole(row, 10)?);
             (spent.written, spent.unknown_written) = (whole(row, 11)?, whole(row, 12)?);
             (spent.unpriced, spent.is_priced) = (whole(row, 13)?, row.get(14)?);
+            let number = |index| whole(row, index).map(|number| u32::try_from(number).unwrap_or(u32::MAX));
+            spent.looked = Counts {
+                searches: number(15)?,
+                queries: number(16)?,
+                pages: number(17)?,
+                finds: number(18)?,
+                failed: number(19)?,
+                others: number(20)?,
+                paid: None,
+            };
+            spent.unknown_looks = whole(row, 21)?;
             Ok(())
         };
         self.db.query_row(&sql, params![conversation.key, key, payer], read).map_err(refusal)?;
@@ -1325,12 +1402,12 @@ fn append(db: &Connection, conversation: i64, items: &[Item]) -> Result<(), Refu
 
 /// How long a conversation is, and everything about its end that its items do not say.
 fn standing(db: &Connection, conversation: i64) -> Result<(u64, Frame, Mood), Refusal> {
-    let sql = "SELECT items, window, tokens, counted, notes, open, unanswered, persisting FROM conversation \
+    let sql = "SELECT items, window, tokens, counted, notes, open, unanswered, persisting, sealed FROM conversation \
         WHERE key = ?1";
     let read = |row: &Row<'_>| {
         let number = |index| row.get::<_, i64>(index).map(i64::unsigned_abs);
         let (window, tokens, counted) = (number(1)?, number(2)?, number(3)?);
-        let mood = Mood { unanswered: row.get(6)?, persisting: row.get(7)? };
+        let mood = Mood { unanswered: row.get(6)?, persisting: row.get(7)?, sealed: row.get(8)? };
         let frame = Frame { window, tokens, counted, notes: row.get(4)?, open: Vec::new() };
         Ok((number(0)?, frame, row.get::<_, String>(5)?, mood))
     };
@@ -1340,7 +1417,8 @@ fn standing(db: &Connection, conversation: i64) -> Result<(u64, Frame, Mood), Re
 }
 
 fn touch(db: &Connection, conversation: i64, mood: Mood, frame: Option<&Frame>, now: i64) -> Result<(), Refusal> {
-    let sql = "UPDATE conversation SET unanswered = ?2, persisting = ?3, updated = max(updated, ?4), \
+    // Somebody else can have sealed it since, and only [`Store::set_sealed`] takes that back.
+    let sql = "UPDATE conversation SET unanswered = ?2, persisting = ?3, sealed = max(sealed, ?10), updated = max(updated, ?4), \
         revision = revision + 1, window = coalesce(?5, window), tokens = coalesce(?6, tokens), \
         counted = coalesce(?7, counted), notes = coalesce(?8, notes), open = coalesce(?9, open) WHERE key = ?1";
     let number = |number: u64| i64::try_from(number).unwrap_or(i64::MAX);
@@ -1354,6 +1432,7 @@ fn touch(db: &Connection, conversation: i64, mood: Mood, frame: Option<&Frame>, 
         frame.map(|frame| number(frame.counted)),
         frame.map(|frame| &frame.notes),
         frame.map(|frame| serde_json::to_string(&frame.open).expect("plain data")),
+        mood.sealed,
     ];
     db.execute(sql, values).map(drop).map_err(refusal)
 }
@@ -1388,9 +1467,10 @@ fn dispatch(db: &Connection, run: i64, conversation: i64, sends: &Dispatch, now:
             return Err("cost_limit");
         }
     }
-    let sql = "INSERT INTO dispatch (run, number, attempt, items, state, sent, reserved, prices, effort) \
-        SELECT ?1, ?2, ?3, items, 'sent', ?4, ?5, ?6, effort FROM conversation WHERE key = ?7";
-    let values = params![run, sends.number, sends.attempt, now, sends.worst, sends.prices, conversation];
+    let sql = "INSERT INTO dispatch (run, number, attempt, items, state, sent, reserved, prices, effort, web) \
+        SELECT ?1, ?2, ?3, items, 'sent', ?4, ?5, ?6, effort, ?8 FROM conversation WHERE key = ?7";
+    let values =
+        params![run, sends.number, sends.attempt, now, sends.worst, sends.prices, conversation, sends.web.word()];
     db.execute(sql, values).map_err(refusal)?;
     if sends.amendments > 0 {
         let sql = "UPDATE amendment SET dispatch = ?2 WHERE key IN \
@@ -1418,7 +1498,10 @@ fn settle(db: &Connection, run: i64, settled: &Settled, now: i64) -> Result<(), 
     let (output, reasoning) = (used(|usage| Some(usage.output)), used(|usage| usage.reasoning));
     let (written, model) = (used(|usage| usage.written), &settled.model);
     let sql = "UPDATE dispatch SET state = ?3, trace = ?4, input = ?5, cached = ?6, output = ?7, reasoning = ?8, \
-        cost = ?9, settled = ?10, written = ?11, model = ?12 WHERE run = ?1 AND number = ?2 AND state IN ('sent', 'unknown')";
+        cost = ?9, settled = ?10, written = ?11, model = ?12, web = ?13, looked = ?14 \
+        WHERE run = ?1 AND number = ?2 AND state IN ('sent', 'unknown')";
+    let looked = Some(settled.looked).filter(Counts::is_any);
+    let looked = looked.map(|looked| serde_json::to_string(&looked).expect("plain data"));
     let values = params![
         run,
         settled.number,
@@ -1431,7 +1514,9 @@ fn settle(db: &Connection, run: i64, settled: &Settled, now: i64) -> Result<(), 
         settled.cost,
         now,
         written,
-        model
+        model,
+        settled.web.word(),
+        looked,
     ];
     db.execute(sql, values).map(drop).map_err(refusal)
 }

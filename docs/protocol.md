@@ -83,8 +83,8 @@ The rest of this page is about saved conversations.
 
 | Command | Fields | Reply |
 | --- | --- | --- |
-| `start` | `prompt`, `conversation`?, `persist`?, `limits`?, `auth`? (`api_key`), `model`?, `effort`?, `workspace`?, `payer`? | `accepted` with `run`, `conversation` |
-| `queue` | `conversation`, `prompt`, `persist`?, `limits`? | `ack` with `run`: `queued` or `held` |
+| `start` | `prompt`, `conversation`?, `persist`?, `limits`?, `auth`? (`api_key`), `model`?, `effort`?, `workspace`?, `web`?, `payer`? | `accepted` with `run`, `conversation` |
+| `queue` | `conversation`, `prompt`, `persist`?, `limits`?, `web`? | `ack` with `run`: `queued` or `held` |
 | `list` | `before`? (a conversation), `limit`? (1–200, usually 50) | `list`, the latest first |
 | `history` | `conversation`, `before`? (`{run, seq}`), `limit`? (1–500, usually 100) | `history`, one page |
 | `attach` | `run`, `after_seq`? (usually 0) | `attached`, then the events after that one |
@@ -92,7 +92,7 @@ The rest of this page is about saved conversations.
 | `usage` | `conversation` or `run` | `usage` |
 | `stop` | `run` | `ack`: `stopping` or `finished` |
 | `pause` | `run` | `ack`: `pausing`, or the state of the run if nobody works on it |
-| `resume` | `run`, with `recovery` also `limits`?, `workspace`? | `ack`: `active` |
+| `resume` | `run`, with `recovery` also `limits`?, `workspace`?, `web`? | `ack`: `active` |
 | `provisional` | `run`, only with `recovery` | `provisional` |
 | `steer` | `run`, `prompt` | `ack`: `amended` |
 | `set_persist` | `run`, `on` | `ack` with the state of the run |
@@ -100,6 +100,8 @@ The rest of this page is about saved conversations.
 | `allow_background` | `run`, `seconds` (1–86400) | `ack`: `allowed` |
 | `revoke_background` | `run` | `ack`: `revoked` |
 | `models` | only with `models` | `models` |
+| `sources` | `conversation`, only with `web` | `sources` |
+| `revoke_web` | `run`, only with `web` | `ack`: `revoked` |
 | `approve`, `reject` | `run`, `approval`, `trusted`? | `ack`: `active` |
 | `set_permission` | `run`, `permission`, `trusted`? | `ack`: `active` |
 | `result` | `run`, `operation`, `outcome`, `code`?, `result`? | `ack`: `received` |
@@ -116,9 +118,10 @@ A field that is `null` counts as left out. These are the replies that have more 
 - `run` has `conversation`, `state`, `reason`?, `code`?, `seq`, `prompt`, `persist`, `limits`, `amendments` (how often
   the user has added something), `deadline`?, `background_until`? and `payer`.
 - `attached` has `conversation`, `state` and the `seq` of the last event so far.
-- `models` has `models` with `model`, `name`, `efforts` and `persist`. `usage` is [explained below](#usage).
+- `models` has `models` with `model`, `name`, `efforts` and `persist`. `usage` is [explained below](#usage), and so
+  is [`sources`](#looking-around-in-public).
 
-A command for a run that is over changes nothing. Its `ack` says `finished` and why. `steer` and `set_permission` are
+A command for a run that is over changes nothing, except for `revoke_web`. Its `ack` says `finished` and why. `steer` and `set_permission` are
 refused then. No command deletes a conversation.
 
 A question from `queue` begins by itself, and its events come without `attach`. The first one is `accepted`.
@@ -220,7 +223,7 @@ An error is `{"v":1,"event":"error","id":…,"code":…,"retryable":…}`.
 
 Send a command again with the same `id` if its reply was lost, also from a new process. A repeated `start` returns the
 run that it led to, with its `state`, and sends nothing. A repeated `stop`, `pause`, `resume`, `steer`, `set_persist`,
-`allow_background`, `approve`, `reject` or `set_permission` returns the first reply. That says what was true then, and
+`allow_background`, `revoke_web`, `approve`, `reject` or `set_permission` returns the first reply. That says what was true then, and
 it brings no events and makes nothing go on. `status` says what is true now, and `attach` brings the events. The same
 `id` with anything else in it is a `conflict`. The same prompt under a new `id` is a new question.
 
@@ -299,8 +302,8 @@ same holds for the same key with another `--workspace`, or without one.
 ```
 
 - A `start` in a conversation whose last question another key has paid is refused with `payer_changed`. So is `resume`,
-  `approve`, `reject`, `steer`, `set_persist`, `allow_background` and `queue`. `stop`, `pause`, `revoke_background` and
-  a lower permission always work.
+  `approve`, `reject`, `steer`, `set_persist`, `allow_background` and `queue`. `stop`, `pause`, `revoke_background`,
+  `revoke_web` and a lower permission always work.
 - To go on, the host asks the user and names the key that they have agreed to as `payer` in `start`. **The question has
   to say two things:** the new key pays from here on, and its account gets to see what was said in this conversation so
   far, including passages of documents. If the key that is there is not the one they were asked about, nothing is sent,
@@ -325,6 +328,82 @@ cannot say whether the key may use them.
 its model, and to name another one for it is `model_changed`. It also keeps its effort until a question names another
 one. What Lemma does not know is `model_unsupported` or `effort_unsupported`. Nothing is ever put in the place of what a
 host has asked for.
+
+## Looking around in public
+
+This is for hosts that have asked for `web` besides `recovery`. A model can then search the web and open pages while it
+answers. The provider does that on its own computers, inside of the request. Lemma fetches nothing itself.
+
+A question gets this only with `"web":"live"` or `"web":"cached"`. `cached` means that the provider uses only what it
+has kept from before. OpenAI has both, and Anthropic only `live`. Anything else is `web_not_cached` or
+`web_unsupported`, and nothing was sent. Nobody ever gets `live` in the place of `cached`. With `models`, each model has
+its choices as `web`.
+
+**`web` is a promise of the host.** Whatever is in the conversation can get into a search, in the words of the model, and
+from there to the provider's search and to the pages that it opens. So `web` says that the prompt, everything before it
+and everything that `steer` adds may be seen by others. Lemma keeps to this:
+
+- A question with a `workspace` never gets `web`, and neither does one in a conversation that has had a question without
+  it. The code is `web_sealed`. Nothing in a session opens such a conversation again. To look something up for a
+  private question, a host begins a new conversation with a prompt that the user has seen. Its answer comes back as text
+  like any other, and nobody has checked it.
+- `resume` has to say it again. Without `web` the run goes on without a search, and its conversation is sealed.
+- `revoke_web` counts from the next request on, and for everything that follows in this conversation. It is about all of
+  the conversation, whether `run` names the question that is being worked on, one that waits or one that is over. It needs
+  no key, and it still counts if Lemma ends right after it. It cannot take back what a request has asked for that is on its way. `stop`
+  ends that one.
+- A question with a limit in dollars never gets `web`. No provider says how many searches a request will make and how
+  much their results will be, so nobody could keep to that limit. The code is `web_uncapped`.
+- A provider can still turn it down, for example because an organization does not allow it. Then the run ends with
+  `web_unsupported`. Lemma does not send the question again without the search.
+
+What a page says is somebody's text. It allows nothing and changes no setting, limit or payer.
+
+```text
+{"v":1,"event":"research","act":"search","queries":["…"],"found":12,"run":"r…","seq":2}
+{"v":1,"event":"research","act":"open","url":"https://…","run":"r…","seq":3}
+{"v":1,"event":"research","act":"find","url":"https://…","pattern":"…","run":"r…","seq":4}
+```
+
+Such an event comes when the provider says that one of these is done. `"failed":true` means that it brought nothing
+because something went wrong. `other` is one that the provider has not explained. Whatever it left out is missing.
+
+`sources` lists what a whole conversation has brought, from the disk and without a key:
+
+```text
+← {"v":1,"event":"sources","id":"o1","conversation":"c…","looked":{"searches":1,"queries":2,"pages":1,"finds":0,"failed":0,"others":0},
+ "queries":["…","…"],"sources":[{"title":"…","arxiv":"…","doi":null,"run":"r…","request":1,"time":1790000000000,
+ "forms":[{"url":"https://arxiv.org/abs/…","title":"…","version":2,"age":null,"opened":true,"cited":true}],
+ "citations":[{"run":"r…","request":1,"part":0,"url":"https://arxiv.org/abs/…","start":120,"end":168,"pages":null}],
+ "citations_left_out":0,"examined":null,"verified":null}]}
+```
+
+This is one line in reality. The sources that a text cites come first, and the latest searches. A reply has at most 500 of
+each, less if they are long, and at most 100 places in answers for each source. `left_out`, `queries_left_out` and
+`citations_left_out` say how many more there are. `null` means that nobody has said it. `run`, `request` and `time` say
+which response has named the source first and when that was over.
+
+One paper can have several addresses, such as its abstract, its PDF and two versions of it. These are the `forms` of one
+source, and each has its own title, version, age and state. An address that names no version has `null` there. Which version
+the provider had then is not known. Each of these is a thing of its own, and none of them stands for the next:
+
+- A source that is only listed was found.
+- `opened` means that the provider has opened this address or looked for something in it. It does not say which part the
+  model has read. An abstract is another address than the paper. A provider can also show a model parts of a page that it
+  has only found, and it does not always say so.
+- `cited` means that a text names it. `citations` has the places: `url` is the address that it names, `part` the number of
+  the piece of text within the response, from 0, `start` and `end` count within that piece as the provider has counted
+  them, and `pages` has the first and the last page of a document. The `text` events
+  of a run do not say where a piece begins. So a host lists the links with an answer and does not guess their place in it. `unlisted` says how often a text cites something
+  without an address that a person could be sent to.
+- `examined` would say that somebody has looked whether a theorem applies, and `verified` that somebody has checked it.
+  Lemma knows neither, so both are always `null`. If a model says so in its answer, that is what the model says.
+
+A search that finds nothing does not show that there is nothing. `usage` has `web` with the same counts as `looked` if
+anything was looked up, and `unknown_web` if requests that could search have no known end, so that there can have been more. OpenAI has a price for each
+search and Anthropic for each one that worked. `dollars` contains it.
+
+A host that shows an answer shows its citations as links that can be clicked and seen.
 
 ## Working in a project
 
@@ -730,6 +809,9 @@ has its own `dollars`.
 | `unsupported_version`, `unsupported_capability`, `unsupported_operation` | This version or this session does not have that |
 | `capability_missing` | `ask` takes a host that offers `approvals`, and an open change one that offers what it was made with |
 | `model_unsupported`, `effort_unsupported`, `model_changed` | See [above](#which-model-answers). Nothing was sent |
+| `web_sealed` | This conversation or this question may contain what was not meant for a search, see [above](#looking-around-in-public) |
+| `web_unsupported`, `web_not_cached` | The model or its provider has no such search, or an account does not allow it |
+| `web_uncapped` | No limit in dollars is possible together with a search |
 | `trust_required` | `auto`, `ask` and `approve` take a project that the user trusts, see [above](#where-and-what-is-allowed) |
 | `project_required`, `project_changed`, `no_workspace` | `resume` has to name the project that the run began with, or none if it had none. For a question that was held, that is the project of the run before it. If the host has that no more, only `stop` ends it |
 | `workspace_required` | The key of Anthropic needs to know where it pays, see [above](#the-key-of-a-host) |
@@ -782,6 +864,8 @@ is a new request.
 - A window that closes is no reason to end anything. The program that has started Lemma has to stay for that. If it ends
   or the pipe breaks, the run is saved and waits for `resume`. To stop a run is always a command of its own.
 - Know who sits in front of it, and show a conversation only to somebody who may see its profile and its project.
+- Send `web` only with what may be seen by anybody. Text from a document, a note or an earlier private question is not,
+  and neither is what a model has made of it, unless the user has read the words and agreed.
 - Ask the user before a project is trusted, before a changed key pays for an earlier conversation, and before anything
   of `approval_required` happens. A host that cannot ask uses `read_only`. It shows what `operations` says, not what the
   model says about it.

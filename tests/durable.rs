@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use lemma::cancel::{Cancel, lock};
 use lemma::connect::Connection;
 use lemma::demo::{QUESTION, Script, SquareZero};
-use lemma::engine::{Checked, Checker, Failure, Item, Provider, Request, Sample, Tool, Usage};
+use lemma::engine::{Checked, Checker, Failure, Item, Provider, Request, Sample, Show, Tool, Usage};
 use lemma::stdio::{self, Host};
 use lemma::store::{self, Store};
 use rusqlite::Connection as Database;
@@ -93,7 +93,7 @@ impl Provider for Gated {
         &mut self,
         request: &Request<'_>,
         cancel: &Cancel,
-        text: &mut dyn FnMut(&str),
+        text: &mut dyn FnMut(Show<'_>),
     ) -> Result<Sample, Failure> {
         let number = REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
         let users = request.items.iter().filter(|item| matches!(item, Item::User(_))).count();
@@ -109,7 +109,7 @@ impl Provider for Gated {
                     if number == 64 {
                         hold("flooding");
                     }
-                    text(&"x".repeat(16_000));
+                    text(Show::Text(&"x".repeat(16_000)));
                 }
             }
             _ => {}

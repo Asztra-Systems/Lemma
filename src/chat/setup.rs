@@ -59,7 +59,7 @@ it works in. The ID is in the Claude Console, and it begins with wrkspc_.
 https://platform.claude.com/settings/workspaces";
 
 const SEVERAL: &str = "That was more than one line, so none of it was used. Try again.";
-const BACK: &str = "Ctrl+C goes back.";
+pub(super) const BACK: &str = "Ctrl+C goes back.";
 const ASKING: &str = "Asking which models you can use. Ctrl+C cancels.";
 const ONLY_A_DEMO: &str = "The demo has no account and no other model.";
 /// How many models the menu for a key shows. Others can be typed.
@@ -685,7 +685,8 @@ impl Chat {
         if !is_same_payer {
             self.mode = Mode::Usual;
         }
-        let is_new = !is_same && !self.conversation.items.is_empty();
+        let is_new = !is_same && (!self.conversation.items.is_empty() || self.aside.is_some());
+        let left = self.reconsider(is_new, is_same);
         if is_new {
             self.conversation = Conversation::default();
             // It stays saved, and other windows can open it from now on. What was taken back there should be gone by then.
@@ -727,6 +728,7 @@ impl Chat {
         if is_new {
             self.note("This is a new conversation. Nothing from the earlier one is sent.");
         }
+        left.iter().for_each(|left| self.note(left));
         if saved.is_err() {
             self.note("This choice could not be saved, so it only applies until you leave.");
         }
@@ -772,7 +774,7 @@ impl Chat {
     }
 
     /// Shows numbered choices and returns the index of the one that was picked.
-    fn choose(&mut self, title: &str, names: &[String], default: usize, exit: &str) -> Answer<usize> {
+    pub(super) fn choose(&mut self, title: &str, names: &[String], default: usize, exit: &str) -> Answer<usize> {
         let hint = format!("Press Enter for {} or type a number. {exit}", default + 1);
         self.offer(title, names, default, &hint);
         loop {

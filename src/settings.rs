@@ -4,7 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::connect::Auth;
 use crate::engine::Limits;
@@ -12,6 +13,7 @@ use crate::price;
 use crate::provider::{Traits, Vendor};
 use crate::store::More;
 use crate::vault;
+use crate::web::Web;
 
 /// The content of `cli/settings.json`. Every build keeps what only another one can use.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +28,18 @@ pub struct Settings {
     /// The person has seen what using a plan means.
     pub welcomed: bool,
     pub persist: Preset,
+    /// How far a model may look around in public, as [`Web::word`] calls it. Missing as long as nobody has said so.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "word")]
+    pub web: Option<String>,
+}
+
+/// Whatever is no word at all is one that nobody knows.
+fn word<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Null => None,
+        Value::String(word) => Some(word),
+        _ => Some(Web::Off.word().into()),
+    })
 }
 
 /// What Persist may use for one question.
@@ -108,6 +122,11 @@ pub fn duration(text: &str) -> Option<Duration> {
 }
 
 impl Settings {
+    /// How far a model may look around in public in a conversation. A word that nobody knows allows nothing.
+    pub fn web(&self) -> Web {
+        self.web.as_deref().map_or(Web::Live, |word| Web::named(word).unwrap_or_default())
+    }
+
     /// What was chosen for this way to pay.
     pub fn choice(&mut self, auth: Auth) -> &mut Option<Choice> {
         match auth {
@@ -162,9 +181,15 @@ impl Choice {
     }
 }
 
-/// Settings that are missing or unreadable count as no choice at all.
+/// Settings that are missing count as no choice at all. Those that nobody can read count as that as well, but they can have
+/// said that the web is off.
 pub fn load(home: &Path) -> Settings {
-    vault::read(&path(home)).ok().and_then(|content| serde_json::from_slice(&content).ok()).unwrap_or_default()
+    let unreadable = || Settings { web: Some(Web::Off.word().into()), ..Settings::default() };
+    match vault::read(&path(home)) {
+        Ok(content) => serde_json::from_slice(&content).unwrap_or_else(|_| unreadable()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Settings::default(),
+        Err(_) => unreadable(),
+    }
 }
 
 /// Changes what was saved last, which may be the work of another process.
@@ -275,6 +300,24 @@ mod tests {
     }
 
     #[test]
+    fn whoever_has_not_said_no_can_look_around() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap().web();
+        assert_eq!(
+            (read("{}"), read(r#"{"web":"cached"}"#), read(r#"{"web":"off"}"#)),
+            (Web::Live, Web::Cached, Web::Off)
+        );
+        for odd in [r#""everything""#, "false", r#"{"mode":"off"}"#, "1"] {
+            assert_eq!(read(&format!(r#"{{"web":{odd}}}"#)), Web::Off, "{odd}");
+        }
+        assert_eq!(read(r#"{"web":null}"#), Web::Live);
+        // And nothing else is lost over it.
+        let odd: Settings = serde_json::from_str(r#"{"auth":"api_key","web":false}"#).unwrap();
+        assert_eq!(odd.auth.as_deref(), Some("api_key"));
+        // Nothing about it is written down before somebody chooses.
+        assert!(!serde_json::to_string(&Settings::default()).unwrap().contains("web"));
+    }
+
+    #[test]
     fn a_change_leaves_everything_else_alone() {
         let home = std::env::temp_dir().join(format!("lemma-settings-{}", std::process::id()));
         let choice =
@@ -289,9 +332,11 @@ mod tests {
 
         // Nobody has to repair a broken file by hand.
         let file = home.join("cli/settings.json");
-        for broken in ["", "{", "[]", r#"{"api_key":{"model":7}}"#] {
+        for broken in ["", "{", "[7]", r#"{"api_key":{"model":7}}"#] {
             fs::write(&file, broken).unwrap();
-            assert_eq!(load(&home), Settings::default(), "{broken}");
+            // It can have said that the web is off.
+            let unreadable = Settings { web: Some("off".into()), ..Settings::default() };
+            assert_eq!(load(&home), unreadable, "{broken}");
         }
         update(&home, |settings| settings.auth = Some("api_key".into())).unwrap();
         assert_eq!(load(&home).auth.as_deref(), Some("api_key"));

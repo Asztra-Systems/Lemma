@@ -10,20 +10,21 @@ use std::time::Instant;
 
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 
 use crate::cancel::Cancel;
 use crate::context::NOTE;
 use crate::context::Room;
-use crate::engine::{Call, Failure, Fate, Item, Naming, Provider, REPORT, Request, Sample, Served, Told, Usage};
+use crate::engine::{Call, Failure, Fate, Item, Naming, Provider, REPORT, Request, Sample, Served, Show, Told, Usage};
 use crate::http::{self, Client, Trouble, is_harmless};
-use crate::price::{Rates, Tariff};
+use crate::price::{self, Rates, Tariff};
 use crate::provider::{
     Credential, EFFORTS, Facts, LIST_BYTES, LIST_TIME, Listed, Meaning, Traits, ask, naming, receive, rejection,
     tokens, unanswered, with_usage,
 };
 use crate::turn::Reason;
+use crate::web::{self, Act, Counts, Web};
 
 pub const FACTS: Facts = Facts {
     word: "anthropic",
@@ -38,7 +39,7 @@ pub const FACTS: Facts = Facts {
             return Traits::default();
         }
         let efforts = EFFORTS.map(|(effort, _)| effort.to_owned()).into();
-        Traits { efforts, adaptive: true, context: Some(1_000_000), output: Some(128_000), tools: true }
+        Traits { efforts, adaptive: true, context: Some(1_000_000), output: Some(128_000), tools: true, web: None }
     },
     tariff,
     effort: None,
@@ -72,7 +73,7 @@ fn tariff(model: &str) -> Option<Tariff> {
     // A workspace can keep everything in the United States, and a request that says nothing about that never learns so
     // before it is over. The oldest model cannot be kept anywhere.
     let regional = if model == "claude-haiku-4-5" { 100 } else { 110 };
-    Some(Tariff { usual: rates(usual), long, regional })
+    Some(Tariff { usual: rates(usual), long, regional, search: price::SEARCH })
 }
 
 /// The revision of the protocol that this adapter was written and tested for.
@@ -82,6 +83,18 @@ const CALL_BYTES: usize = 1024 * 1024;
 const CALLS_BYTES: usize = 4 * 1024 * 1024;
 const BLOCKS: usize = 10_000;
 const PAGES: usize = 20;
+/// The tools for looking around in public, which run at Anthropic. Later versions of both let the model write programs that
+/// run there as well, unless a request says otherwise. These never do. A page brings no more than a tenth of what the model
+/// can take. Documents such as a PDF are not cut.
+fn hosted(context: u64) -> [String; 2] {
+    let most = (context / 10).min(100_000);
+    [
+        r#"{"type":"web_search_20250305","name":"web_search","max_uses":10}"#.into(),
+        format!(
+            r#"{{"type":"web_fetch_20250910","name":"web_fetch","max_uses":10,"citations":{{"enabled":true}},"max_content_tokens":{most}}}"#
+        ),
+    ]
+}
 
 pub struct Anthropic {
     pub client: Arc<Client>,
@@ -102,11 +115,14 @@ impl Provider for Anthropic {
         &mut self,
         request: &Request<'_>,
         cancel: &Cancel,
-        text: &mut dyn FnMut(&str),
+        show: &mut dyn FnMut(Show<'_>),
     ) -> Result<Sample, Failure> {
         let unsent = |failure| Failure { fate: Fate::Unsent, ..failure };
-        let prefix = prefix(self.instructions, request.items);
-        let body = self.body(request, &prefix).map_err(unsent)?;
+        let has_web = request.web.is_on();
+        let hosted = has_web.then(|| hosted(self.room().context));
+        let hosted = hosted.as_ref().map_or(&[][..], |tools| tools);
+        let prefix = prefix(self.instructions, request.items, hosted);
+        let body = self.body(request, &prefix, hosted).map_err(unsent)?;
         let url = format!("{}/messages", self.api);
         let bearer = self.credential.bearer(request.deadline, cancel).map_err(unsent)?;
         let (headers, body) = (headers(self.workspace.as_deref()), Some(("application/json", body)));
@@ -119,8 +135,9 @@ impl Provider for Anthropic {
         if response.status != 200 {
             return Err(rejection(response, explain));
         }
-        let mut reply = Reply { prefix, ..Reply::default() };
-        let result = receive(response, "message_stop", text, &mut |event, text| reply.event(event, text));
+        let mut reply = Reply { prefix, has_web, ..Reply::default() };
+        let result = receive(response, "message_stop", show, &mut |event, show| reply.event(event, show));
+        let result = result.map_err(|failure| Failure { web: reply.lost(), ..failure });
         let (used, output) = (&reply.used, reply.used.output);
         with_usage(
             result,
@@ -134,6 +151,10 @@ impl Provider for Anthropic {
 
     fn tariff(&self) -> Option<Tariff> {
         self.tariff
+    }
+
+    fn searches(&self, web: Web) -> bool {
+        crate::provider::Vendor::Anthropic.searches(web, &self.traits)
     }
 }
 
@@ -230,6 +251,7 @@ fn traits(id: &str, capabilities: Option<&Value>, (context, output): (Option<u64
         output,
         // Every model that the list describes takes tools, so there is nothing about them.
         tools: true,
+        web: capabilities.pointer("/server_tools/web_search/supported").and_then(Value::as_bool),
     }
 }
 
@@ -238,13 +260,14 @@ const MARK: &str = "{\"lemma_prefix\":\"";
 
 /// A name for the instructions and tools of a request. Anthropic takes thoughts back only together with those they were
 /// thought under, and either can change: tools as a conversation goes on, instructions with another version of Lemma.
-fn prefix(instructions: &str, items: &[Item]) -> String {
+fn prefix(instructions: &str, items: &[Item], hosted: &[String]) -> String {
     let tools = items.iter().flat_map(|item| match item {
         Item::Offer(tool) => [tool.name, tool.about, tool.schema],
         _ => [""; 3],
     });
+    let hosted = hosted.iter().map(String::as_str);
     // FNV-1a, which stays the same from version to version.
-    let hash = std::iter::once(instructions).chain(tools.filter(|part| !part.is_empty())).fold(
+    let hash = std::iter::once(instructions).chain(tools.filter(|part| !part.is_empty())).chain(hosted).fold(
         0xcbf2_9ce4_8422_2325,
         |hash: u64, part| {
             part.bytes().chain([0]).fold(hash, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
@@ -269,6 +292,8 @@ enum Content<'a> {
     Own(Own<'a>),
     /// Something that the model has said, exactly as it came.
     Said(&'a RawValue),
+    /// The same for a thought.
+    Thought(&'a RawValue),
 }
 
 #[derive(Serialize)]
@@ -293,6 +318,8 @@ struct Messages<'a> {
     calls: Vec<(Cow<'a, str>, Option<Own<'a>>)>,
     /// What comes after these results.
     texts: Vec<Content<'a>>,
+    /// Calls of tools at Anthropic that nothing has come of yet, each with the message and the block where it is.
+    open: Vec<(usize, usize, Cow<'a, str>)>,
 }
 
 impl<'a> Messages<'a> {
@@ -300,11 +327,31 @@ impl<'a> Messages<'a> {
     fn end_turn(&mut self) -> Result<(), Failure> {
         let results = std::mem::take(&mut self.calls).into_iter().map(|(_, result)| result.map(Content::Own));
         let mut content = results.collect::<Option<Vec<_>>>().ok_or_else(unmatched)?;
+        if !self.texts.is_empty() {
+            self.close();
+        }
         content.append(&mut self.texts);
         if !content.is_empty() {
             self.list.push(Message { role: "user", content });
         }
         Ok(())
+    }
+
+    /// Anthropic only makes these calls if the model's turn goes on. Now it does not, or the tools are gone, and a call that
+    /// nothing has come of is an error, so it goes. Thoughts are only taken back together with everything before them, so
+    /// those that came after it go as well.
+    fn close(&mut self) {
+        for (message, block, _) in std::mem::take(&mut self.open).into_iter().rev() {
+            self.list[message].content.remove(block);
+            for (index, later) in self.list.iter_mut().enumerate().skip(message) {
+                let (first, mut at) = (if index == message { block } else { 0 }, 0);
+                later.content.retain(|content| {
+                    at += 1;
+                    at <= first || !matches!(content, Content::Thought(_))
+                });
+            }
+        }
+        self.list.retain(|message| !message.content.is_empty());
     }
 
     fn said(&mut self, blocks: impl Iterator<Item = &'a RawValue>, keeps_thoughts: bool) -> Result<(), Failure> {
@@ -314,14 +361,21 @@ impl<'a> Messages<'a> {
             kind: Cow<'a, str>,
             #[serde(borrow)]
             id: Option<Cow<'a, str>>,
+            #[serde(borrow)]
+            tool_use_id: Option<Cow<'a, str>>,
         }
         self.end_turn()?;
         let mut content = Vec::new();
         for block in blocks.filter(|block| !is_mark(block)) {
-            let Head { kind, id } = parse(block.get().as_bytes())?;
-            match (&*kind, id) {
-                ("thinking" | "redacted_thinking", _) if !keeps_thoughts => continue,
+            let Head { kind, id, tool_use_id } = parse(block.get().as_bytes())?;
+            match (&*kind, id.or(tool_use_id)) {
+                ("thinking" | "redacted_thinking", _) => {
+                    content.extend(keeps_thoughts.then_some(Content::Thought(block)));
+                    continue;
+                }
                 ("tool_use", Some(id)) => self.calls.push((id, None)),
+                ("server_tool_use", Some(id)) => self.open.push((self.list.len(), content.len(), id)),
+                (_, Some(id)) => self.open.retain(|(_, _, open)| *open != id),
                 _ => {}
             }
             content.push(Content::Said(block));
@@ -346,7 +400,7 @@ fn unmatched() -> Failure {
 }
 
 impl Anthropic {
-    fn body(&self, request: &Request<'_>, prefix: &str) -> Result<Vec<u8>, Failure> {
+    fn body(&self, request: &Request<'_>, prefix: &str, hosted: &[String]) -> Result<Vec<u8>, Failure> {
         #[derive(Serialize)]
         struct Body<'a> {
             model: &'a str,
@@ -354,7 +408,7 @@ impl Anthropic {
             stream: bool,
             system: &'a str,
             #[serde(skip_serializing_if = "Vec::is_empty")]
-            tools: Vec<Function<'a>>,
+            tools: Vec<Offered<'a>>,
             messages: Vec<Message<'a>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             thinking: Option<Thinking>,
@@ -371,6 +425,12 @@ impl Anthropic {
         #[serde(tag = "type", rename_all = "snake_case")]
         enum Choice {
             None,
+        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Offered<'a> {
+            Own(Function<'a>),
+            Web(&'a RawValue),
         }
         #[derive(Serialize)]
         struct Function<'a> {
@@ -400,7 +460,8 @@ impl Anthropic {
                 Item::User(text) | Item::Guidance(text) => messages.texts.push(Content::Own(Own::Text { text })),
                 Item::Offer(tool) => {
                     let input_schema = parse(tool.schema.as_bytes())?;
-                    tools.push(Function { name: tool.name, description: tool.about, input_schema });
+                    let (name, description) = (tool.name, tool.about);
+                    tools.push(Offered::Own(Function { name, description, input_schema }));
                 }
                 Item::Model(blocks) => {
                     let keeps_thoughts = foreign.is_none_or(|foreign| index > foreign);
@@ -410,6 +471,12 @@ impl Anthropic {
             }
         }
         messages.end_turn()?;
+        if hosted.is_empty() {
+            messages.close();
+        }
+        for tool in hosted {
+            tools.push(Offered::Web(parse(tool.as_bytes())?));
+        }
         let tool_choice = (request.only_words && !tools.is_empty()).then_some(Choice::None);
         let body = Body {
             model: &self.model,
@@ -433,13 +500,15 @@ impl Anthropic {
 struct Reply {
     /// See [`prefix`].
     prefix: String,
-    /// The request has offered tools that run at Anthropic, so a response may end in the middle of their work. None does
-    /// yet.
-    may_pause: bool,
+    /// The request has offered the [`hosted`] tools, so a response may end in the middle of their work.
+    has_web: bool,
     has_started: bool,
     blocks: Vec<Block>,
     /// The block whose text was shown last.
     shown: Option<usize>,
+    /// Calls of these tools that nothing has come of yet, and how often something has.
+    asked: Vec<Value>,
+    looked: Counts,
     argument_bytes: usize,
     stop: Option<String>,
     model: Option<String>,
@@ -463,6 +532,8 @@ struct Block {
     /// The field that arrives in pieces: a text, a thought or arguments.
     text: String,
     signature: String,
+    /// Where a text says that it comes from.
+    citations: Vec<Box<RawValue>>,
     is_open: bool,
 }
 
@@ -479,11 +550,31 @@ impl Block {
         Ok(arguments.to_owned())
     }
 
+    /// The call of a tool at Anthropic, if this is one.
+    fn remote(&self) -> Result<Option<Value>, Failure> {
+        if self.kind != Kind::Remote || !self.fields.contains_key("name") {
+            return Ok(None);
+        }
+        let (id, name): (String, String) = (self.field("id")?, self.field("name")?);
+        let input: Value = parse(self.arguments()?.as_bytes())?;
+        Ok(Some(json!({"id": id, "name": name, "input": input})))
+    }
+
+    fn length(&self) -> u64 {
+        self.fields.values().map(|field| field.get().len() as u64).sum()
+    }
+
     /// The block as Anthropic needs it back.
     fn whole(mut self) -> Result<Box<RawValue>, Failure> {
         let quoted = |text: &str| serde_json::value::to_raw_value(text).map_err(unreadable);
         match self.kind {
-            Kind::Text => drop(self.fields.insert("text".into(), quoted(&self.text)?)),
+            Kind::Text => {
+                self.fields.insert("text".into(), quoted(&self.text)?);
+                if !self.citations.is_empty() {
+                    let citations = serde_json::value::to_raw_value(&self.citations).map_err(unreadable)?;
+                    self.fields.insert("citations".into(), citations);
+                }
+            }
             Kind::Thinking => {
                 self.fields.insert("thinking".into(), quoted(&self.text)?);
                 self.fields.insert("signature".into(), quoted(&self.signature)?);
@@ -500,7 +591,7 @@ impl Block {
 
 impl Reply {
     /// Takes one event and returns the complete response with the last one.
-    fn event(&mut self, data: &[u8], text: &mut dyn FnMut(&str)) -> Result<Option<Sample>, Failure> {
+    fn event(&mut self, data: &[u8], show: &mut dyn FnMut(Show<'_>)) -> Result<Option<Sample>, Failure> {
         #[derive(Deserialize)]
         struct Kind<'a> {
             #[serde(borrow, default, rename = "type")]
@@ -524,6 +615,14 @@ impl Reply {
         struct Added {
             index: usize,
             delta: Delta,
+        }
+        #[derive(Deserialize)]
+        struct Citing {
+            delta: Cited,
+        }
+        #[derive(Deserialize)]
+        struct Cited {
+            citation: Option<Box<RawValue>>,
         }
         #[derive(Deserialize)]
         struct Ended {
@@ -554,19 +653,27 @@ impl Reply {
                 self.model = message.model;
                 self.used.add(message.usage.as_ref());
                 // This is from before anything was written, so it says nothing about the end.
-                self.used.output = None;
+                (self.used.output, self.used.searches) = (None, None);
             }
             "content_block_start" => {
                 let Begun { index, content_block } = parse(data)?;
-                self.begin(index, content_block, text)?;
+                self.begin(index, content_block, show)?;
             }
             "content_block_delta" => {
                 let Added { index, delta } = parse(data)?;
-                self.add(index, delta, text)?;
+                if let Delta::Other = delta {
+                    // Whatever has to go back as it came cannot be read together with its type.
+                    let Citing { delta: Cited { citation } } = parse(data)?;
+                    self.open(index)?.citations.extend(citation);
+                }
+                self.add(index, delta, show)?;
             }
             "content_block_stop" => {
                 let Ended { index } = parse(data)?;
-                self.open(index)?.is_open = false;
+                let block = self.open(index)?;
+                block.is_open = false;
+                let call = block.remote()?;
+                self.asked.extend(call);
             }
             "message_delta" => {
                 let Changed { delta, usage } = parse(data)?;
@@ -576,8 +683,11 @@ impl Reply {
             "message_stop" => {
                 let usage = self.used.total();
                 let failed = |failure| Failure { fate: Fate::Ended, usage: usage.map(Box::new), ..failure };
+                let mut web = self.looked;
+                web.paid =
+                    self.used.searches.filter(|_| self.has_web).map(|paid| u32::try_from(paid).unwrap_or(u32::MAX));
                 let sample = self.finish().map_err(failed)?;
-                return Ok(Some(Sample { usage, model: self.model.take(), ..sample }));
+                return Ok(Some(Sample { usage, model: self.model.take(), web, ..sample }));
             }
             "error" => {
                 let error: Value = parse(data)?;
@@ -598,7 +708,7 @@ impl Reply {
         &mut self,
         index: usize,
         fields: BTreeMap<String, Box<RawValue>>,
-        text: &mut dyn FnMut(&str),
+        show: &mut dyn FnMut(Show<'_>),
     ) -> Result<(), Failure> {
         if index != self.blocks.len() {
             return Err(disordered());
@@ -606,25 +716,46 @@ impl Reply {
         if index >= BLOCKS {
             return Err(Trouble::TooLarge.into());
         }
-        let mut block =
-            Block { kind: Kind::Text, fields, text: String::new(), signature: String::new(), is_open: true };
+        let mut block = Block {
+            kind: Kind::Text,
+            fields,
+            text: String::new(),
+            signature: String::new(),
+            citations: Vec::new(),
+            is_open: true,
+        };
         let kind: String = block.field("type")?;
         (block.kind, block.text) = match &*kind {
             "text" => (Kind::Text, block.field("text")?),
             "thinking" => (Kind::Thinking, block.field("thinking")?),
             "redacted_thinking" => (Kind::Redacted, String::new()),
             "tool_use" => (Kind::Call, String::new()),
-            _ if self.may_pause && (kind == "server_tool_use" || kind.ends_with("_tool_result")) => {
+            "server_tool_use"
+                if self.has_web
+                    && let Some(what) = web::what(&block.field::<String>("name")?) =>
+            {
+                show(Show::Web(&Act { what, ..Act::default() }));
+                (Kind::Remote, String::new())
+            }
+            "web_search_tool_result" | "web_fetch_tool_result" if self.has_web => {
+                let result = serde_json::to_value(&block.fields).map_err(unreadable)?;
+                if let Some(act) = web::act(&result, &mut self.asked) {
+                    self.looked.count(&act);
+                    show(Show::Web(&act));
+                }
                 (Kind::Remote, String::new())
             }
             // It could ask for something, and leaving it out would change what the model has said.
             _ => return Err(Failure::new(Reason::Failed, "unsupported_content")),
         };
         block.signature = block.field("signature")?;
+        if block.kind == Kind::Text {
+            block.citations = block.field::<Option<_>>("citations")?.unwrap_or_default();
+        }
         let (is_text, first) = (block.kind == Kind::Text, block.text.clone());
         self.blocks.push(block);
         if is_text {
-            self.show(index, &first, text);
+            self.show(index, &first, show);
         }
         Ok(())
     }
@@ -633,13 +764,13 @@ impl Reply {
         self.blocks.get_mut(index).filter(|block| block.is_open).ok_or_else(disordered)
     }
 
-    fn add(&mut self, index: usize, delta: Delta, text: &mut dyn FnMut(&str)) -> Result<(), Failure> {
+    fn add(&mut self, index: usize, delta: Delta, show: &mut dyn FnMut(Show<'_>)) -> Result<(), Failure> {
         let argument_bytes = self.argument_bytes;
         let block = self.open(index)?;
         match (block.kind, delta) {
             (Kind::Text, Delta::Text { text: piece }) => {
                 block.text.push_str(&piece);
-                self.show(index, &piece, text);
+                self.show(index, &piece, show);
             }
             (Kind::Thinking, Delta::Thinking { thinking }) => block.text.push_str(&thinking),
             (Kind::Thinking, Delta::Signature { signature }) => block.signature.push_str(&signature),
@@ -652,7 +783,7 @@ impl Reply {
                 block.text.push_str(&partial_json);
                 self.argument_bytes += partial_json.len();
             }
-            // Something new about a text or a thought, such as a source or how long it is.
+            // Something new about a text or a thought, such as how long it is.
             (Kind::Text | Kind::Thinking | Kind::Redacted, Delta::Other) => {}
             _ => return Err(disordered()),
         }
@@ -660,14 +791,26 @@ impl Reply {
     }
 
     /// Shows a piece of text. Whatever comes between two texts parts them.
-    fn show(&mut self, index: usize, piece: &str, text: &mut dyn FnMut(&str)) {
+    fn show(&mut self, index: usize, piece: &str, show: &mut dyn FnMut(Show<'_>)) {
         if piece.is_empty() {
             return;
         }
         if self.shown.replace(index).is_some_and(|last| last + 1 < index) {
-            text("\n\n");
+            show(Show::Text("\n\n"));
         }
-        text(piece);
+        show(Show::Text(piece));
+    }
+
+    /// What these tools have done for a response that has not been completed. Of a call that nothing has come of, nobody knows
+    /// more than that it had begun.
+    fn lost(&self) -> Option<Box<Counts>> {
+        let has_begun =
+            |block: &&Block| block.kind == Kind::Remote && block.is_open && block.fields.contains_key("name");
+        let others = self.asked.len() + self.blocks.iter().filter(has_begun).count();
+        // If it has come to an end of some kind, this says what has a price.
+        let paid = self.stop.as_ref().and(self.used.searches).and_then(|searches| u32::try_from(searches).ok());
+        let counts = Counts { others: self.looked.others + others as u32, paid, ..self.looked };
+        Some(counts).filter(Counts::is_any).map(Box::new)
     }
 
     fn finish(&mut self) -> Result<Sample, Failure> {
@@ -676,8 +819,9 @@ impl Reply {
         let has_calls = blocks.iter().any(|block| block.kind == Kind::Call);
         let continues = match self.stop.as_deref().ok_or_else(disordered)? {
             "end_turn" if !has_calls => false,
-            "tool_use" if has_calls => false,
-            "pause_turn" if self.may_pause && !has_calls => true,
+            // What it has asked for at Anthropic next to that happens once these calls have their results.
+            "tool_use" if has_calls => !self.asked.is_empty(),
+            "pause_turn" if self.has_web && !has_calls => true,
             "refusal" => {
                 // What it had said by then is no answer, and nothing of it may go back.
                 return Ok(Sample { text: words(&blocks), refused: true, ..Sample::default() });
@@ -707,7 +851,10 @@ impl Reply {
         let is_remark = calls.iter().any(|call| ![REPORT.name, NOTE.name].contains(&&*call.name));
         let is_blank = |text: &str| text.trim().is_empty();
         let said = words(&blocks);
-        let remarks = if is_remark { said.trim().len() } else { 0 };
+        let remarks = if is_remark || continues { said.trim().len() } else { 0 };
+        // Nobody has counted what came last if nothing was written after it.
+        let is_result = |block: &&Block| block.fields.contains_key("tool_use_id");
+        let unread = blocks.iter().rev().take_while(is_result).map(Block::length).sum();
         let text = if is_remark || continues || is_blank(&said) { String::new() } else { said };
         if text.is_empty() && calls.is_empty() && !continues {
             return cut_short("empty_response");
@@ -716,11 +863,18 @@ impl Reply {
         if blocks.iter().any(|block| matches!(block.kind, Kind::Thinking | Kind::Redacted)) {
             replay.push(RawValue::from_string(self.prefix.clone()).map_err(unreadable)?);
         }
-        // Anthropic does not take a text back that has nothing to read in it.
-        for block in blocks.into_iter().filter(|block| block.kind != Kind::Text || !is_blank(&block.text)) {
-            replay.push(block.whole()?);
+        // Anthropic does not take a text back that has nothing to read in it, and no thought either if anything before it is
+        // missing.
+        let mut is_whole = true;
+        for block in blocks {
+            let is_thought = matches!(block.kind, Kind::Thinking | Kind::Redacted);
+            if block.kind == Kind::Text && is_blank(&block.text) {
+                is_whole = false;
+            } else if is_whole || !is_thought {
+                replay.push(block.whole()?);
+            }
         }
-        Ok(Sample { text, remarks, calls, replay, continues, ..Sample::default() })
+        Ok(Sample { text, remarks, calls, replay, continues, unread, ..Sample::default() })
     }
 }
 
@@ -761,6 +915,8 @@ struct Used {
     written: Option<u64>,
     output: Option<u64>,
     reasoning: Option<u64>,
+    /// How many searches have a price.
+    searches: Option<u64>,
     is_odd: bool,
     tier: Option<String>,
     region: Option<String>,
@@ -781,6 +937,7 @@ impl Used {
             ("/cache_creation_input_tokens", &mut self.written),
             ("/output_tokens", &mut self.output),
             ("/output_tokens_details/thinking_tokens", &mut self.reasoning),
+            ("/server_tool_use/web_search_requests", &mut self.searches),
         ] {
             match usage.pointer(path) {
                 None | Some(Value::Null) => {}
@@ -840,7 +997,11 @@ fn explain(status: u16, error: &Value) -> Meaning {
     let field = |path: &str| error.pointer(path).and_then(Value::as_str).unwrap_or_default();
     let says = |words: &str| field("/error/message").contains(words);
     let kind = field("/error/type");
+    // It can only be about these if a request contains them.
+    let message = field("/error/message").to_ascii_lowercase();
+    let is_web = ["web search", "web_search", "web fetch", "web_fetch"].iter().any(|name| message.contains(name));
     let special = match kind {
+        "invalid_request_error" if is_web && message.contains("not enabled") => Some(("web_unsupported", false)),
         "invalid_request_error" if says("anthropic-workspace-id") => Some(("workspace_required", true)),
         "invalid_request_error" if says("credit balance is too low") => Some(("billing_error", true)),
         "invalid_request_error" if says("API usage limits") => Some(("enforced_spend_limit_reached", true)),
@@ -859,6 +1020,10 @@ fn explain(status: u16, error: &Value) -> Meaning {
     let told = |code| Told { event: None, code, kind: None, parameter: None, cause: None };
     match special.or_else(|| known(field("/error/details/error_code"))).or_else(|| known(kind)) {
         Some((code, pauses)) => Meaning { code: code.into(), pauses, is_refusal: false, told: told(Naming::Known) },
+        // Something in front of the provider can say so, and that is about the history as well.
+        None if status == 413 => {
+            Meaning { code: "request_too_large".into(), pauses: false, is_refusal: false, told: told(code) }
+        }
         None => {
             let pauses = matches!(status, 401..=403 | 429 | 529);
             Meaning { code: format!("http_{status}").into(), pauses, is_refusal: false, told: told(code) }
@@ -868,11 +1033,8 @@ fn explain(status: u16, error: &Value) -> Meaning {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
-    /// Lemma offers no tool that runs at Anthropic yet. This is what happens once it does.
     #[test]
     fn a_pause_of_a_remote_tool_goes_back_as_it_came() {
         let blocks = [
@@ -880,7 +1042,7 @@ mod tests {
             json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "x"}}),
             json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}),
         ];
-        let play = |may_pause| {
+        let play = |has_web| {
             let mut events = vec![json!({"type": "message_start", "message": {}})];
             for (index, block) in blocks.iter().enumerate() {
                 events.push(json!({"type": "content_block_start", "index": index, "content_block": block}));
@@ -888,14 +1050,14 @@ mod tests {
             }
             events.push(json!({"type": "message_delta", "delta": {"stop_reason": "pause_turn"}}));
             events.push(json!({"type": "message_stop"}));
-            let mut reply = Reply { may_pause, ..Reply::default() };
+            let mut reply = Reply { has_web, ..Reply::default() };
             events.iter().find_map(|event| reply.event(event.to_string().as_bytes(), &mut |_| {}).transpose()).unwrap()
         };
         assert_eq!(play(false).unwrap_err().code, "unsupported_content");
         let sample = play(true).unwrap();
         assert!(sample.continues && sample.text.is_empty() && sample.calls.is_empty());
         let items = [Item::User("Hello".into()), Item::Model(sample.replay)];
-        let body: Value = serde_json::from_str(&body(&items, false)).unwrap();
+        let body: Value = serde_json::from_str(&ask(&items, false, Web::Live)).unwrap();
         assert_eq!(body["messages"][1], json!({"role": "assistant", "content": blocks}));
         assert_eq!(body["messages"].as_array().unwrap().len(), 2, "nothing comes after what goes on");
     }
@@ -913,6 +1075,10 @@ mod tests {
     }
 
     fn body(items: &[Item], only_words: bool) -> String {
+        ask(items, only_words, Web::Off)
+    }
+
+    fn ask(items: &[Item], only_words: bool, web: Web) -> String {
         let provider = Anthropic {
             client: Arc::new(Client::new(false)),
             api: String::new(),
@@ -924,8 +1090,11 @@ mod tests {
             tariff: None,
             credential: Box::new(Nobody),
         };
-        let request = Request { items, deadline: None, output: None, only_words, is_native: false };
-        String::from_utf8(provider.body(&request, "").unwrap()).unwrap()
+        let request = Request { items, deadline: None, output: None, only_words, is_native: false, web };
+        String::from_utf8(
+            provider.body(&request, "", &hosted(1_000_000)[..if request.web.is_on() { 2 } else { 0 }]).unwrap(),
+        )
+        .unwrap()
     }
 
     struct Nobody;

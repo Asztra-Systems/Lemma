@@ -16,18 +16,23 @@ pub const TESTS: &[(&str, fn())] = tests![
 
 const HELLO: &str = r#"{"v":1,"op":"hello","id":"h1","capabilities":["durable","attach","history","usage"]}"#;
 
-struct Desk(Host);
+pub struct Desk(pub Host);
 
 impl Desk {
-    fn open(world: &World, profile: &str) -> Self {
-        let mut host = Host::start(&mut world.lemma(&["serve", "--stdio", "--profile", profile]));
-        host.send(HELLO);
-        let ready = host.event();
-        assert_eq!((&ready["durable"], &ready["auth_methods"]), (&json!(true), &json!(["api_key"])), "{ready}");
-        Self(host)
+    pub fn open(world: &World, profile: &str) -> Self {
+        Self::greet(world, profile, HELLO).0
     }
 
-    fn call(&mut self, command: Value) -> Value {
+    /// The second one is what Lemma says to this greeting.
+    pub fn greet(world: &World, profile: &str, hello: &str) -> (Self, Value) {
+        let mut host = Host::start(&mut world.lemma(&["serve", "--stdio", "--profile", profile]));
+        host.send(hello);
+        let ready = host.event();
+        assert_eq!((&ready["durable"], &ready["auth_methods"]), (&json!(true), &json!(["api_key"])), "{ready}");
+        (Self(host), ready)
+    }
+
+    pub fn call(&mut self, command: Value) -> Value {
         let mut command = command;
         command["v"] = 1.into();
         self.0.send(&command.to_string());
@@ -52,7 +57,7 @@ impl Desk {
     }
 
     /// Waits until this run has ended or waits for somebody.
-    fn end(&mut self, run: &Value) -> Value {
+    pub fn end(&mut self, run: &Value) -> Value {
         loop {
             let event = self.0.event();
             if event["run"] == *run && matches!(event["event"].as_str(), Some("finished" | "paused")) {
@@ -66,7 +71,7 @@ impl Desk {
         self.call(json!({"op": "list", "id": "who", "limit": 1}))["payer"].as_str().map(str::to_owned)
     }
 
-    fn refusal(&mut self, command: Value) -> String {
+    pub fn refusal(&mut self, command: Value) -> String {
         let reply = self.call(command);
         assert_eq!(reply["event"], "error", "{reply}");
         reply["code"].as_str().unwrap().into()

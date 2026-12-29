@@ -7,8 +7,8 @@ Persist, Lemma keeps working on a question across several attempts instead of st
 
 Conversations are saved on your computer. You can close the window at any time and go on later.
 
-This is an early version. The model answers from what it knows: Lemma has no search, file or computation tools yet, so
-it cannot check a result for you.
+This is an early version. The model can search the web, if its provider offers that, and says where it has looked. Lemma
+has no file or computation tools yet, so it cannot check a result for you.
 
 ## Install
 
@@ -52,6 +52,9 @@ Otherwise Lemma keeps it and asks you.
 | `/attempt` | Show the last work that is there although there is no answer |
 | `/now TEXT` | Add something to the question that is being answered or paused |
 | `/queue TEXT` | Ask something next. While an answer is coming, a plain message does the same |
+| `/web live`, `/web cached`, `/web off` | Choose [how far the model may look around](#the-web) |
+| `/sources` | Show what was looked up for this conversation |
+| `/research TEXT`, `/back` | Ask something in a new conversation that knows nothing of this one, and return |
 | `/limits` | See or change what Persist may use for one question |
 | `/status`, `/usage` | Show what is going on and what is left, or what this conversation has used |
 | `/model`, `/effort` | Choose the model and how much it thinks |
@@ -63,6 +66,33 @@ changes that for your next questions. Then Persist turns itself off, and what yo
 
 The model can keep notes while it works. If three replies in a row only keep notes or call tools without getting any
 further, it has to go on without tools. If two such replies do not help either, the question ends there.
+
+### The web
+
+The model decides by itself whether a question needs a search. You see what it searches for and which pages it opens.
+After an answer that cites something, up to eight sources stand below it with their whole addresses. `/sources` lists all
+that was opened or cited in this conversation and some of what was only found. It asks nobody for that and also works when
+you are signed out.
+
+- `live` is what you get unless you choose something else. `cached` uses only pages that OpenAI has kept from before.
+  Anthropic has no such choice, so Lemma does not search there with `cached`. `off` offers no search at all.
+- **Whatever is in the conversation can get into a search**, in the model's own words. If something was said while the web
+  was off, Lemma asks you once before that conversation can be used for a search. For a question on the side, `/research`
+  begins an empty one.
+- `/web off` counts from the next request on, also in the middle of an answer. It cannot take back a search that has begun.
+  It is remembered for new conversations. A version of Lemma from before there was a search forgets it if you change a
+  setting there.
+- The provider searches, not Lemma, and only within your request. A ChatGPT plan has no price for that. With a key, OpenAI
+  and Anthropic charge $10 for 1,000 searches, and for what these bring as input. Nobody can say beforehand how many
+  there will be, so there is no search in a question with a limit in dollars. To search with Persist and a key, drop that
+  limit with `/limits $off`.
+- With OpenAI, what a page said is there for the model only until its answer ends. Lemma tells the model to write down what
+  matters. For a later question it may have to open the page again.
+- If a model or an account has no search, Lemma says so and sends nothing a second time. Ask again to go on without it.
+
+A source below an answer is where the model says that something comes from. It does not show that the source says so, that
+its theorem fits your case, or that anybody has checked it. A search result is not a page that was read, and an abstract
+is not the paper. That a search finds nothing does not show that something is new or open.
 
 ### Native Persist
 
@@ -153,6 +183,13 @@ lemma run --provider anthropic "Is every group of order 15 cyclic?"
 lemma run --auth api-key "Is every group of order 15 cyclic?"
 ```
 
+A script searches the web only if you say so, with `--web live` or `--web cached`. What was looked up goes to standard
+error, and so does each source, as `lemma: source: ADDRESS "TITLE"`:
+
+```powershell
+lemma run --web live "Who proved that every odd number above 5 is a sum of three primes, and where?"
+```
+
 `--auth api-key` means your OpenAI key unless you also name Anthropic. If what you say fits both your plan and your key,
 and neither was your last choice, Lemma sends nothing and asks you to say which one.
 
@@ -240,9 +277,11 @@ however sure the model is.
 
 ## Privacy
 
-- Your messages, and what Lemma adds to them, go to the provider that you chose and nowhere else. Lemma has no telemetry
-  and no update check. It asks OpenAI not to keep answers for later retrieval. What else a provider keeps is a matter of
-  its own terms, for [OpenAI](https://openai.com/policies/) and for [Anthropic](https://www.anthropic.com/legal).
+- Your messages, and what Lemma adds to them, go to the provider that you chose. Lemma sends them nowhere else. When a
+  model [searches the web](#the-web), its provider can pass words from the conversation on to a search service and to the
+  pages that it opens. `/web off` prevents that. Lemma has no telemetry and no update check. It asks OpenAI not to keep
+  answers for later retrieval. What else a provider keeps is a matter of its own terms, for
+  [OpenAI](https://openai.com/policies/) and for [Anthropic](https://www.anthropic.com/legal).
 - To use a ChatGPT plan, you sign in on OpenAI's page in your browser. Lemma receives your email address, an account
   number and tokens that it may use on your behalf. It never sees your password. OpenAI receives the name Lemma CLI and
   a random number that stands for this computer.
@@ -268,8 +307,8 @@ however sure the model is.
 key of its own, from OpenAI or, with `--provider anthropic`, from Anthropic. It cannot use a ChatGPT plan or the key
 that you saved for yourself, and it cannot see your conversations. `lemma key set --profile NAME --provider openai`
 saves one, and `status` and `remove` in the place of `set` look for it and delete it. [The protocol](docs/protocol.md)
-can start, stop and follow runs, save conversations for hosts that ask for that, and let a model read and change what is
-open in a host that offers it. It may still change.
+can start, stop and follow runs, save conversations for hosts that ask for that, let a model read and change what is
+open in a host that offers it, and let it search for questions that contain nothing private. It may still change.
 
 ## Development
 

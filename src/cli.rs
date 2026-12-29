@@ -24,6 +24,7 @@ use crate::screen::{self, Place};
 use crate::settings::{self, Preset, duration};
 use crate::stdio::{self, Host};
 use crate::store::{self, Store};
+use crate::web::Web;
 
 #[cfg(feature = "chatgpt")]
 const PAYERS: &str = "  --auth chatgpt|api-key      Choose who pays, among what is already set up\n";
@@ -91,6 +92,8 @@ struct Options {
     report: Option<PathBuf>,
     /// Where work goes that is no answer.
     attempt: Option<PathBuf>,
+    /// How far the model may look around in public. Only for whoever says so, because a prompt can be anything.
+    web: Web,
 }
 
 #[derive(Debug, PartialEq)]
@@ -188,6 +191,8 @@ Options for run:
                               GPT-6.3 Astra at the question
   --model ID                  Use this model for this run only
   --effort LEVEL              Let it think low, medium, high, xhigh or max
+  --web live|cached|off       Let the model search the public web, or only what
+                              its provider keeps of it. Off unless you say so
   --time 15m                  End the run after this long (s, m, h, up to 24h)
   --max-requests N            End the run after N model requests
   --max-cost 0.50             Send nothing that could cost more dollars in all.
@@ -255,7 +260,8 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
             }
         },
     };
-    let plan = Plan { auth: connection.auth, model, effort: connection.effort, mode: options.mode, limits };
+    let plan =
+        Plan { auth: connection.auth, model, effort: connection.effort, mode: options.mode, limits, web: options.web };
     let path = options.attempt.as_deref();
     let Ok(attempt) = path.map(AttemptFile::new).transpose() else {
         note("The attempt needs a new file that can be replaced, in a folder that exists, so nothing was sent.");
@@ -276,7 +282,7 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
         let answers = connection.answers(options.mode).join(" · ");
         note(&screen::Look::Plain.own(&format!("{answers} · {}", auth.billing()[0])));
     }
-    let once = Once { prompt, mode: options.mode, limits, counts: options.demo, report, attempt };
+    let once = Once { prompt, mode: options.mode, limits, counts: options.demo, report, web: options.web, attempt };
     let status = once::run(once, connection);
     if let Some(services) = services {
         settle(&services);
@@ -350,11 +356,11 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
     let vendor = Some(auth.vendor());
     let choice = choice.with(auth.vendor(), options.model.as_deref(), options.effort);
     let connection = connect::open(&services, auth, &choice).map_err(|failure| explain(vendor, failure))?;
-    let refused = |code| Err(screen::failure(code, None, vendor, Place::Shell));
+    let refused = |code| Err::<(), _>(screen::failure(code, None, vendor, Place::Shell));
     if connection.rejected_effort.is_some() && options.mode != Mode::Native {
         // Only whoever has named a model and no effort can have meant something else than what was saved.
         if options.model.is_none() || options.effort.is_some() {
-            return refused("effort_unsupported");
+            refused("effort_unsupported")?;
         }
         let model = &connection.name;
         note(&format!(
@@ -364,7 +370,7 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
     let mut limits = limits(settings::load(&services.home).persist);
     if let Err(code) = connection.supports(options.mode, &limits) {
         if options.cost.is_some() || options.mode == Mode::Native || code == "persist_unsupported" {
-            return refused(code);
+            refused(code)?;
         }
         // Everybody knows that about a plan, but not about a model or about old prices.
         if code != "cost_of_plan" {
@@ -372,6 +378,7 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
         }
         limits.cost = None;
     }
+    connection.searches(options.web, options.mode, &limits).or_else(refused)?;
     Ok(Ready { connection, model: Some(choice.model), limits, services: Some(services) })
 }
 
@@ -631,6 +638,9 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
                 let known = EFFORTS.iter().find(|(effort, _)| *effort == value).map(|(effort, _)| *effort);
                 options.effort = Some(known.ok_or("--effort takes low, medium, high, xhigh or max.")?);
             }
+            "--web" => {
+                options.web = Web::named(&value()?).ok_or("--web takes live, cached or off.")?;
+            }
             "--report" => options.report = Some(new_file(&argument, &mut arguments)?),
             "--attempt" => options.attempt = Some(new_file(&argument, &mut arguments)?),
             _ if attached.is_some() => return Err(unexpected(&argument)),
@@ -671,6 +681,9 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
             Err("The demo has no provider, so it takes no --provider.".into())
         }
         Some(_) if options.demo && options.cost.is_some() => Err("The demo is free, so it takes no --max-cost.".into()),
+        Some(_) if options.demo && options.web.is_on() => {
+            Err("The demo is scripted, so it does not search the web.".into())
+        }
         Some(_) if options.demo && (options.model.is_some() || options.effort.is_some()) => {
             Err("The demo is scripted, so it takes no --model and no --effort.".into())
         }

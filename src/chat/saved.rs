@@ -15,6 +15,7 @@ use crate::screen::{self, Place};
 use crate::settings::{self, Choice};
 use crate::store::{self, Drafted, Held, More, Owned, Party, Refusal, Reopened, Run, Saved, Status, Store};
 use crate::turn::Reason;
+use crate::web::Web;
 
 /// What to do about questions that were queued and not sent.
 pub(super) const HELD: &str = "/resume sends what was held · /stop drops it";
@@ -38,6 +39,12 @@ pub(super) struct Begun {
     amendments: Vec<String>,
     /// How many requests there were before, if it had begun.
     earlier: Option<u32>,
+}
+
+impl Open {
+    pub(super) fn saved(&self) -> &Saved {
+        &self.saved
+    }
 }
 
 fn refused(code: Refusal) -> Failure {
@@ -282,6 +289,10 @@ impl Chat {
         let amended = self.paused().and_then(|run| {
             let Some(run) = run else { return Ok(false) };
             let store = self.store()?;
+            if !self.next_reach().0.is_on() {
+                // Whoever turns the web on later has not said that this can be used for it.
+                self.seal(true).map_err(refused)?;
+            }
             lock(&store).amend(&run, text, None).map_err(refused)?;
             Ok(true)
         });
@@ -360,6 +371,7 @@ impl Chat {
             // It has every limit that there is, or it does not begin.
             Mode::Native => self.preset.limits(),
         };
+        let (web, _) = self.reach(mode, &limits);
         if let (Mode::Native, Some(connection)) = (mode, &self.connection) {
             connection.supports(mode, &limits).map_err(refused)?;
         }
@@ -388,6 +400,7 @@ impl Chat {
         let mood = self.conversation.mood;
         let tool = connection.tools();
         let work = Work::begin_as(&mut self.conversation, message.text.clone(), tool, mode, &*connection.provider);
+        self.conversation.mood.sealed |= !web.is_on();
         let persist = mode == Mode::Persist;
         let (question, effort) = (message.question(persist, limits), connection.effort);
         let queued = runs.iter().find(|run| run.submission == message.submission);
@@ -497,14 +510,17 @@ impl Chat {
     fn work(&mut self, begun: Begun, queued: Vec<Message>) -> Result<(bool, Vec<Message>), Leave> {
         let Begun { owned, work, mode, limits, amendments, earlier } = begun;
         let persist = mode == Mode::Persist;
+        let (web, why_not) = self.reach(mode, &limits);
+        let has_web = web.is_on() && why_not.is_none();
         let store = self.store.clone().expect("the question is in there");
         let connection = self.connection.as_mut().expect("somebody pays");
         let held = &self.open.as_ref().expect("the question is in there").held;
         let recorder = Arc::new(Recorder::new(store, owned, held, Arc::new(Instant::now), Arc::default()));
         let control = Arc::new(recorder.control(persist, &limits, amendments));
+        control.set_web(web);
         self.paper.aside("\n");
         let number = self.paper.live.map_or(0, |live| {
-            live.set_menu(menu_during(connection.traits.tools, mode == Mode::Native));
+            live.set_menu(menu_during(connection.traits.tools, mode == Mode::Native, has_web));
             live.begin(control.clone(), persist || mode == Mode::Native)
         });
         let transcript = Arc::new(Mutex::new(Transcript::begin(self.paper, connection.auth, Some(control.clone()))));
@@ -514,16 +530,20 @@ impl Chat {
             recorder: Some(recorder.clone()),
             can_persist: connection.traits.tools,
             is_native: mode == Mode::Native,
+            home: self.services.as_ref().map(|services| services.home.clone()),
             limits: allowed(&self.preset, connection),
             who: who(connection, mode),
             queued,
             withdrawn: Vec::new(),
             promoted: Vec::new(),
             leave: false,
+            has_web,
+            is_web_off: false,
             number,
         });
         let model = self.used.as_ref().map(|(_, choice)| choice.model.clone());
-        let plan = Plan { auth: connection.auth, model, effort: connection.effort, mode, limits };
+        let plan =
+            Plan { auth: connection.auth, model, effort: connection.effort, mode, limits, web: control.grant().web };
         let mut report = self.log.is_some().then(|| Report::of(plan));
         if report.is_some() {
             connection.provider.measure();
@@ -574,6 +594,12 @@ impl Chat {
             None => unsaved.iter().for_each(|text| self.note(&format!("Not saved: {text}"))),
         }
         let grant = control.grant();
+        if typed.is_web_off {
+            // That is saved already, and what was typed since does not get into a search either.
+            self.web = Web::Off;
+            self.forget_here();
+            self.conversation.mood.sealed = true;
+        }
         // The question can have been stopped when it was already saved as paused, or when nothing could be saved.
         self.is_stale |= outcome.is_lost;
         let is_answer = |reason| matches!(reason, Reason::Answered | Reason::Supported | Reason::Unverified);
@@ -595,6 +621,9 @@ impl Chat {
             }
         }
         let is_answer = is_answer(outcome.reason);
+        if is_answer {
+            self.cite(outcome.span());
+        }
         // The model has nothing to say about what it has never seen.
         let unaddressed = outcome.unaddressed;
         outcome.unaddressed = unaddressed.saturating_sub(unsent);
@@ -614,6 +643,9 @@ impl Chat {
                 () if is_problem => self.paper.say(&self.paper.marked(ending)),
                 () => self.paper.say(&ending),
             }
+        }
+        if outcome.code.as_deref() == Some("web_unsupported") {
+            self.turn_down();
         }
         if mode == Mode::Native && outcome.is_unresolved {
             self.note(screen::NOT_CONFIRMED);

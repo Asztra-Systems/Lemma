@@ -7,6 +7,8 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::web::Web;
+
 /// What the user allows right now. Any of it can change while a run is active.
 #[derive(Clone, Debug)]
 pub struct Grant {
@@ -25,12 +27,15 @@ pub struct Grant {
     pub alone: bool,
     /// Until then the run may go on even if nobody is there.
     pub consent: Option<Instant>,
+    /// How far the model may look around in public.
+    pub web: Web,
 }
 
 impl Grant {
     pub fn new(persist: bool, requests: u32, deadline: Option<Instant>) -> Self {
         let (stopped, paused, amended, alone) = (false, false, false, false);
-        Self { stopped, paused, persist, requests, cost: None, deadline, amended, alone, consent: None }
+        let (cost, consent, web) = (None, None, Web::Off);
+        Self { stopped, paused, persist, requests, cost, deadline, amended, alone, consent, web }
     }
 
     /// Why nothing may begin right now, if there is a reason for that.

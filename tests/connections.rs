@@ -74,6 +74,8 @@ mod safeguard;
 mod saved;
 #[path = "connections/thoughts.rs"]
 mod thoughts;
+#[path = "connections/web.rs"]
+mod web;
 #[path = "connections/workspace.rs"]
 mod workspace;
 
@@ -118,6 +120,7 @@ fn run_tests() -> i32 {
     tests.extend(failures::TESTS);
     tests.extend(hosts::TESTS);
     tests.extend(workspace::TESTS);
+    tests.extend(web::TESTS);
     tests.extend(native::TESTS);
     tests.extend(providers::TESTS);
     tests.extend(thoughts::TESTS);
@@ -130,7 +133,7 @@ fn run_tests() -> i32 {
     #[cfg(windows)]
     tests.extend(dialogs::TESTS.iter().chain(payers::TESTS).chain(executable::TESTS).chain(saved::TESTS));
     #[cfg(windows)]
-    tests.extend(recovery::windows::TESTS.iter().chain(native::windows::TESTS));
+    tests.extend(recovery::windows::TESTS.iter().chain(native::windows::TESTS).chain(web::windows::TESTS));
     #[cfg(windows)]
     tests.extend(claude::TESTS.iter().chain(panels::TESTS));
     fixture::run(&tests)
@@ -198,8 +201,19 @@ impl World {
         }
     }
 
-    /// What a person has who uses the CLI every day: a saved key, a plan that is signed in, and a choice.
+    /// What a person has who uses the CLI every day: a saved key, a plan that is signed in, and a choice. The web is off,
+    /// because nearly nothing is about that.
     fn new(answer: impl Fn(&Received, &mut Reply) + Send + Sync + 'static) -> Self {
+        Self::searching(answer).without_the_web()
+    }
+
+    fn without_the_web(self) -> Self {
+        settings::update(&self.home(), |settings| settings.web = Some("off".into())).unwrap();
+        self
+    }
+
+    /// The same for somebody who has never said anything about the web.
+    fn searching(answer: impl Fn(&Received, &mut Reply) + Send + Sync + 'static) -> Self {
         let mut world = Self::empty(answer);
         world.save("cli/openai", OTHER_KEY);
         world.choose("api_key", |settings| settings.api_key = Some(choice("gpt-6.2-sol", "GPT-6.2 Sol", "high")));

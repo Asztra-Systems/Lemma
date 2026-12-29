@@ -184,8 +184,8 @@ impl Escaper {
             match character {
                 '\n' | '\t' => out.push(character),
                 '\r' => self.carriage_return = true,
-                // Direction overrides can make text read differently from what it is.
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                // These can make text read differently from what it is.
+                '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
                     let _ = write!(out, "\\u{{{:x}}}", u32::from(character));
                 }
                 _ if character.is_control() => {
@@ -319,6 +319,23 @@ pub fn no_dollars(code: &str) -> &'static str {
     }
 }
 
+/// Why nothing is searched for in a conversation although somebody could expect it.
+pub fn no_web(code: &str) -> &'static str {
+    match code {
+        "web_sealed" => {
+            "What was said here before was not meant for a search. /web live asks you whether it can be used, and \
+                /research asks something without it."
+        }
+        "web_native" => "OpenAI's own persistent reasoning does not search the web here.",
+        "web_uncapped" => {
+            "Nobody can say what a search costs at most, so there is none for a question with a limit in dollars. \
+                /limits $off drops that limit."
+        }
+        "web_not_cached" => "There is only live search here, and you have asked for less. /web live allows it.",
+        _ => "This model or account has no web search that Lemma can use.",
+    }
+}
+
 /// What to say if nobody knows how a request has ended and the provider can go on with it for a day.
 pub const NOT_CONFIRMED: &str = "The connection is closed, but OpenAI does not confirm that it has stopped, so the last \
     request can still cost something.";
@@ -399,11 +416,24 @@ pub fn spent(spent: &Spent) -> String {
     if spent.reserved > 0 {
         let _ = write!(text, " For what nobody knows, Lemma has set {} aside.", dollars(spent.reserved, true));
     }
+    if let Some(looked) = spent.looked.words() {
+        let _ = write!(text, " On the web: {looked}.");
+    }
+    if spent.unknown_looks > 0 {
+        let requests = count(spent.unknown_looks, "request");
+        let _ = write!(text, " Not included, because nobody knows: what else {requests} looked up.");
+    }
     // Where nothing has a price, nobody expects one.
     if spent.unpriced > 0 && spent.is_priced {
         let _ = write!(text, " Not included, because nobody knows: the cost of {}.", count(spent.unpriced, "request"));
     }
     text
+}
+
+/// Says that a text cites more than anybody can be sent to, if it does.
+pub fn unlisted(number: usize) -> Option<String> {
+    let has = if number == 1 { "has" } else { "have" };
+    (number > 0).then(|| format!("{} {has} no address that can be shown.", count(number as i64, "citation")))
 }
 
 pub fn count(number: i64, what: &str) -> String {
@@ -657,6 +687,21 @@ fn meaning(code: &str) -> Option<Meaning> {
                 --max-cost for lemma run.",
             None,
         ),
+        "web_unsupported" => (
+            "{provider} has no web search for this model or account, so nothing was answered. Nothing else was tried \
+                instead.",
+            None,
+        ),
+        "web_not_cached" => (
+            "{provider} cannot limit a search to what it has kept, so there is only live search or none. Nothing was sent.",
+            None,
+        ),
+        "web_uncapped" => (
+            "Nobody can say what a web search costs at most, so it does not go together with a limit in dollars. Nothing \
+                was sent.",
+            Some(("/limits $off", "to drop that limit")),
+        ),
+        "web_native" => ("OpenAI's own persistent reasoning does not search the web here. Nothing was sent.", None),
         "cost_of_plan" => (
             "A ChatGPT plan has no price for each request, so nothing can be limited in dollars. Limit the time or the \
                 requests instead.",
@@ -881,7 +926,11 @@ mod tests {
     use crate::turn::Idle;
 
     const OPENAI: Option<Vendor> = Some(Vendor::OpenAi);
-    const KEY_FAILURES: [&str; 61] = [
+    const KEY_FAILURES: [&str; 65] = [
+        "web_unsupported",
+        "web_not_cached",
+        "web_uncapped",
+        "web_native",
         "bio_policy",
         "content_policy_violation",
         "cyber_policy",
@@ -1032,6 +1081,7 @@ mod tests {
             attempts: 0,
             is_open: false,
             idle: Idle::default(),
+            begins: 0,
             draft: None,
             is_lost: false,
         }

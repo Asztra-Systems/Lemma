@@ -19,6 +19,7 @@ use crate::price;
 use crate::store::{self, Change, End, Held, Owned, Question, Receipt, Refusal, STOPPING, Status, Store, word};
 use crate::turn::{Grant, Reason};
 use crate::vault::opaque;
+use crate::web::Stage;
 
 /// How long text may gather before it is kept, and how much of it. The first piece never waits.
 const GATHER: Duration = Duration::from_millis(25);
@@ -55,6 +56,21 @@ enum Body<'a> {
     /// The model reads a record from here on, and no longer everything up to this item.
     Condensed {
         item: u64,
+    },
+    /// The provider has looked around in public.
+    Research {
+        act: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        failed: bool,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        queries: &'a [String],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pattern: Option<&'a str>,
+        /// How many places it has brought, if the provider says so.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        found: Option<u32>,
     },
     /// The last replies brought nothing new, so the next one has to do without tools.
     Withheld,
@@ -363,6 +379,16 @@ impl Recorder {
             Event::Addressed { item, how } => Body::Addressed { item: *item, how },
             Event::Rolled(item) => Body::Condensed { item: *item },
             Event::Withheld => Body::Withheld,
+            // What has only begun is of interest while it lasts.
+            Event::Web(act) if act.stage == Stage::Begun => return,
+            Event::Web(act) => Body::Research {
+                act: act.what.word(),
+                failed: act.stage == Stage::Failed,
+                queries: &act.queries,
+                url: act.url.as_deref(),
+                pattern: act.pattern.as_deref(),
+                found: act.found,
+            },
             Event::Hosted(event) => {
                 pending.settle();
                 pending.news.events.push((*event).to_owned());
@@ -450,6 +476,11 @@ impl Recorder {
         pending.news.persist = Some(on);
         pending.news.limits = pending.news.limits.or(on.then_some(*limits));
         self.changed.notify_all();
+    }
+
+    /// Keeps that the web is off from now on. A run that cannot save this now does so with its next step.
+    pub fn seal(&self) {
+        let _ = lock(&self.store).seal(&self.owned);
     }
 
     pub fn receive(&self, receipt: Receipt) {

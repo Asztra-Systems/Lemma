@@ -21,7 +21,7 @@ use super::hands::Hands;
 use super::{Body, Bounds, Host, Outbox, limits, line, retryable};
 use crate::cancel::{Cancel, lock};
 use crate::connect::{Auth, Connection, Pick};
-use crate::engine::{Control, Conversation, Limits, Tools, Work};
+use crate::engine::{Control, Conversation, Limits, Mode, Tools, Work};
 use crate::price;
 use crate::provider::{EFFORTS, Vendor};
 use crate::record::{Bell, Recorder};
@@ -30,6 +30,7 @@ use crate::store::{
     Status, Store,
 };
 use crate::turn::Reason;
+use crate::web::{Citation, Counts, Source, Web};
 use crate::workspace::{self, Permission, Scope, Shared, Workspace};
 
 const CAPABILITIES: [&str; 10] =
@@ -69,6 +70,7 @@ enum Command {
         prompt: String,
         persist: bool,
         limits: Option<Bounds>,
+        web: Option<Web>,
     },
     List {
         before: Option<String>,
@@ -100,6 +102,15 @@ enum Command {
         run: String,
         limits: Option<Bounds>,
         workspace: Option<Scope>,
+        web: Option<Web>,
+    },
+    /// From now on this run looks nothing up any more, and neither does what follows it.
+    RevokeWeb {
+        run: String,
+    },
+    /// Everything that was looked up for a conversation.
+    Sources {
+        conversation: String,
     },
     /// Somebody has seen what a model wants to do. The run goes on either way.
     Decide {
@@ -179,6 +190,7 @@ struct Fields {
     result: Option<Box<RawValue>>,
     payer: Option<String>,
     trusted: Option<bool>,
+    web: Option<Web>,
 }
 
 /// What else a host can ask for with a question. Whatever is missing leaves that open.
@@ -190,6 +202,9 @@ struct Wish {
     /// The only one who may pay, even if somebody else has paid for this conversation so far.
     #[serde(skip_serializing_if = "Option::is_none")]
     payer: Option<String>,
+    /// How far the model may look around in public. Then nothing of the conversation is a secret of the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web: Option<Web>,
 }
 
 impl Fields {
@@ -223,6 +238,7 @@ impl Command {
                     effort: fields.effort.take(),
                     workspace: fields.workspace.take(),
                     payer: fields.payer.take(),
+                    web: fields.web.take().filter(|web| web.is_on()),
                 },
             },
             "queue" => Self::Queue {
@@ -230,6 +246,7 @@ impl Command {
                 prompt: prompt.take().ok_or(NEEDED)?,
                 persist: persist.take().unwrap_or_default(),
                 limits: limits.take(),
+                web: fields.web.take().filter(|web| web.is_on()),
             },
             "list" => {
                 Self::List { before: Fields::before(fields.before.take().as_deref())?, limit: fields.limit.take() }
@@ -250,7 +267,10 @@ impl Command {
                 run: run.take().ok_or(NEEDED)?,
                 limits: limits.take(),
                 workspace: fields.workspace.take(),
+                web: fields.web.take().filter(|web| web.is_on()),
             },
+            "revoke_web" => Self::RevokeWeb { run: run.take().ok_or(NEEDED)? },
+            "sources" => Self::Sources { conversation: conversation.take().ok_or(NEEDED)? },
             op @ ("approve" | "reject") => Self::Decide {
                 run: run.take().ok_or(NEEDED)?,
                 approval: fields.approval.take().ok_or(NEEDED)?,
@@ -305,6 +325,7 @@ impl Command {
             result: None,
             payer: None,
             trusted: None,
+            web: None,
             ..
         } = fields
         else {
@@ -341,6 +362,7 @@ enum Act {
     SetPersist(bool),
     Allow(Duration),
     Revoke,
+    RevokeWeb,
 }
 
 /// On what terms a run goes on.
@@ -350,6 +372,8 @@ enum How {
     #[default]
     Alone,
     In(Scope),
+    /// Without a project, but with the web.
+    Looking(Web),
     /// With what somebody has decided about this approval, and whether the user trusts the project.
     Decided(String, bool, bool),
 }
@@ -367,8 +391,12 @@ impl Act {
             Self::Resume(more, How::Alone) if *more == More::default() => json!(["resume", run]),
             Self::Resume(More { requests, time, cost }, how) => {
                 let mut request = json!(["resume", run, requests, time.map(|time| time.as_secs()), cost]);
-                if let (How::In(scope), Value::Array(request)) = (how, &mut request) {
-                    request.push(json!(scope));
+                if let Value::Array(request) = &mut request {
+                    match how {
+                        How::In(scope) => request.push(json!(scope)),
+                        How::Looking(web) => request.push(json!({"web": web})),
+                        How::Alone | How::Decided(..) => {}
+                    }
                 }
                 request
             }
@@ -378,6 +406,7 @@ impl Act {
             Self::SetPersist(on) => json!(["set_persist", run, on]),
             Self::Allow(time) => json!(["allow_background", run, time.as_secs()]),
             Self::Revoke => json!(["revoke_background", run]),
+            Self::RevokeWeb => json!(["revoke_web", run]),
         }
         .to_string()
     }
@@ -412,6 +441,22 @@ enum Reply<'a> {
         /// Whether the model had finished this attempt. That does not make it an answer.
         complete: bool,
         text: &'a str,
+    },
+    /// What a provider has said about where a model has looked. Nobody has compared it with what the answers make of it.
+    Sources {
+        id: &'a str,
+        conversation: &'a str,
+        looked: Counts,
+        queries: Vec<&'a String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        queries_left_out: Option<usize>,
+        /// How often a text cites something without an address that a person could be sent to.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unlisted: Option<usize>,
+        sources: Vec<Value>,
+        /// How many there are besides these.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        left_out: Option<usize>,
     },
     /// What Lemma knows about the models of this provider. Whether a key can use them shows once it does.
     Models { id: &'a str, models: Vec<Value> },
@@ -465,6 +510,12 @@ enum Reply<'a> {
         /// What requests have cost, and what is reserved for those of which nobody knows that.
         #[serde(skip_serializing_if = "Option::is_none")]
         dollars: Option<Value>,
+        /// How often a provider has looked around in public, if it has.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        web: Option<Counts>,
+        /// How many requests this leaves out, because nobody knows theirs.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unknown_web: Option<i64>,
         /// Who has paid for what of this, in the order in which they began.
         payers: Vec<Share<'a>>,
     },
@@ -621,7 +672,20 @@ struct Job {
     consent: Option<i64>,
     /// What its host does for it.
     hands: Option<Arc<Hands>>,
+    /// How far its model may look around in public.
+    web: Web,
 }
+
+/// What a question that was saved earlier has asked for. One that says nothing about it does not get it.
+fn wanted(run: &Run) -> Web {
+    let request = serde_json::from_str::<Value>(&run.request).unwrap_or_default();
+    let wish = request.as_array().and_then(|request| request.last()).and_then(|wish| wish["web"].as_str());
+    wish.and_then(Web::named).unwrap_or_default()
+}
+
+/// The most sources that one reply names, and the most places in answers for each of them.
+const SOURCES: usize = 500;
+const CITATIONS: usize = 100;
 
 /// Whether something is going on, or will without anybody doing anything about it.
 fn is_begun(run: &Run) -> bool {
@@ -664,6 +728,7 @@ impl Desk {
         // To a host that has not asked for them, these are as unknown as they always were.
         let needed = match op {
             Some("models") => Some("models"),
+            Some("sources" | "revoke_web") => Some("web"),
             Some("result" | "set_permission") => Some("workspace"),
             Some("approve" | "reject") => Some("approvals"),
             _ => None,
@@ -774,9 +839,9 @@ impl Desk {
                 let limits = limits(persist, bounds).ok_or("invalid_request")?;
                 self.start(id, &prompt, persist, auth.as_deref(), limits, conversation.as_deref(), &wish)
             }
-            Command::Queue { conversation, prompt, persist, limits: bounds } => {
+            Command::Queue { conversation, prompt, persist, limits: bounds, web } => {
                 let limits = limits(persist, bounds).ok_or("invalid_request")?;
-                self.queue(id, &conversation, &prompt, persist, limits)
+                self.queue(id, &conversation, &prompt, persist, limits, web)
             }
             Command::List { before, limit } => self.list(id, before.as_deref(), limit),
             Command::History { conversation, before, limit } => self.history(id, &conversation, before, limit),
@@ -787,8 +852,13 @@ impl Desk {
             Command::Usage { .. } => Err("invalid_request"),
             Command::Stop { run } => self.control(id, &run, &Act::Stop),
             Command::Pause { run } => self.control(id, &run, &Act::Pause),
-            Command::Resume { run, limits, workspace } => {
-                let how = workspace.map_or(How::Alone, How::In);
+            Command::Resume { run, limits, workspace, web } => {
+                let how = match (workspace, web) {
+                    (Some(_), Some(_)) => return Err("web_sealed"),
+                    (Some(scope), None) => How::In(scope),
+                    (None, Some(web)) => How::Looking(web),
+                    (None, None) => How::Alone,
+                };
                 self.control(id, &run, &Act::Resume(more(limits).ok_or("invalid_request")?, how))
             }
             Command::Decide { run, approval, is_approved, is_trusted } => {
@@ -812,6 +882,8 @@ impl Desk {
                 self.control(id, &run, &Act::Allow(Duration::from_secs(seconds)))
             }
             Command::RevokeBackground { run } => self.control(id, &run, &Act::Revoke),
+            Command::RevokeWeb { run } => self.control(id, &run, &Act::RevokeWeb),
+            Command::Sources { conversation } => self.sources(id, &conversation),
             Command::Presence { present } => {
                 let mut state = lock(&self.state);
                 state.is_absent = !present;
@@ -855,6 +927,11 @@ impl Desk {
         if permission == Permission::Ask && !self.can("approvals") { Err("capability_missing") } else { Ok(()) }
     }
 
+    /// Whether a question can look around like that in this conversation. Nobody gets less without hearing of it.
+    fn searches(&self, connection: &Connection, web: Web, limits: &Limits, is_sealed: bool) -> Result<(), Refusal> {
+        if web.is_on() && is_sealed { Err("web_sealed") } else { connection.searches(web, Mode::Usual, limits) }
+    }
+
     /// Whether this host can let a model work there.
     fn admits(&self, scope: &Scope) -> Result<(), Refusal> {
         // To a host that has not asked for it, this is a field that does not belong here.
@@ -886,12 +963,13 @@ impl Desk {
         persist: bool,
         connection: &Connection,
         workspace: Option<Workspace>,
-        payer: &str,
+        (payer, web): (&str, Web),
     ) -> Work {
         let served = workspace.as_ref().map(|workspace| workspace.tools(&self.capabilities)).unwrap_or_default();
         let tools = connection.tools().into_iter().chain(served);
         let mut work = Work::begin(history, prompt.to_owned(), tools, persist);
         work.workspace = workspace.map(Shared::new);
+        history.mood.sealed |= !web.is_on();
         work.payer = Some(payer.to_owned());
         work
     }
@@ -908,7 +986,13 @@ impl Desk {
                 let traits = (facts.traits)(model);
                 let efforts: Vec<_> =
                     EFFORTS.iter().map(|(effort, _)| effort).filter(|one| traits.accepts(one)).collect();
-                json!({"model": model, "name": name, "efforts": efforts, "persist": traits.tools})
+                let mut model = json!({"model": model, "name": name, "efforts": efforts, "persist": traits.tools});
+                if self.can("web") {
+                    let modes = [("live", Web::Live), ("cached", Web::Cached)];
+                    let modes = modes.into_iter().filter(|(_, web)| vendor.searches(*web, &traits));
+                    model["web"] = modes.map(|(word, _)| word).collect();
+                }
+                model
             };
             facts.models.iter().map(show).collect()
         };
@@ -947,6 +1031,14 @@ impl Desk {
             return Err("invalid_request");
         }
         wish.workspace.as_ref().map_or(Ok(()), |scope| self.admits(scope))?;
+        if wish.web.is_some() && !self.can("web") {
+            return Err("invalid_request");
+        }
+        let web = wish.web.unwrap_or_default();
+        if web.is_on() && wish.workspace.is_some() {
+            // Whatever a model reads in a project could get into what it searches for.
+            return Err("web_sealed");
+        }
         let party = (self.host.party)()?;
         if wish.payer.as_ref().is_some_and(|payer| *payer != party.payer) {
             // Somebody has agreed to another key than the one that is there now.
@@ -988,6 +1080,7 @@ impl Desk {
             return Err("persist_unsupported");
         }
         connection.allows(&limits)?;
+        self.searches(&connection, web, &limits, history.mood.sealed)?;
         let before = match (&saved, &wish.workspace) {
             (Some(saved), Some(scope)) => self.known(&store, saved, scope)?,
             _ => None,
@@ -997,7 +1090,7 @@ impl Desk {
         let is_here = |last: &Workspace| wish.workspace.as_ref().is_some_and(|scope| scope.project == last.project);
         let has_left = last.is_some_and(|last| last.has_read() && !is_here(&last));
         let workspace = wish.workspace.as_ref().map(|scope| Workspace::after(scope, before));
-        let work = self.begin(&mut history, prompt, persist, &connection, workspace, &party.payer);
+        let work = self.begin(&mut history, prompt, persist, &connection, workspace, (&party.payer, web));
         if has_left {
             history.note(workspace::ELSEWHERE);
         }
@@ -1026,6 +1119,7 @@ impl Desk {
             amendments,
             consent: None,
             hands,
+            web,
         });
         accepted(&watch.run.id, &watch.saved.id, None, None);
         self.watch(watch);
@@ -1040,14 +1134,18 @@ impl Desk {
         prompt: &str,
         persist: bool,
         limits: Limits,
+        web: Option<Web>,
     ) -> Result<(), Refusal> {
         if prompt.trim().is_empty() {
             return Err("invalid_request");
         }
-        let request = request("queue", Some(conversation), persist, None, limits, &Wish::default());
+        let request = request("queue", Some(conversation), persist, None, limits, &Wish { web, ..Wish::default() });
         if let Some(run) = self.submitted(id, &request, prompt)? {
             self.acknowledge(id, &run.id, run.status.word(), run.reason.as_deref());
             return Ok(());
+        }
+        if web.is_some() && !self.can("web") {
+            return Err("invalid_request");
         }
         let party = (self.host.party)()?;
         let question = Question { submission: id, request: &request, prompt, persist, limits };
@@ -1064,6 +1162,22 @@ impl Desk {
         let held = self.own(&mut store, &saved)?;
         // The worker looks for queued questions under the same lock before it leaves.
         let runs = store.unfinished(&saved)?;
+        if let Some(web) = web {
+            let vendor = Vendor::named(&saved.party.provider);
+            let is_able = |vendor: Vendor| vendor.searches(web, &(vendor.facts().traits)(&saved.party.model));
+            if !vendor.is_some_and(is_able) {
+                let has_other = vendor
+                    .is_some_and(|vendor| vendor.searches(Web::Live, &(vendor.facts().traits)(&saved.party.model)));
+                return Err(if has_other { "web_not_cached" } else { "web_unsupported" });
+            }
+            if limits.cost.is_some() {
+                return Err("web_uncapped");
+            }
+            // By then it knows what every question before it has said.
+            if store.is_sealed(&saved)? || !runs.iter().all(|run| wanted(run).is_on()) {
+                return Err("web_sealed");
+            }
+        }
         // What is held comes first, and only a resume sends that.
         let follows = runs.iter().any(is_begun) && runs.iter().all(|run| run.status != Status::Held);
         let status = if follows { Status::Queued } else { Status::Held };
@@ -1205,9 +1319,62 @@ impl Desk {
                 "output": spent.output, "reasoning": spent.reasoning}),
             unknown: json!({"requests": spent.unknown, "cached": spent.unknown_cached,
                 "cache_written": spent.unknown_written, "reasoning": spent.unknown_reasoning}),
+            unknown_web: Some(spent.unknown_looks).filter(|looks| self.can("web") && *looks > 0),
             unresolved: spent.unresolved,
             dollars: dollars(&spent),
+            web: Some(spent.looked).filter(|looked| self.can("web") && looked.is_any()),
             payers: shares.iter().map(|(payer, spent)| share((payer, spent))).collect(),
+        }));
+        Ok(())
+    }
+
+    /// Where the models of a conversation have looked, from the disk.
+    fn sources(&self, id: &str, conversation: &str) -> Result<(), Refusal> {
+        let mut store = lock(&self.store);
+        let saved = self.find(&store, conversation)?;
+        self.settle(&mut store, &saved)?;
+        let (research, lookups) = store.research(&saved)?;
+        drop(store);
+        let is_cited = |source: &&Source| !source.citations.is_empty();
+        let (cited, others): (Vec<_>, Vec<_>) = research.sources.iter().partition(is_cited);
+        let show = |source: &Source| {
+            let place = |item: u64| lookups.get(&item).map(|lookup| (&*lookup.run, lookup.request));
+            let cite = |citation: &Citation| {
+                let Citation { item, part, url, start, end, pages } = citation;
+                let (run, request) = place(*item).unzip();
+                json!({"run": run, "request": request, "part": part, "url": url, "start": start, "end": end, "pages": pages})
+            };
+            let (run, request) = place(source.item).unzip();
+            let citations: Vec<_> = source.citations.iter().take(CITATIONS).map(cite).collect();
+            json!({
+                "title": source.title(), "arxiv": source.arxiv, "doi": source.doi,
+                "run": run, "request": request, "time": lookups.get(&source.item).map(|lookup| lookup.time),
+                "forms": source.forms, "citations": citations,
+                "citations_left_out": source.citations.len().saturating_sub(CITATIONS),
+                // Only a person or a check of its own could say so, and neither has.
+                "examined": null, "verified": null,
+            })
+        };
+        // The latest searches and the first sources, as far as a host can take them at once.
+        let (mut left, fits) = (PAGE_BYTES, |left: &mut usize, length: usize| {
+            *left = left.saturating_sub(length);
+            *left > 0
+        });
+        let queries = research.queries.iter().rev().take(SOURCES).take_while(|query| fits(&mut left, query.len()));
+        let queries: Vec<&String> = queries.collect();
+        let mut left = PAGE_BYTES;
+        let sources = cited.into_iter().chain(others).take(SOURCES).map(show);
+        let sources: Vec<_> = sources.take_while(|source| fits(&mut left, source.to_string().len())).collect();
+        let some = |number: usize| Some(number).filter(|number| *number > 0);
+        self.reply(line(Reply::Sources {
+            id,
+            conversation: &saved.id,
+            looked: research.counts,
+            left_out: some(research.sources.len() - sources.len()),
+            queries_left_out: some(research.queries.len() - queries.len()),
+            unlisted: some(research.unlisted.len()),
+            queries: queries.into_iter().rev().collect(),
+            sources,
         }));
         Ok(())
     }
@@ -1236,7 +1403,7 @@ impl Desk {
             let active = self.active(run);
             // Whatever has happened to the key, these spend nothing and allow nothing more.
             let is_free = match act {
-                Act::Stop | Act::Pause | Act::Revoke => true,
+                Act::Stop | Act::Pause | Act::Revoke | Act::RevokeWeb => true,
                 Act::SetPermission(permission, _) => {
                     let hands = active.as_ref().and_then(|active| active.hands.as_ref());
                     hands.is_none_or(|hands| *permission >= hands.workspace.get().permission())
@@ -1315,6 +1482,11 @@ impl Desk {
                     self.acknowledge(id, run, outcome, None);
                     return Ok(());
                 }
+                if *act == Act::RevokeWeb {
+                    // What comes from now on stays away from the web, even if this process gets no further.
+                    active.control.set_web(Web::Off);
+                    store.set_sealed(&saved, true)?;
+                }
                 drop(store);
                 let outcome = match act {
                     Act::SetPermission(permission, is_trusted) => {
@@ -1330,6 +1502,7 @@ impl Desk {
                         active.look_again();
                         "stopping"
                     }
+                    Act::RevokeWeb => "revoked",
                     Act::Pause => {
                         active.control.pause();
                         active.look_again();
@@ -1394,6 +1567,17 @@ impl Desk {
                     store.end(&found, &saved, Some(&receipt("finished")))?;
                     self.ended(&saved, &found);
                     "finished"
+                }
+                (Act::RevokeWeb, _) => {
+                    // This is about the conversation, so it counts for what is running in it as well.
+                    if let Some(active) =
+                        lock(&self.state).active.as_ref().filter(|active| active.conversation == saved.id)
+                    {
+                        active.control.set_web(Web::Off);
+                    }
+                    store.set_sealed(&saved, true)?;
+                    store.receive(&found, &receipt("revoked"))?;
+                    "revoked"
                 }
                 (Act::SetPersist(on), status) if status != Status::Finished => {
                     store.set_persist(&found, *on, &Limits::standard(true), Some(&receipt(status.word())))?;
@@ -1487,7 +1671,8 @@ impl Desk {
             }
             (How::Decided(..), _) => return Err("approval_outdated"),
             (How::Alone, Some(_)) => return Err("project_required"),
-            (How::Alone, None) => (None, None),
+            (How::Alone, None) | (How::Looking(_), None) => (None, None),
+            (How::Looking(_), Some(_)) => return Err("web_sealed"),
             (How::In(scope), Some(workspace)) if workspace.project != scope.project => return Err("project_changed"),
             (How::In(_), None) => return Err("no_workspace"),
             (How::In(scope), _) => (Some(scope.clone()), None),
@@ -1508,6 +1693,13 @@ impl Desk {
         }
         let connection = self.connect(&party, Some(&saved.party), None, saved.effort.as_deref())?;
         connection.allows(&found.limits)?;
+        // Whoever goes on says again whether this may still look around.
+        let web = if let How::Looking(web) = how { *web } else { Web::Off };
+        if web.is_on() && !self.can("web") {
+            return Err("invalid_request");
+        }
+        let limits = Limits { cost: more.cost.or(found.limits.cost), ..found.limits };
+        self.searches(&connection, web, &limits, store.is_sealed(&saved)?)?;
         let (receipt, state) = (receipt("active"), Status::Active.word());
         let watch = Watch { saved: saved.clone(), run: found.clone(), after: found.seq, hello: None };
         let job = if found.status == Status::Paused {
@@ -1519,19 +1711,26 @@ impl Desk {
                 workspace.get().reopen(scope.permission, decision);
             }
             let hands = work.workspace.clone().map(|workspace| self.hands(&run.id, &connection, workspace));
-            Job { saved, held, connection, conversation, run, owned, work, amendments, consent, hands }
+            Job { saved, held, connection, conversation, run, owned, work, amendments, consent, hands, web }
         } else {
             let consent = store.consented(&found)?;
             let mut conversation = store.history(&saved, connection.tools())?;
             let before = scope.as_ref().map(|scope| self.known(&store, &saved, scope)).transpose()?.flatten();
             let workspace = scope.as_ref().map(|scope| Workspace::after(scope, before));
-            let work =
-                self.begin(&mut conversation, &found.prompt, found.persist, &connection, workspace, &party.payer);
+            let work = self.begin(
+                &mut conversation,
+                &found.prompt,
+                found.persist,
+                &connection,
+                workspace,
+                (&party.payer, web),
+            );
             let hands = work.workspace.clone().map(|workspace| self.hands(&found.id, &connection, workspace));
             let owned = store.begin(&found, connection.effort, &conversation, &work, Some(&receipt))?;
             conversation.keep();
             let amendments = Vec::new();
-            Job { saved, held, connection, conversation, run: found.clone(), owned, work, amendments, consent, hands }
+            let run = found.clone();
+            Job { saved, held, connection, conversation, run, owned, work, amendments, consent, hands, web }
         };
         drop(store);
         self.launch(job);
@@ -1638,6 +1837,7 @@ impl Desk {
             Recorder::new(self.store.clone(), job.owned, &job.held, self.host.clock.clone(), self.bell.clone());
         let control = recorder.control(job.run.persist, &job.run.limits, job.amendments.clone());
         control.consent(job.consent.and_then(|until| recorder.moment(until)));
+        control.set_web(job.web);
         let active = Active {
             run: job.run.id.clone(),
             conversation: job.saved.id.clone(),
@@ -1679,6 +1879,8 @@ impl Desk {
             // Whoever stops or pauses this run holds what was to follow, up to this moment.
             let grant = active.control.grant();
             let goes_on = is_answered.unwrap_or(false) && !grant.stopped && !grant.paused;
+            // Whoever has taken back the web means what follows as well. Nobody searches if this cannot be read.
+            job.conversation.mood.sealed |= !grant.web.is_on() || store.is_sealed(&job.saved).unwrap_or(true);
             if goes_on && !lock(&self.state).closing && self.follow_up(&mut store, &mut job) {
                 active = self.activate(&job);
                 drop(store);
@@ -1715,12 +1917,16 @@ impl Desk {
             workspace.iter_mut().for_each(Workspace::doubt);
         }
         let (history, connection) = (&mut job.conversation, &job.connection);
-        let work = self.begin(history, &run.prompt, run.persist, connection, workspace, &run.payer);
+        let is_able = |web: &Web| {
+            workspace.is_none() && self.searches(connection, *web, &run.limits, history.mood.sealed).is_ok()
+        };
+        let web = Some(wanted(&run)).filter(is_able).unwrap_or_default();
+        let work = self.begin(history, &run.prompt, run.persist, connection, workspace, (&run.payer, web));
         match store.begin(&run, job.connection.effort, &job.conversation, &work, None) {
             Ok(owned) => {
                 job.conversation.keep();
                 job.hands = work.workspace.clone().map(|workspace| self.hands(&run.id, &job.connection, workspace));
-                (job.run, job.owned, job.work, job.consent) = (run, owned, work, consent);
+                (job.run, job.owned, job.work, job.consent, job.web) = (run, owned, work, consent, web);
                 job.amendments.clear();
                 true
             }

@@ -3,6 +3,7 @@
 //! Amounts are whole trillionths of a dollar, so that a price for a million tokens is a whole number for each of them.
 
 use crate::engine::{Served, Usage};
+use crate::web::Counts;
 
 /// One dollar.
 pub const DOLLAR: i64 = 1_000_000_000_000;
@@ -49,7 +50,13 @@ pub struct Tariff {
     /// What a request costs that has to stay in one region, in percent of these prices. Whether it has to can depend on
     /// settings that nobody here sees.
     pub regional: i64,
+    /// What it costs each time that the provider searches the web. What that brings is paid for like everything else that
+    /// the model reads.
+    pub search: i64,
 }
+
+/// What both providers ask for a search: ten dollars for a thousand of them.
+pub const SEARCH: i64 = DOLLAR / 100;
 
 impl Tariff {
     fn at(&self, input: u64, is_regional: bool) -> Rates {
@@ -88,6 +95,11 @@ impl Tariff {
             None => (0, rest),
         };
         total(&[(plain, rates.input), (cached, rates.cached), (written, rates.written), (usage.output, rates.output)])
+    }
+
+    /// The same with what the provider has searched for it.
+    pub fn with(&self, usage: &Usage, looked: &Counts) -> Option<i64> {
+        self.cost(usage)?.checked_add(self.search.checked_mul(looked.priced().into())?)
     }
 
     /// How much a request like that may write if only so much is left. Missing if that is not worth it.
@@ -160,6 +172,7 @@ mod tests {
         usual: Rates::new(8_000, 400, 10_000, 40_000),
         long: Some((272_000, Rates::new(16_000, 800, 20_000, 60_000))),
         regional: 100,
+        search: SEARCH,
     };
 
     fn used(input: u64, cached: Option<u64>, written: Option<u64>, output: u64) -> Usage {
@@ -186,6 +199,20 @@ mod tests {
         for (cached, written) in [(Some(101), None), (Some(101), Some(0)), (Some(60), Some(41)), (None, Some(101))] {
             assert_eq!(TARIFF.cost(&used(100, cached, written, 10)), None, "{cached:?} {written:?}");
         }
+    }
+
+    #[test]
+    fn a_search_has_a_price_of_its_own() {
+        let (usage, cost) = (used(1_000, Some(0), Some(0), 0), DOLLAR / 1_000 * 8);
+        let with = |looked| TARIFF.with(&usage, &looked);
+        assert_eq!(with(Counts::default()), Some(cost));
+        assert_eq!(
+            with(Counts { searches: 3, queries: 9, pages: 4, ..Counts::default() }),
+            Some(cost + 3 * DOLLAR / 100)
+        );
+        assert_eq!(with(Counts { searches: 3, paid: Some(1), ..Counts::default() }), Some(cost + DOLLAR / 100));
+        // Nobody knows what the rest has cost, so nobody knows what all of it has.
+        assert_eq!(TARIFF.with(&used(1, Some(2), None, 0), &Counts { searches: 1, ..Counts::default() }), None);
     }
 
     #[test]

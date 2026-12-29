@@ -46,10 +46,10 @@ pub const TESTS: &[(&str, fn())] = tests![
     a_store_that_is_busy_sends_nothing_twice,
 ];
 
-const SIZE: (u16, u16) = (100, 30);
+pub const SIZE: (u16, u16) = (100, 30);
 const QUESTION: &str = "How should Lemma get its answers?";
 
-fn open(world: &World, arguments: &[&str], size: (u16, u16)) -> Window {
+pub fn open(world: &World, arguments: &[&str], size: (u16, u16)) -> Window {
     open_as("lemma", world, arguments, size)
 }
 
@@ -62,19 +62,19 @@ fn open_as(role: &str, world: &World, arguments: &[&str], size: (u16, u16)) -> W
 }
 
 /// A window with a connection, as soon as somebody can write there.
-fn at(world: &World) -> Window {
+pub fn at(world: &World) -> Window {
     let mut window = open(world, &[], SIZE);
     window.until("a place to write", |window| window.place().is_some() && window.below().contains("commands"));
     window
 }
 
 /// What somebody has said in a request, in its order.
-fn said(request: &Received) -> Vec<String> {
+pub fn said(request: &Received) -> Vec<String> {
     let mine = input(request).into_iter().filter(|item| item["role"] == "user");
     mine.map(|item| item["content"].as_str().unwrap().to_owned()).collect()
 }
 
-fn choose(window: &mut Window, option: &str) {
+pub fn choose(window: &mut Window, option: &str) {
     let is_chosen = |window: &Window| {
         let panel = window.panel().unwrap_or_default();
         panel.lines().any(|line| line.starts_with('›') && line.contains(option))
@@ -290,7 +290,7 @@ fn address(world: &World, window: &mut Window) -> String {
 
 #[cfg(feature = "chatgpt")]
 fn a_plan_is_connected_below_the_conversation() {
-    let world = World::empty(model);
+    let world = World::empty(model).without_the_web();
     let mut window = open(&world, &[], SIZE);
     window.asks(QUESTION);
     window.agree();
@@ -305,7 +305,7 @@ fn a_plan_is_connected_below_the_conversation() {
     window.agree();
     window.until("a place to write", |window| window.place().is_some() && window.panel().is_none());
     window.until("the header", |window| window.above().contains("GPT-6.3 Astra with medium effort · ChatGPT plan"));
-    assert!(window.below().contains("Manage usage: https://chatgpt.com/settings/usage"), "{}", window.below());
+    window.until("the address", |window| window.below().contains("Manage usage: https://chatgpt.com/settings/usage"));
     window.send("hello");
     window.shows("Hello from the model.");
     let shown = window.terminal.received();

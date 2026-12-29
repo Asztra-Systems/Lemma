@@ -178,6 +178,8 @@ pub fn holds(text: &str, parts: &[&str]) {
 }
 
 const STATUS: &str = "Persist off · /help";
+/// The same for somebody who has never said anything about the web.
+pub const AT_FIRST: &str = "Persist off · Web live · /help";
 /// Where the menu of a first start has the key.
 const KEY: &str = if cfg!(feature = "chatgpt") { "2" } else { "1" };
 /// Where the menu has it once somebody has signed in.
@@ -223,7 +225,7 @@ fn a_key_is_connected_and_never_shown() {
     assert!(wrong.contains("cannot use"), "{wrong}");
     holds(&desk.enter("gpt-6.1-terra"), &["cannot use \"gpt-6.1-terra\"."]);
     let connected = desk.enter("");
-    holds(&connected, &[&format!("GPT-6.2 Sol · Medium · {STATUS}"), "OpenAI API key"]);
+    holds(&connected, &[&format!("GPT-6.2 Sol · Medium · {AT_FIRST}"), "OpenAI API key"]);
     assert!(!connected.contains("Manage usage"), "{connected}");
     holds(&desk.enter("hello"), &["Hello from the model."]);
     let screen = desk.terminal.text();
@@ -276,7 +278,7 @@ fn a_restricted_key_can_still_be_used() {
     let models = desk.enter(OTHER_KEY);
     holds(&models, &["does not say which models", "1  GPT-6.2 Sol", "3  GPT-6.1 Terra"]);
     holds(&desk.enter("not a model"), &["cannot use"]);
-    holds(&desk.enter("gpt-7-nova"), &[&format!("gpt-7-nova · {STATUS}")]);
+    holds(&desk.enter("gpt-7-nova"), &[&format!("gpt-7-nova · {AT_FIRST}")]);
     holds(&desk.enter("/effort"), &["does not know"]);
     holds(&desk.enter("hello"), &["Hello from the model."]);
     let body = world.questions()[0].json();
@@ -944,7 +946,7 @@ fn without_protected_storage_nothing_is_asked_for() {
 
 #[cfg(feature = "chatgpt")]
 fn a_plan_is_connected_in_a_few_steps() {
-    let world = World::empty(model);
+    let world = World::empty(model).without_the_web();
     let mut desk = Desk::at(&world);
     holds(&desk.ready(), &["Not connected", "1  Continue with ChatGPT", "2  OpenAI API key"]);
     let terms = desk.enter("");

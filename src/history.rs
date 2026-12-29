@@ -10,6 +10,7 @@ use crate::once::note;
 use crate::provider::Vendor;
 use crate::screen::{self, Place};
 use crate::store::{self, Refusal, Saved, Shown, Store};
+use crate::web::{Act, Stage, What};
 
 /// How many conversations a list shows unless somebody wants all of them.
 const LISTED: u32 = 20;
@@ -46,6 +47,12 @@ struct Seen {
     code: Option<String>,
     detail: Option<String>,
     unaddressed: u32,
+    act: String,
+    failed: bool,
+    queries: Vec<String>,
+    url: Option<String>,
+    pattern: Option<String>,
+    found: Option<u32>,
 }
 
 /// Turns events, oldest first, into what a person can read.
@@ -70,6 +77,11 @@ pub fn parts(events: &[Shown], vendor: Option<Vendor>) -> Vec<Part> {
             "addressed" => Part::Note(addressed(&seen.how)),
             "condensed" => Part::Note(screen::ROLLED.into()),
             "withheld" => Part::Note(screen::WITHHELD.into()),
+            "research" => {
+                let (what, stage) = (What::named(&seen.act), if seen.failed { Stage::Failed } else { Stage::Done });
+                let (queries, url, pattern, found) = (seen.queries, seen.url, seen.pattern, seen.found);
+                Part::Note(Act { what, stage, queries, url, pattern, found }.words()?)
+            }
             "finished" | "paused" => {
                 let reason = store::reason(&seen.reason, seen.code.as_deref())?;
                 let (code, detail) = (seen.code.as_deref(), seen.detail.as_deref());
@@ -234,7 +246,7 @@ fn finish(result: Result<String, Refusal>) -> i32 {
 }
 
 /// How long ago something was. Nobody has to know a time zone for that.
-fn ago(milliseconds: i64) -> String {
+pub fn ago(milliseconds: i64) -> String {
     let minutes = milliseconds.max(0) / 60_000;
     match minutes {
         0 => "just now".into(),

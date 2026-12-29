@@ -13,12 +13,13 @@ use lemma::cancel::Cancel;
 use lemma::context::{NOTE, Room};
 use lemma::engine::{
     self, Call, Checked, Checker, Control, Conversation, Entry, Event, Failure, Fate, Item, Job, Journal, Limits,
-    Outcome, Provider, REPORT, Request, Sample, Tool, Tools, Usage, Work,
+    Outcome, Provider, REPORT, Request, Sample, Show, Tool, Tools, Usage, Work,
 };
-use lemma::price::{Rates, Tariff};
+use lemma::price::{Rates, SEARCH, Tariff};
 use lemma::record::{Bell, Message, Recorder};
 use lemma::store::{self, More, News, Owned, Party, Place, Question, Refusal, Run, Saved, Spent, Status, Store};
 use lemma::turn::{Bound, Reason};
+use lemma::web::Web;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use support::Scratch;
@@ -45,11 +46,11 @@ impl Provider for Script {
         self.tariff
     }
 
-    fn sample(&mut self, request: &Request<'_>, _: &Cancel, text: &mut dyn FnMut(&str)) -> Result<Sample, Failure> {
+    fn sample(&mut self, request: &Request<'_>, _: &Cancel, text: &mut dyn FnMut(Show<'_>)) -> Result<Sample, Failure> {
         self.seen.push(request.items.iter().map(|item| format!("{item:?}")).collect());
         self.outputs.push(request.output);
         let reply = self.replies.pop_front().expect("one request too many")?;
-        reply.text.split_inclusive(' ').for_each(text);
+        reply.text.split_inclusive(' ').for_each(|word| text(Show::Text(word)));
         Ok(reply)
     }
 }
@@ -433,6 +434,34 @@ fn a_choice_outlasts_what_was_decided_before_it() {
     }
 }
 
+/// Somebody says no to every search while a request is out.
+#[test]
+fn a_no_outlasts_what_was_known_before_it() {
+    let world = World::new(Vec::new());
+    let mut store = world.open();
+    let (saved, _, owned, history, work) = world.accept(&mut store, None, "question", false).unwrap();
+    store.set_sealed(&saved, false).unwrap();
+    for is_sealed in [false, true] {
+        if is_sealed {
+            store.seal(&owned).unwrap();
+        }
+        let change = store::Change {
+            items: &[],
+            mood: engine::Mood { sealed: false, ..history.mood },
+            frame: &history.frame,
+            work: &work,
+            deadline: owned.deadline,
+            now: owned.since,
+            active: 0,
+            settled: None,
+            sends: None,
+            ends: None,
+        };
+        store.keep(&owned, &change, &[]).unwrap();
+        assert_eq!(store.is_sealed(&saved).unwrap(), is_sealed);
+    }
+}
+
 #[test]
 fn an_end_never_moves_away() {
     let world = World::new(Vec::new());
@@ -582,7 +611,7 @@ fn usage_counts_once_and_missing_is_not_none() {
 
 /// Prices that exist only here: 1 for a token that is read, whatever a cache does with it, and 10 for one that is written.
 const PLAIN: Tariff =
-    Tariff { usual: Rates { input: 1, cached: 1, written: 1, output: 10 }, long: None, regional: 100 };
+    Tariff { usual: Rates { input: 1, cached: 1, written: 1, output: 10 }, long: None, regional: 100, search: SEARCH };
 /// Few enough tokens for one response that every limit here allows all of them.
 const SMALL: Room = Room { context: 1_000_000, output: 64, base: 100, tools: true };
 
@@ -714,7 +743,7 @@ fn a_limit_that_comes_after_a_request_without_a_price_cannot_be_kept() {
     let run = store.unfinished(&saved).unwrap().remove(0);
     let again = store.extend(&run, &saved, Some(world.checker.tool()), None, None, &More::default()).unwrap();
     // The store does not depend on anybody else having noticed.
-    let sends = engine::Dispatch { number: 9, attempt: 1, amendments: 0, worst: Some(1), prices: None };
+    let sends = engine::Dispatch { number: 9, attempt: 1, amendments: 0, worst: Some(1), prices: None, web: Web::Off };
     let change = store::Change {
         items: &[],
         mood: again.conversation.mood,
@@ -794,8 +823,14 @@ fn a_request_is_settled_once() {
     let mut store = world.open();
     let (saved, _, owned, history, work) = world.accept(&mut store, None, "question", true).unwrap();
     world.look().execute("UPDATE run SET cap = 1000", []).unwrap();
-    let sends =
-        |number, worst| engine::Dispatch { number, attempt: 1, amendments: 0, worst: Some(worst), prices: None };
+    let sends = |number, worst| engine::Dispatch {
+        number,
+        attempt: 1,
+        amendments: 0,
+        worst: Some(worst),
+        prices: None,
+        web: Web::Off,
+    };
     let settled =
         |cost| engine::Settled { number: 1, usage: usage(10, 2), cost: Some(cost), ..engine::Settled::default() };
     let mut keep = |settled: Option<&engine::Settled>, sends| {
@@ -838,7 +873,7 @@ fn a_question_that_goes_on_pays_the_prices_of_that_day_from_the_same_money() {
     let dearer = |factor: i64| {
         let Rates { input, cached, written, output } = PLAIN.usual;
         let [input, cached, written, output] = [input, cached, written, output].map(|price| price * factor);
-        Some(Tariff { usual: Rates { input, cached, written, output }, long: None, regional: 100 })
+        Some(Tariff { usual: Rates { input, cached, written, output }, long: None, regional: 100, search: SEARCH })
     };
     for (factor, cap, is_enough) in [(1, 6_000, true), (10, 6_000, false), (10, 60_000, true)] {
         let unsent = Failure { fate: Fate::Unsent, ..Failure::new(Reason::Paused, "unreachable") };
@@ -998,7 +1033,12 @@ fn a_question_that_moves_is_only_in_one_place() {
 #[test]
 fn a_cache_has_prices_of_its_own() {
     // Read from a cache for 1, written to one for 12, everything else for 10, and output for 50.
-    let tariff = Tariff { usual: Rates { input: 10, cached: 1, written: 12, output: 50 }, long: None, regional: 100 };
+    let tariff = Tariff {
+        usual: Rates { input: 10, cached: 1, written: 12, output: 50 },
+        long: None,
+        regional: 100,
+        search: SEARCH,
+    };
     let used = |cached, written, reasoning| {
         let usage = Some(Usage { input: 3_152, cached, written, output: 11, reasoning, ..Usage::default() });
         vec![Ok(Sample { usage, ..say("Hello.").unwrap() })]
@@ -1023,7 +1063,7 @@ fn only_one_of_two_gets_the_last_of_the_money() {
     let mut store = world.open();
     let (_, _, owned, history, work) = world.accept(&mut store, None, "question", false).unwrap();
     world.look().execute("UPDATE run SET cap = 150", []).unwrap();
-    let sends = engine::Dispatch { number: 0, attempt: 1, amendments: 0, worst: None, prices: None };
+    let sends = engine::Dispatch { number: 0, attempt: 1, amendments: 0, worst: None, prices: None, web: Web::Off };
     let results: Vec<Result<i64, Refusal>> = std::thread::scope(|scope| {
         let threads: Vec<_> = [1, 2]
             .map(|number| {
@@ -1089,6 +1129,46 @@ fn a_file_that_cannot_be_read_stays_as_it_is() {
     }
 }
 
+/// It can be open in a window that has been there since before the update.
+#[test]
+fn what_an_earlier_version_writes_stays_out_of_every_search() {
+    let mut world = World::new(vec![say("Hello.")]);
+    let (saved, ..) = world.ask(None, "question", false);
+    let old = world.look();
+    let is_sealed = || world.open().is_sealed(&saved).unwrap();
+    let ask = |more: &str, value: &str| {
+        old.execute_batch(&format!(
+            "UPDATE conversation SET sealed = 0;
+            INSERT INTO dispatch (run, number, attempt, items, state, sent{more})
+                SELECT run, max(number) + 1, 1, 1, 'answered', 1{value} FROM dispatch;"
+        ))
+        .unwrap();
+    };
+    ask(", web", ", 'live'");
+    assert!(!is_sealed());
+    ask("", "");
+    assert!(is_sealed());
+}
+
+#[test]
+fn nobody_knows_what_a_request_without_an_end_has_looked_up() {
+    let mut world = World::new(vec![say("Hello.")]);
+    let (saved, ..) = world.ask(None, "question", false);
+    for (state, web, looked, expected) in [
+        ("sent", "live", "NULL", 1),
+        ("unknown", "cached", "NULL", 1),
+        ("unknown", "off", "NULL", 0),
+        ("answered", "live", "NULL", 0),
+        ("rejected", "live", "NULL", 0),
+        // What it has reported by then does not have to be all.
+        ("unknown", "live", r#"'{"searches":1}'"#, 1),
+    ] {
+        let sql = format!("UPDATE dispatch SET state = '{state}', web = '{web}', looked = {looked}");
+        world.look().execute_batch(&sql).unwrap();
+        assert_eq!(world.open().spent(&saved, None).unwrap().unknown_looks, expected, "{state} {web} {looked}");
+    }
+}
+
 #[test]
 fn an_earlier_version_of_the_file_is_brought_up_to_date() {
     let steps =
@@ -1112,7 +1192,10 @@ fn an_earlier_version_of_the_file_is_brought_up_to_date() {
         world.ask(Some(&saved), "after", false);
         assert!(world.script.seen[0].iter().any(|item| item.contains("before")));
         let version: i64 = world.look().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
+        // Nobody knows what is in there, so nothing that searches gets to see it.
+        let sealed: bool = world.look().query_row("SELECT sealed FROM conversation", [], |row| row.get(0)).unwrap();
+        assert!(sealed);
     }
     // Many processes can find the same old file.
     for _ in 0..25 {
@@ -1153,7 +1236,9 @@ fn go_back_to_version_3(db: &Connection) {
         ALTER TABLE conversation DROP COLUMN open; ALTER TABLE dispatch DROP COLUMN prices;
         ALTER TABLE conversation DROP COLUMN traits; DROP TABLE failure;
         ALTER TABLE dispatch DROP COLUMN effort; ALTER TABLE dispatch DROP COLUMN model;
-        ALTER TABLE dispatch DROP COLUMN written; PRAGMA user_version = 3",
+        DROP TRIGGER unsearched; ALTER TABLE dispatch DROP COLUMN written; ALTER TABLE dispatch DROP COLUMN web;
+        ALTER TABLE dispatch DROP COLUMN looked; ALTER TABLE conversation DROP COLUMN sealed;
+        PRAGMA user_version = 3",
     )
     .unwrap();
 }
@@ -1184,7 +1269,7 @@ fn what_version_3_has_saved_goes_on_unchanged() {
 
     // One that was at work before goes on with the same statements as ever. What it was paid for must not get lost.
     let mut store = world.open();
-    assert_eq!((number(version), number(added), everything(&old)), (5, 1, before));
+    assert_eq!((number(version), number(added), everything(&old)), (6, 1, before));
     let key: i64 = old.query_row("SELECT key FROM conversation", [], |row| row.get(0)).unwrap();
     old.execute_batch("BEGIN").unwrap();
     old.execute("INSERT INTO item VALUES (?1, ?2, ?3, ?4, ?5)", params![key, 999, "result", "c9", "late"]).unwrap();

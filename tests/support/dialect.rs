@@ -267,6 +267,28 @@ fn flaw_of_input(body: &Value) -> Option<String> {
     (body["store"] != false).then(|| "a stored response".into())
 }
 
+/// Every call of a tool at Anthropic needs its result, unless Anthropic is still to make it. Then the tool has to be
+/// offered, and nothing but the results of other calls may follow. No request ends with words of the model.
+fn flaw_of_remote_calls(body: &Value) -> Option<String> {
+    let messages: Vec<_> = list(&body["messages"]).collect();
+    let blocks = |message: &&Value| list(&message["content"]).cloned().collect::<Vec<_>>();
+    let results: Vec<_> = messages.iter().flat_map(blocks).map(|block| block["tool_use_id"].clone()).collect();
+    let is_offered = |name: &Value| list(&body["tools"]).any(|tool| tool["name"] == *name && tool["type"].is_string());
+    for (number, message) in messages.iter().enumerate() {
+        for call in blocks(message).iter().filter(|block| block["type"] == "server_tool_use") {
+            let rest = messages[number + 1..].iter().flat_map(blocks);
+            let goes_on = number + 2 >= messages.len() && rest.into_iter().all(|block| block["type"] == "tool_result");
+            if !(results.contains(&call["id"]) || goes_on && is_offered(&call["name"])) {
+                return Some(format!("{} was found without a corresponding result", call["id"]));
+            }
+        }
+    }
+    let last = blocks(messages.last()?).pop()?;
+    let is_pause = last["type"] == "server_tool_use" || last["tool_use_id"].is_string();
+    (messages.last()?["role"] == "assistant" && !(is_pause && is_offered(&json!("web_search"))))
+        .then(|| "the last role".into())
+}
+
 fn flaw_of_messages(request: &Received, body: &Value) -> Option<String> {
     let flaw = |words: &str| Some(words.to_owned());
     if request.header("anthropic-version") != "2026-10-21" || request.headers.contains_key("x-api-key") {
@@ -277,6 +299,9 @@ fn flaw_of_messages(request: &Received, body: &Value) -> Option<String> {
     }
     if body["messages"][0]["role"] != "user" {
         return flaw("the first role");
+    }
+    if let Some(flaw) = flaw_of_remote_calls(body) {
+        return Some(flaw);
     }
     let mut open: Vec<Value> = Vec::new();
     for message in list(&body["messages"]) {
