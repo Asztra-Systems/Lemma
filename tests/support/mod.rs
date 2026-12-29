@@ -13,6 +13,8 @@ pub mod terminal;
 pub mod timed;
 pub mod tls;
 pub mod vault;
+#[cfg(windows)]
+pub mod window;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};

@@ -51,7 +51,7 @@ fn resume(world: &World, id: &str) -> Desk {
     Desk::with(world, &["resume", id], &[])
 }
 
-fn database(world: &World) -> Connection {
+pub fn database(world: &World) -> Connection {
     Connection::open(world.home().join("cli/conversations.db")).unwrap()
 }
 
@@ -281,7 +281,6 @@ fn a_pause_outlives_the_window() {
     let [id] = ids(&world).try_into().unwrap();
     let mut desk = resume(&world, &id);
     holds(&desk.ready(), &["You said hold.", "Paused. Type /resume"]);
-    holds(&desk.enter("something else"), &["Paused. Type /resume"]);
     assert_eq!(world.questions().len(), 1);
     // It goes on with the second attempt, and that says the same.
     holds(&desk.enter("/resume"), &["attempt 2", "another attempt would not have added anything new"]);
@@ -303,7 +302,7 @@ fn a_paused_question_can_still_change() {
     });
     let mut desk = Desk::at(&world);
     desk.ready();
-    holds(&desk.enter("/steer over the rationals"), &["Nothing is running."]);
+    holds(&desk.enter("/now over the rationals"), &["Nothing is running."]);
     desk.enter("/persist");
     desk.terminal.press("hold\r");
     gate.reached(1);
@@ -311,8 +310,9 @@ fn a_paused_question_can_still_change() {
     desk.terminal.shows("Pausing.");
     gate.open();
     desk.ready();
-    holds(&desk.enter("/steer"), &["Type /steer and what you want to add."]);
-    holds(&desk.enter("/steer over the rationals"), &["Added to this question. Type /resume to go on with it."]);
+    holds(&desk.enter("/now"), &["Type /now and what you want to add."]);
+    // Whatever is typed is about this question, and sends nothing yet.
+    holds(&desk.enter("over the rationals"), &["Added to this question. Type /resume to go on with it."]);
     holds(&desk.enter("/persist off"), &["Persist off for the question that is paused."]);
     assert_eq!(world.questions().len(), 1);
     let answered = desk.enter("/resume");
@@ -337,7 +337,7 @@ fn what_the_provider_refused_can_still_change() {
     desk.enter("/persist");
     holds(&desk.enter("limit"), &["Type /resume to go on with this question."]);
     holds(&desk.enter("/persist off"), &["Persist off for the question that is paused."]);
-    holds(&desk.enter("/steer over the rationals"), &["Added to this question. Type /resume to go on with it."]);
+    holds(&desk.enter("/now over the rationals"), &["Added to this question. Type /resume to go on with it."]);
     assert_eq!(world.questions().len(), 1);
     let answered = desk.enter("/resume");
     holds(&answered, &["You said over the rationals."]);
@@ -384,7 +384,7 @@ fn a_change_that_came_too_late_for_a_run_is_kept() {
         BEGIN UPDATE run SET persist = 1 WHERE key = new.key; END";
     database(&world).execute_batch(late).unwrap();
     // An addition needs another request, so there is something to pause.
-    desk.terminal.press("/steer more\r");
+    desk.terminal.press("/now more\r");
     desk.terminal.shows("Added");
     desk.terminal.press("/persist off\r");
     desk.terminal.shows("Persist off.");
@@ -456,7 +456,7 @@ fn a_stop_during_a_failing_pause_is_the_end() {
         (SELECT count(*) FROM slow one, slow two WHERE one.n + two.n > 0) > 0 BEGIN SELECT RAISE(ABORT, 'busy'); END";
     database(&world).execute_batch(slow).unwrap();
     // An addition needs another request, so there is something to pause.
-    desk.terminal.press("/steer more\r");
+    desk.terminal.press("/now more\r");
     desk.terminal.shows("Added");
     desk.terminal.press("/pause\r");
     desk.terminal.shows("Pausing.");
@@ -528,7 +528,7 @@ fn an_end_that_could_not_be_read_is_read_later() {
         let mut desk = Desk::at(&world);
         desk.ready();
         desk.enter("limit");
-        desk.enter("/steer over the rationals");
+        desk.enter("/now over the rationals");
         if is_damaged {
             let damage = "CREATE TRIGGER damage AFTER UPDATE OF status ON run WHEN new.status = 'finished' \
                 BEGIN UPDATE conversation SET open = 'damaged'; END";
@@ -623,7 +623,7 @@ fn an_addition_belongs_to_the_question() {
     desk.ready();
     desk.terminal.press("hold\r");
     gate.reached(1);
-    desk.terminal.press("/steer only over the rationals\r");
+    desk.terminal.press("/now only over the rationals\r");
     desk.terminal.shows("Added to this question.");
     gate.open();
     // The first answer does not know about it, so it does not settle the question.
@@ -631,7 +631,7 @@ fn an_addition_belongs_to_the_question() {
     holds(&answered, &["You said hold.", "You said only over the rationals."]);
     let last = input(world.questions().last().unwrap());
     assert_eq!((world.questions().len(), last.last()), (2, Some(&user("only over the rationals"))));
-    holds(&desk.enter("/steer too late"), &["Nothing is running."]);
+    holds(&desk.enter("/now too late"), &["Nothing is running."]);
     let amended = "SELECT amendments, (SELECT dispatch FROM amendment) FROM run";
     let amended = database(&world).query_row(amended, [], |row| Ok((row.get(0)?, row.get(1)?)));
     assert_eq!(amended, Ok((1, 2)));
@@ -671,7 +671,7 @@ fn a_window_without_its_key_leaves_the_conversation_alone() {
     holds(&desk.enter("/persist"), &["Persist on for your next question"]);
     assert_eq!(content(), before);
     holds(&desk.enter("/persist off"), &["Persist off"]);
-    for command in ["/usage", "/steer more", "/stop", "/resume", "something else"] {
+    for command in ["/usage", "/now more", "/stop", "/resume", "something else"] {
         let said = desk.enter(command);
         holds(&said, &["The saved account or key has changed in the meantime"]);
         assert!(!said.contains("Last question"), "{said}");
@@ -695,7 +695,7 @@ fn what_cannot_be_kept_is_not_confirmed() {
     gate.reached(1);
     let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON amendment BEGIN SELECT RAISE(ABORT, 'SECRET'); END";
     database(&world).execute_batch(refuse).unwrap();
-    desk.terminal.press("/steer more\r");
+    desk.terminal.press("/now more\r");
     desk.terminal.shows("Lemma cannot save conversations in its folder.");
     gate.open();
     assert!(!desk.ready().contains("Added to this question"));

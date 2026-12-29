@@ -97,8 +97,8 @@ fn enter(is_piped: bool) -> Result<Zeroizing<String>, &'static str> {
         let line = os::read_line(false);
         os::on_interrupt(None);
         match line {
-            Typed::Line(line) => typed = line.into(),
-            Typed::Interrupted | Typed::End => return Err("interrupted"),
+            Typed::Line(line) => typed = line,
+            Typed::Interrupted | Typed::Back | Typed::Said { .. } | Typed::End => return Err("interrupted"),
         }
     }
     let key = Zeroizing::new(typed.trim().to_owned());

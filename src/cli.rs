@@ -221,7 +221,10 @@ Options for key:
 pub fn quiet_panics() {
     std::panic::set_hook(Box::new(|panic| {
         let place = panic.location().map(|place| format!(" at {}:{}", place.file(), place.line()));
-        note(&format!("internal error{}", place.unwrap_or_default()));
+        let text = format!("internal error{}", place.unwrap_or_default());
+        if !crate::live::takes_problem(&text) {
+            note(&text);
+        }
     }));
 }
 

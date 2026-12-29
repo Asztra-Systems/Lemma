@@ -21,6 +21,14 @@ pub enum Look {
     Light,
 }
 
+/// Whether a terminal that could show more than lines is asked to. Some screen readers follow lines better.
+pub fn is_live() -> bool {
+    let set = |name| std::env::var(name).unwrap_or_default();
+    let theme = set("LEMMA_THEME");
+    let is_quiet = theme.split(' ').any(|word| matches!(word, "plain" | "lines"));
+    !is_quiet && set("TERM") != "dumb" && os::styles() && !os::wide_blocks()
+}
+
 impl Look {
     pub fn detect() -> Self {
         Self::choose(|name| std::env::var(name).ok(), os::styles(), os::wide_blocks())
@@ -33,7 +41,7 @@ impl Look {
         if plain || !styles || wide_blocks || set("NO_COLOR").is_some() {
             return Self::Plain;
         }
-        match theme.as_deref() {
+        match theme.as_deref().map(|theme| theme.trim_start_matches("lines").trim()) {
             Some("light") => Self::Light,
             Some("dark") => Self::Dark,
             // Several terminals describe themselves as "foreground;background".
@@ -45,11 +53,43 @@ impl Look {
     }
 
     pub fn dim(self, text: &str) -> String {
-        self.styled("2", text)
+        self.styled(self.quiet(), text)
+    }
+
+    /// The styling of what somebody only sometimes looks for. Some terminals make faint text darker whatever is behind
+    /// it, and on a light background that would stand out.
+    pub fn quiet(self) -> &'static str {
+        if self == Self::Light { "38;2;110;110;118" } else { "2" }
     }
 
     pub fn bold(self, text: &str) -> String {
         self.styled("1", text)
+    }
+
+    /// What somebody should see first.
+    pub fn accent(self, text: &str) -> String {
+        match self.lavender() {
+            Some(lavender) => self.styled(&format!("38;2;{lavender}"), text),
+            None => text.to_owned(),
+        }
+    }
+
+    /// The face of the mark in a single row. It is five columns wide.
+    pub fn face(self, is_blinking: bool) -> String {
+        let eyes = if is_blinking { "- -" } else { "^ ^" };
+        match self.lavender() {
+            Some(lavender) => self.styled(&format!("38;2;12;12;13;48;2;{lavender}"), &format!(" {eyes} ")),
+            None => format!("[{eyes}]"),
+        }
+    }
+
+    fn lavender(self) -> Option<&'static str> {
+        match self {
+            Self::Plain => None,
+            Self::Dark => Some("199;184;247"),
+            // The same hue, dark enough for a light background.
+            Self::Light => Some("139;116;224"),
+        }
     }
 
     /// Lemma's own words, with separators that this look allows.
@@ -63,28 +103,27 @@ impl Look {
 
     /// The three rows of the mark, each nine columns wide.
     pub fn mark(self) -> [String; 3] {
-        let lavender = match self {
-            Self::Plain => return ["=========", " [ ^ ^ ] ", "========="].map(str::to_owned),
-            Self::Dark => "199;184;247",
-            // The same hue, dark enough for a light background.
-            Self::Light => "139;116;224",
+        let Some(lavender) = self.lavender() else {
+            return ["=========", " [ ^ ^ ] ", "========="].map(str::to_owned);
         };
         let bar = |block: &str| self.styled(&format!("38;2;{lavender}"), &block.repeat(9));
         let face = self.styled(&format!("38;2;12;12;13;48;2;{lavender}"), "  ^ ^  ");
         [bar("▀"), format!(" {face} "), bar("▄")]
     }
 
-    /// The opening of a conversation. The mark gives way before any text has to wrap, and the provider before that.
-    pub fn header(self, state: &str, provider: Option<&str>, directory: &str, columns: usize) -> String {
+    /// The opening of a conversation. The mark gives way before any text has to wrap, and what follows a point in the
+    /// state before that.
+    pub fn header(self, state: &str, directory: &str, columns: usize) -> String {
         const MARK: usize = 11;
         let version = env!("CARGO_PKG_VERSION");
         let directory = escape(directory);
         // The last column stays free, because some terminals wrap as soon as it is filled.
         let columns = columns.saturating_sub(1).max(1);
         let title = format!("Lemma CLI {version}").width();
-        let with_mark = columns >= MARK + title.max(escape(state).width()).max(24);
+        let answers = escape(state.split(" · ").next().unwrap_or_default()).width();
+        let with_mark = columns >= MARK + title.max(answers).max(24);
         let room = if with_mark { columns - MARK } else { columns };
-        let state = self.own(&flow(std::iter::once(state).chain(provider), " · ", room).swap_remove(0));
+        let state = self.own(&flow(state.split(" · "), " · ", room).swap_remove(0));
         let ellipsis = if self == Self::Plain { "..." } else { "…" };
         let lines = [
             if title <= room {
@@ -1068,7 +1107,7 @@ mod tests {
     fn a_header_never_wraps() {
         for columns in 1..=130 {
             for path in [r"C:\work", r"C:\a rather long directory\研究ノート\e\u{301}te\u{301}", ""] {
-                let header = Look::Plain.header("Demo · scripted", Some("Provider"), path, columns);
+                let header = Look::Plain.header("Demo · scripted · Provider", path, columns);
                 assert_eq!(header.lines().count(), 3);
                 assert!(header.is_ascii() || !path.is_ascii(), "{header}");
                 // The provider is there whenever the rest leaves room for it.
@@ -1078,7 +1117,7 @@ mod tests {
                 assert_eq!(header.contains('^'), columns >= 36, "{columns}");
             }
         }
-        let header = |look: Look| look.header("Demo · scripted", None, r"C:\one\two\three\four\five\six\seven", 40);
+        let header = |look: Look| look.header("Demo · scripted", r"C:\one\two\three\four\five\six\seven", 40);
         let (plain, dark) = (header(Look::Plain), header(Look::Dark));
         assert!(plain.contains("=========  ...") && plain.trim_end().ends_with(r"\six\seven"), "{plain}");
         assert!(dark.contains("Demo · scripted") && dark.contains("…"), "{dark}");
@@ -1258,7 +1297,7 @@ mod tests {
 
     #[test]
     fn a_path_cannot_carry_escapes() {
-        assert!(!Look::Plain.header("Demo", None, "a\x1b[31mb\n", 80).contains('\x1b'));
+        assert!(!Look::Plain.header("Demo", "a\x1b[31mb\n", 80).contains('\x1b'));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::{Chat, Leave, Running, Transcript, allowed, who};
+use super::{Chat, Leave, Running, Transcript, allowed, menu_during, who};
 use crate::cancel::lock;
 use crate::connect::{self, Auth, Payer};
 use crate::engine::{Draft, Event, Failure, Limits, Mode, Work};
@@ -15,6 +15,9 @@ use crate::screen::{self, Place};
 use crate::settings::{self, Choice};
 use crate::store::{self, Drafted, Held, More, Owned, Party, Refusal, Reopened, Run, Saved, Status, Store};
 use crate::turn::Reason;
+
+/// What to do about questions that were queued and not sent.
+pub(super) const HELD: &str = "/resume sends what was held · /stop drops it";
 
 /// How much of a conversation is on the screen when it is opened.
 const SHOWN: u32 = 200;
@@ -118,6 +121,10 @@ impl Chat {
         }
         for part in history::parts(&page, self.vendor()) {
             match part {
+                Part::Asked(prompt) if self.paper.live.is_some() => {
+                    transcript.end_line();
+                    self.paper.live.iter().for_each(|live| live.asked(&prompt));
+                }
                 Part::Asked(prompt) => {
                     transcript.end_line();
                     self.paper.aside("\n");
@@ -195,12 +202,27 @@ impl Chat {
     }
 
     /// The same, whether or not whoever pays is still there.
-    fn runs(&mut self) -> Result<Vec<Run>, Failure> {
+    pub(super) fn runs(&mut self) -> Result<Vec<Run>, Failure> {
         if self.open.is_none() {
             return Ok(Vec::new());
         }
         let store = self.store()?;
         let mut store = lock(&store);
+        if let Some(open) = self.open.as_ref().filter(|_| !self.withdrawn.is_empty()) {
+            // Until this is certain, nobody can go on with what waits.
+            store.withdraw(&open.saved, &self.withdrawn).map_err(refused)?;
+            self.withdrawn.clear();
+        }
+        if let Some(open) = self.open.as_ref().filter(|_| !self.unclear.is_empty()) {
+            let runs = store.unfinished(&open.saved).map_err(refused)?;
+            let unclear = std::mem::take(&mut self.unclear);
+            let lost = unclear.iter().filter(|message| !runs.iter().any(|run| run.submission == message.submission));
+            let lost: Vec<_> = lost.map(|message| &*message.text).collect();
+            if let Some(live) = self.paper.live.filter(|_| !lost.is_empty()) {
+                live.give_back(lost.join("\n"));
+                live.remark("This was not saved, so it is here again.");
+            }
+        }
         if self.is_stale {
             self.load(&mut store)?;
         }
@@ -208,6 +230,33 @@ impl Chat {
             Some(open) => store.unfinished(&open.saved).map_err(refused),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// What the keys do if an earlier question waits for a decision, or [`HELD`] if only later ones do.
+    pub(super) fn standing_question(&mut self) -> Option<&'static str> {
+        let runs = self.runs().unwrap_or_default();
+        Some(match runs.iter().find(|run| run.status == Status::Paused) {
+            Some(run) if gives_way(run) => {
+                "Enter asks something new instead · Ctrl+Enter adds to the paused question · /resume · /stop"
+            }
+            Some(_) => "Enter adds to the paused question · /resume · /stop",
+            None if !runs.is_empty() => HELD,
+            None => return None,
+        })
+    }
+
+    /// Whether what somebody says now belongs to the question that is paused.
+    pub(super) fn is_for_paused(&mut self, now: bool) -> Result<bool, Failure> {
+        Ok(self.paused()?.is_some_and(|run| now || !gives_way(&run)))
+    }
+
+    /// Explains why nobody can go on with this conversation.
+    pub(super) fn unreachable(&mut self, failure: &Failure) {
+        // Persist was meant for this question and this payer.
+        if self.check().is_err() {
+            self.relax();
+        }
+        self.explain(failure, Place::Conversation);
     }
 
     /// Whether an earlier question waits for a decision. A failure is no such case, because then people just ask again.
@@ -218,13 +267,7 @@ impl Chat {
                 self.explain(&waiting(&run), Place::Conversation);
             }
             Ok(_) => return false,
-            Err(failure) => {
-                // Persist was meant for this question and this payer.
-                if self.check().is_err() {
-                    self.relax();
-                }
-                self.explain(&failure, Place::Conversation);
-            }
+            Err(failure) => self.unreachable(&failure),
         }
         true
     }
@@ -235,16 +278,31 @@ impl Chat {
     }
 
     /// Adds to a question that is paused. Whoever resumes it sends this along.
-    pub(super) fn steer(&mut self, text: &str) {
+    pub(super) fn add(&mut self, text: &str) {
         let amended = self.paused().and_then(|run| {
-            let Some(run) = run else { return Ok("Nothing is running.") };
+            let Some(run) = run else { return Ok(false) };
             let store = self.store()?;
             lock(&store).amend(&run, text, None).map_err(refused)?;
-            Ok("Added to this question. Type /resume to go on with it.")
+            Ok(true)
         });
-        match amended {
-            Ok(note) => self.note(note),
-            Err(failure) => self.explain(&failure, Place::Conversation),
+        match (amended, self.paper.live) {
+            (Ok(true), live) => {
+                if let Some(live) = live {
+                    live.asked(text);
+                }
+                self.note("Added to this question. Type /resume to go on with it.");
+            }
+            (Ok(false), Some(live)) => {
+                live.give_back(text.to_owned());
+                live.remark("There is no question that this could be added to. Enter asks it.");
+            }
+            (Ok(false), None) => self.note("Nothing is running."),
+            (Err(failure), live) => {
+                self.explain(&failure, Place::Conversation);
+                if let Some(live) = live {
+                    live.give_back(text.to_owned());
+                }
+            }
         }
     }
 
@@ -370,6 +428,10 @@ impl Chat {
     pub(super) fn send(&mut self, mut waiting: Vec<Message>) -> Result<(), Leave> {
         while !waiting.is_empty() {
             let message = waiting.remove(0);
+            if let Some(live) = self.paper.live {
+                live.set_queue(waiting.clone());
+                live.asked(&message.text);
+            }
             let begun = match self.accept(&message, self.mode) {
                 Ok(begun) => begun,
                 Err(failure) => {
@@ -380,13 +442,13 @@ impl Chat {
                 }
             };
             self.mode = Mode::Usual;
-            let (is_answered, queued) = self.work(begun)?;
-            waiting.extend(queued);
+            let (is_answered, queued) = self.work(begun, waiting)?;
+            waiting = queued;
             if !is_answered {
                 self.hold(&waiting);
                 return Ok(());
             }
-            if let Some(next) = waiting.first() {
+            if let Some(next) = waiting.first().filter(|_| self.paper.live.is_none()) {
                 self.note(&format!("Sending: {}", next.text));
             }
         }
@@ -398,26 +460,41 @@ impl Chat {
         if waiting.is_empty() {
             return;
         }
-        let runs = self.unfinished().unwrap_or_default();
-        let is_saved = waiting.iter().all(|message| runs.iter().any(|run| run.submission == message.submission));
+        // Who pays does not matter for that. If nobody can tell now, what may be saved must not be sent from here, too.
+        let runs = self.runs();
+        let is_known = runs.is_ok();
+        let runs = runs.unwrap_or_default();
+        let is_kept = |message: &Message| runs.iter().any(|run| run.submission == message.submission);
         if let (Some(store), Some(open)) = (&self.store, &self.open) {
             let _ = lock(store).hold_queue(&open.saved);
         }
-        for message in waiting {
-            self.not_sent(&message.text);
+        if let Some(live) = self.paper.live {
+            live.set_queue(Vec::new());
         }
-        if is_saved {
-            self.note(if runs.iter().any(|run| run.status == Status::Paused) {
-                "It waits for the question before it. /stop ends that one, and then /resume sends this."
+        // Nothing else has these.
+        let lost: Vec<_> = waiting.iter().filter(|message| is_known && !is_kept(message)).collect();
+        match self.paper.live.filter(|_| !lost.is_empty()) {
+            Some(live) => live.give_back(lost.iter().map(|message| &*message.text).collect::<Vec<_>>().join("\n")),
+            None => lost.iter().for_each(|message| self.not_sent(&message.text)),
+        }
+        let kept: Vec<_> = waiting.iter().filter(|message| !is_known || is_kept(message)).collect();
+        kept.iter().for_each(|message| self.not_sent(&message.text));
+        if !is_known {
+            self.unclear.extend_from_slice(waiting);
+            self.note("Lemma cannot tell right now whether this is saved. /queue shows it once that is clear.");
+        } else if !kept.is_empty() {
+            let [it, waits] = if kept.len() == 1 { ["it", "It waits"] } else { ["them", "They wait"] };
+            self.note(&if runs.iter().any(|run| run.status == Status::Paused) {
+                format!("{waits} for the question before {it}. /stop ends that one, and then /resume sends {it}.")
             } else {
-                "Type /resume to send it after all or /stop to drop it."
+                format!("Type /resume to send {it} after all or /stop to drop {it}.")
             });
         }
     }
 
-    /// Works until the question is finished or has to wait. Returns whether there is an answer, and what was asked in the
-    /// meantime.
-    fn work(&mut self, begun: Begun) -> Result<(bool, Vec<Message>), Leave> {
+    /// Works until the question is finished or has to wait, with these to follow it. Returns whether there is an answer,
+    /// and what is to follow by then.
+    fn work(&mut self, begun: Begun, queued: Vec<Message>) -> Result<(bool, Vec<Message>), Leave> {
         let Begun { owned, work, mode, limits, amendments, earlier } = begun;
         let persist = mode == Mode::Persist;
         let store = self.store.clone().expect("the question is in there");
@@ -426,6 +503,10 @@ impl Chat {
         let recorder = Arc::new(Recorder::new(store, owned, held, Arc::new(Instant::now), Arc::default()));
         let control = Arc::new(recorder.control(persist, &limits, amendments));
         self.paper.aside("\n");
+        let number = self.paper.live.map_or(0, |live| {
+            live.set_menu(menu_during(connection.traits.tools, mode == Mode::Native));
+            live.begin(control.clone(), persist || mode == Mode::Native)
+        });
         let transcript = Arc::new(Mutex::new(Transcript::begin(self.paper, connection.auth, Some(control.clone()))));
         self.keyboard.watch(Running {
             control: control.clone(),
@@ -435,8 +516,11 @@ impl Chat {
             is_native: mode == Mode::Native,
             limits: allowed(&self.preset, connection),
             who: who(connection, mode),
-            queued: Vec::new(),
+            queued,
+            withdrawn: Vec::new(),
+            promoted: Vec::new(),
             leave: false,
+            number,
         });
         let model = self.used.as_ref().map(|(_, choice)| choice.model.clone());
         let plan = Plan { auth: connection.auth, model, effort: connection.effort, mode, limits };
@@ -445,15 +529,50 @@ impl Chat {
             connection.provider.measure();
         }
         let answerer = (&mut *connection.provider as _, connection.checker);
+        let mut unsent = 0;
         let show = &mut |event: Event<'_>| {
+            unsent += u32::from(matches!(event, Event::Left(_)));
             if let Some(report) = &mut report {
                 report.take(&event);
             }
             lock(&transcript).show(event);
         };
         let mut outcome = recorder.work(&mut self.conversation, work, answerer, &control, show);
-        let typed = self.keyboard.release();
+        let mut typed = self.keyboard.release();
+        // The recorder can have been done before it heard of these.
+        self.withdrawn.append(&mut typed.withdrawn);
+        let (mut unsaved, dropped) = recorder.unsaved();
+        let mut returned = 0;
+        for message in typed.promoted.drain(..).filter(|message| dropped.contains(&message.submission)) {
+            // It has not become a part of the question, so it is still what it was before.
+            if let Some(index) = unsaved.iter().position(|text| *text == message.text) {
+                unsaved.remove(index);
+            }
+            returned += 1;
+            typed.queued.push(message);
+        }
+        if let Some(live) = self.paper.live {
+            live.finish();
+        }
         lock(&transcript).end_line();
+        match self.paper.live {
+            Some(live) => {
+                match unsent.saturating_sub(returned + unsaved.len() as u32) {
+                    0 => {}
+                    1 => self
+                        .note("Your addition was not sent. It stays in this conversation for whatever you ask next."),
+                    _ => self.note(
+                        "Your additions were not sent. They stay in this conversation for whatever you ask next.",
+                    ),
+                }
+                if !unsaved.is_empty() {
+                    let its = if unsaved.len() == 1 { "addition was" } else { "additions were" };
+                    live.give_back(unsaved.join("\n"));
+                    self.note(&format!("Your {its} neither sent nor saved. The text is back where you wrote it."));
+                }
+            }
+            None => unsaved.iter().for_each(|text| self.note(&format!("Not saved: {text}"))),
+        }
         let grant = control.grant();
         // The question can have been stopped when it was already saved as paused, or when nothing could be saved.
         self.is_stale |= outcome.is_lost;
@@ -476,10 +595,25 @@ impl Chat {
             }
         }
         let is_answer = is_answer(outcome.reason);
-        if let Some(ending) = screen::ending(&outcome, self.vendor(), Place::Conversation) {
+        // The model has nothing to say about what it has never seen.
+        let unaddressed = outcome.unaddressed;
+        outcome.unaddressed = unaddressed.saturating_sub(unsent);
+        let ending = screen::ending(&outcome, self.vendor(), Place::Conversation);
+        outcome.unaddressed = unaddressed;
+        if let Some(ending) = ending {
             let work = if outcome.requests > 1 { format!(" {}.", screen::work(&outcome)) } else { String::new() };
             let ending = format!("{ending}{work}");
-            if is_answer { self.note(&ending) } else { self.paper.say(&ending) }
+            let is_problem = match outcome.reason {
+                Reason::Failed | Reason::Interrupted | Reason::Refused | Reason::Incomplete => true,
+                // An account or the store needs somebody, unless it is only what somebody wanted.
+                Reason::Paused => outcome.code.as_deref().is_some_and(|code| code != "held"),
+                _ => false,
+            };
+            match () {
+                () if is_answer => self.note(&ending),
+                () if is_problem => self.paper.say(&self.paper.marked(ending)),
+                () => self.paper.say(&ending),
+            }
         }
         if mode == Mode::Native && outcome.is_unresolved {
             self.note(screen::NOT_CONFIRMED);
@@ -507,7 +641,8 @@ impl Chat {
             return Err(Leave);
         }
         // Stop and Pause can also come after the last words of an answer.
-        Ok((is_answer && !outcome.is_lost && !grant.stopped && !grant.paused, typed.queued))
+        self.is_answered = is_answer && !outcome.is_lost && !grant.stopped && !grant.paused;
+        Ok((self.is_answered, typed.queued))
     }
 
     /// Goes on with an unfinished question, or sends the ones that were held. Nothing else ever does. The words can say
@@ -538,7 +673,7 @@ impl Chat {
         match self.reopen(run, &more) {
             Ok(begun) => {
                 self.relax();
-                let (is_answered, queued) = self.work(begun)?;
+                let (is_answered, queued) = self.work(begun, Vec::new())?;
                 if is_answered {
                     return self.send(queued);
                 }
@@ -620,7 +755,12 @@ impl Chat {
                         // If the store is busy, that still counts.
                         open.held.stop(run.key);
                     }
-                    store.end(run, &open.saved, None).map_err(refused)?;
+                    if run.status == Status::Paused {
+                        store.end(run, &open.saved, None).map_err(refused)?;
+                    } else {
+                        // Nobody has been asked this.
+                        store.withdraw(&open.saved, std::slice::from_ref(&run.submission)).map_err(refused)?;
+                    }
                 }
             }
             self.load(&mut store)

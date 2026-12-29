@@ -15,6 +15,7 @@ pub mod engine;
 pub mod history;
 pub mod http;
 pub mod key;
+mod live;
 pub mod once;
 pub mod openai;
 pub mod os;

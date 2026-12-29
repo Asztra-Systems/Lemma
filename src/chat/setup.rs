@@ -8,7 +8,7 @@ use super::{Ask, Chat, Command, Leave, NATIVE_OFF};
 use crate::anthropic::is_workspace;
 #[cfg(feature = "chatgpt")]
 use crate::chatgpt::{Account, State};
-use crate::connect::{self, Auth, Payer, Removal, SavedKey, Services, Wish};
+use crate::connect::{self, Auth, Connection, Payer, Removal, SavedKey, Services, Wish};
 use crate::engine::{Conversation, Failure, Mode};
 use crate::http::{has_key, is_harmless};
 use crate::key::is_key;
@@ -105,8 +105,27 @@ impl Chat {
         Ok(())
     }
 
-    /// Lets the person choose who pays. Going back without any connection means leaving.
+    /// Shows something that has to be decided before the conversation goes on. Where the place to write stays, that is a
+    /// panel, and the conversation is there again as soon as it closes.
+    pub(super) fn in_panel<T>(&mut self, show: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(live) = self.paper.live else { return show(self) };
+        live.open();
+        self.keyboard.call_back();
+        let result = show(self);
+        // What was on its way when the panel came was not meant for whatever has been chosen there.
+        self.keyboard.call_back();
+        live.close_panel();
+        result
+    }
+
+    /// Lets the person choose who pays. Where there is nothing else to do, going back without any connection means
+    /// leaving.
     pub(super) fn account(&mut self) -> Result<(), Leave> {
+        self.in_panel(Self::choose_account)?;
+        if self.connection.is_some() || self.paper.live.is_some() { Ok(()) } else { Err(Leave) }
+    }
+
+    fn choose_account(&mut self) -> Result<(), Leave> {
         let Some(services) = self.services.clone() else {
             self.note(ONLY_A_DEMO);
             return Ok(());
@@ -121,11 +140,15 @@ impl Chat {
                 break;
             }
         }
-        if self.connection.is_some() { Ok(()) } else { Err(Leave) }
+        Ok(())
     }
 
     /// Lets the person choose another model for the same payer.
     pub(super) fn model(&mut self) -> Result<(), Leave> {
+        self.in_panel(Self::change_model)
+    }
+
+    fn change_model(&mut self) -> Result<(), Leave> {
         let Some((services, payer, used)) = self.current() else { return Ok(()) };
         if let Some(choice) = self.ask_for_model(&services, &payer, used.account, Place::Conversation)? {
             self.switch(&services, payer, choice, Place::Conversation);
@@ -134,6 +157,29 @@ impl Chat {
     }
 
     pub(super) fn effort(&mut self) -> Result<(), Leave> {
+        self.in_panel(Self::change_effort)
+    }
+
+    /// Asks what Persist may use, and explains that.
+    pub(super) fn ask_for_limits(&mut self) {
+        let limits = screen::either(&screen::limits(&self.limits()));
+        self.present(&format!(
+            "What may Persist use for one question?\n\nNow: up to {limits}.{}\nType what should change, such as 30m 40 $5. \
+            $off drops the limit in dollars, and default brings everything back.",
+            self.why_no_dollars()
+        ));
+        while let Ok(Some(line)) = self.answer(Ask::Text) {
+            if line.trim().is_empty() {
+                return;
+            }
+            if self.preset.changed(line.trim()).is_some() {
+                return self.set_limits(line.trim());
+            }
+            self.note("Give a time, a number of requests or an amount, such as 30m 40 $5.");
+        }
+    }
+
+    fn change_effort(&mut self) -> Result<(), Leave> {
         let Some((services, payer, choice)) = self.current() else { return Ok(()) };
         if let Err(failure) = payer.check() {
             self.refuse(&payer, &failure, Place::Conversation);
@@ -262,7 +308,11 @@ impl Chat {
         let mut is_new = names.is_empty();
         #[cfg(feature = "chatgpt")]
         {
-            let new = if is_new { "Continue with ChatGPT · uses your plan" } else { "Another ChatGPT account" };
+            let new = if is_new {
+                "Continue with ChatGPT · Use your ChatGPT subscription."
+            } else {
+                "Another ChatGPT account · Use its subscription."
+            };
             names.push(new.into());
             ways.push(Way::Plan(None));
         }
@@ -278,12 +328,12 @@ impl Chat {
             names.push(match (has_key, is_used && is_connected) {
                 (true, true) => format!("{name} API key · in use"),
                 (true, false) => format!("{name} API key · saved"),
-                (false, _) => format!("Use an {name} API key · billed to its owner"),
+                (false, _) => format!("{name} API key · Pay for usage through your {name} API account."),
             });
             ways.push(Way::Key(vendor, saved_key(services, vendor)));
         }
         let title = if is_new {
-            "Connect a model to begin."
+            "How should Lemma get its answers?"
         } else if self.conversation.items.is_empty() {
             "Choose who pays."
         } else {
@@ -299,7 +349,7 @@ impl Chat {
         let accounts = || services.chatgpt.accounts().unwrap_or_default();
         for account in accounts().iter().filter(|account| account.state == State::Leaving) {
             // Lemma ended in the middle of this, or had something more urgent to do.
-            self.hint(&format!("Finishing the sign-out of {}.", account.label));
+            self.busy(&format!("Finishing the sign-out of {}.", account.label));
             self.sign_out(services, &account.id, Place::Menu);
         }
         accounts()
@@ -343,7 +393,7 @@ impl Chat {
             return Ok(None);
         }
         self.present(PLAN);
-        self.hint(AGREE);
+        self.hint(AGREE, "Enter open your browser · Esc back");
         loop {
             match self.answer(Ask::Answer)? {
                 None => return Ok(None),
@@ -351,10 +401,15 @@ impl Chat {
                 Some(_) => self.note(AGREE),
             }
         }
-        self.note("Waiting for you in the browser. Press Ctrl+C to cancel.");
+        self.busy("Waiting for you in the browser. Press Ctrl+C to cancel.");
         let (paper, known) = (self.paper, known.map(|account| account.id.as_str()));
         let mut show = |address: &str| {
-            paper.say(&format!("No browser opened. Open this address in a browser on this computer:\n{address}"))
+            let text = "No browser opened. Open this address in a browser on this computer:";
+            match paper.live {
+                // It has to stay on the screen, and in one piece.
+                Some(live) => live.keep(&format!("  {text}\n{address}\n")),
+                None => paper.say(&format!("{text}\n{address}")),
+            }
         };
         let account = match self.keyboard.attend(|cancel| services.chatgpt.sign_in(known, cancel, &mut show)) {
             Ok(account) => account,
@@ -384,10 +439,14 @@ impl Chat {
             self.paper.say(VISIBLE);
             return Ok(false);
         }
-        let paste = format!("{PASTE} {BACK}");
+        let paste = if self.paper.live.is_some() {
+            "Paste the key and press Enter. Only dots show how long it is.".to_owned()
+        } else {
+            format!("{PASTE} {BACK}")
+        };
         let again = format!("To try again, paste a key and press Enter. {BACK}");
         self.present(&about_key(vendor));
-        self.hint(&paste);
+        self.hint(&paste, "Paste the key · Enter confirm · Esc back");
         if saved.is_some() {
             let is_other = self.payer().is_some_and(|used| used.auth() == auth && Some(used) != saved.as_ref());
             self.note(if is_other { TAKE } else { KEEP });
@@ -406,7 +465,7 @@ impl Chat {
                 self.note(&format!("That does not look like an API key.\n{again}"));
                 continue;
             }
-            self.note("Checking the key.");
+            self.busy("Checking the key.");
             let ask = |chat: &Self, workspace: Option<&str>| {
                 let ask = |cancel: &_| services.models(vendor, workspace, &mut key.clone(), cancel);
                 chat.keyboard.attend(ask)
@@ -455,11 +514,11 @@ impl Chat {
     fn ask_for_workspace(&mut self) -> Answer<String> {
         let hint = format!("Paste the ID of the workspace and press Enter. {BACK}");
         self.present(WORKSPACE);
-        self.hint(&hint);
+        self.hint(&hint, "Paste the ID · Enter confirm · Esc back");
         loop {
-            let Some(line) = self.answer(Ask::Answer)? else { return Ok(None) };
+            let Some(line) = self.answer(Ask::Text)? else { return Ok(None) };
             if is_workspace(line.trim()) {
-                self.note("Checking the key.");
+                self.busy("Checking the key.");
                 return Ok(Some(line.trim().to_owned()));
             }
             self.note(&hint);
@@ -473,7 +532,7 @@ impl Chat {
         account: Option<String>,
         place: Place,
     ) -> Answer<Choice> {
-        self.note(ASKING);
+        self.busy(ASKING);
         match self.keyboard.attend(|cancel| connect::models(services, payer, cancel)) {
             Err(failure) if is_lost(&failure) => self.refuse(payer, &failure, place),
             answer => {
@@ -545,9 +604,17 @@ impl Chat {
         } else {
             "Which model should answer? Another one starts a new conversation."
         };
-        self.offer(title, &names, &hint);
+        self.offer(title, &names, default, &hint);
+        if let Some(live) = self.paper.live.filter(|_| is_open) {
+            live.set_keys(if offered.is_empty() {
+                "Type the ID of a model · Enter confirm · Esc back"
+            } else {
+                "Choose or type the ID of another model · Enter confirm · Esc back"
+            });
+        }
+        let ask = if is_open { Ask::Text } else { Ask::Answer };
         let (model, name) = loop {
-            let Some(line) = self.answer(Ask::Answer)? else { return Ok(None) };
+            let Some(line) = self.answer(ask)? else { return Ok(None) };
             let typed = line.trim();
             if let Some(index) = picked(typed, &names, default) {
                 break offered.swap_remove(index);
@@ -621,7 +688,10 @@ impl Chat {
         let is_new = !is_same && !self.conversation.items.is_empty();
         if is_new {
             self.conversation = Conversation::default();
-            // It stays saved, and other windows can open it from now on.
+            // It stays saved, and other windows can open it from now on. What was taken back there should be gone by then.
+            let _ = self.runs();
+            self.withdrawn.clear();
+            self.unclear.clear();
             (self.open, self.is_stale) = (None, false);
         }
         let saved = settings::update(&services.home, |settings| {
@@ -645,6 +715,15 @@ impl Chat {
         self.connection = Some(connection);
         self.used = Some((auth, choice));
         drop(lock);
+        if let Some(live) = self.paper.live {
+            // Whatever there is to say now belongs to the conversation.
+            self.head();
+            self.keyboard.call_back();
+            live.close_panel();
+            live.gap();
+            let now = self.connection.as_ref().map(Connection::title).unwrap_or_default();
+            self.note(&format!("Connected to {now}."));
+        }
         if is_new {
             self.note("This is a new conversation. Nothing from the earlier one is sent.");
         }
@@ -695,7 +774,7 @@ impl Chat {
     /// Shows numbered choices and returns the index of the one that was picked.
     fn choose(&mut self, title: &str, names: &[String], default: usize, exit: &str) -> Answer<usize> {
         let hint = format!("Press Enter for {} or type a number. {exit}", default + 1);
-        self.offer(title, names, &hint);
+        self.offer(title, names, default, &hint);
         loop {
             let Some(line) = self.answer(Ask::Answer)? else { return Ok(None) };
             match picked(line.trim(), names, default) {
@@ -705,24 +784,46 @@ impl Chat {
         }
     }
 
-    fn offer(&self, title: &str, names: &[String], hint: &str) {
+    fn offer(&self, title: &str, names: &[String], default: usize, hint: &str) {
+        if let Some(live) = self.paper.live {
+            live.present(title);
+            return live.offer(names, default);
+        }
         let own = |name: &String| self.paper.look.own(name);
         let numbered: Vec<_> = names.iter().zip(1..).map(|(name, number)| format!("{number}  {}", own(name))).collect();
         self.present(&format!("{title}\n\n{}", numbered.join("\n")));
-        self.hint(hint);
+        self.hint(hint, "");
     }
 
-    /// Starts a new paragraph. Its first line is the heading.
+    /// Starts a new paragraph, or another page of the panel. Its first line is the heading.
     fn present(&self, text: &str) {
+        if let Some(live) = self.paper.live.filter(|live| live.has_panel()) {
+            return live.present(text);
+        }
         let (heading, rest) = text.split_once('\n').unwrap_or((text, ""));
         self.paper.aside("\n");
         self.paper.lines(heading, |line| self.paper.look.bold(line));
         self.paper.say(rest);
     }
 
-    fn hint(&self, text: &str) {
-        self.paper.aside("\n");
-        self.note(text);
+    /// Says what to do, in a sentence or as the keys of a panel.
+    fn hint(&self, text: &str, keys: &str) {
+        match self.paper.live {
+            Some(live) => live.set_keys(keys),
+            None => {
+                self.paper.aside("\n");
+                self.note(text);
+            }
+        }
+    }
+
+    /// Says what is going on until there is something else to say.
+    fn busy(&self, text: &str) {
+        match self.paper.live.filter(|live| live.has_panel()) {
+            // The panel says by itself how to cancel that.
+            Some(live) => live.set_busy(text.split_inclusive('.').next().unwrap_or_default()),
+            None => self.note(text),
+        }
     }
 
     /// Reads one line, which can be a secret.
@@ -733,8 +834,8 @@ impl Chat {
                 self.paper.aside("\n");
             }
             let line = match typed {
-                Typed::Line(line) => Zeroizing::new(line),
-                Typed::Interrupted => return Ok(None),
+                Typed::Line(line) => line,
+                Typed::Interrupted | Typed::Back | Typed::Said { .. } => return Ok(None),
                 Typed::End => return Err(Leave),
             };
             if Command::of(&line) == Some(Command::Quit) {

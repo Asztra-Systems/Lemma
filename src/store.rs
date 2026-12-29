@@ -148,6 +148,8 @@ pub struct News<'a> {
     pub amendments: &'a [String],
     /// These are to follow the run.
     pub questions: &'a [Question<'a>],
+    /// These are not to follow it any more, and nothing is left of them. Whatever has begun is none of them.
+    pub dropped: &'a [String],
     pub persist: Option<bool>,
     /// What Persist may use, if it has been on.
     pub limits: Option<Limits>,
@@ -657,6 +659,7 @@ impl Store {
         for question in news.questions {
             insert(&transaction, conversation, question, Status::Queued, now)?;
         }
+        withdraw(&transaction, conversation, news.dropped)?;
         if let Some(on) = news.persist {
             set_persist(&transaction, owned.run, on, news.limits.as_ref(), now)?;
         }
@@ -936,6 +939,14 @@ impl Store {
             return Err("request_unresolved");
         }
         pause(&transaction, owned.run, code, recovers)?;
+        transaction.commit().map_err(refusal)
+    }
+
+    /// Forgets questions that somebody has taken back before they began. Only for whoever [holds](Self::hold) the
+    /// conversation.
+    pub fn withdraw(&mut self, conversation: &Saved, submissions: &[String]) -> Result<(), Refusal> {
+        let (transaction, _) = self.write()?;
+        withdraw(&transaction, conversation.key, submissions)?;
         transaction.commit().map_err(refusal)
     }
 
@@ -1221,6 +1232,16 @@ fn insert(
         params![id, conversation, submission, request, prompt, status, persist, requests, time, now, limits.cost];
     db.execute(sql, values).map_err(refusal)?;
     Ok((db.last_insert_rowid(), id))
+}
+
+/// Nobody has been asked any of these, so there is nothing to keep about them.
+fn withdraw(db: &Connection, conversation: i64, submissions: &[String]) -> Result<(), Refusal> {
+    let sql = "DELETE FROM run \
+        WHERE conversation = ?1 AND submission = ?2 AND status IN ('held', 'queued') AND work IS NULL";
+    for submission in submissions {
+        db.execute(sql, params![conversation, submission]).map_err(refusal)?;
+    }
+    Ok(())
 }
 
 /// From here on somebody else pays for a conversation. Whatever has happened so far stays with whoever paid until now,

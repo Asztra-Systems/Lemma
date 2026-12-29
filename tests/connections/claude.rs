@@ -23,7 +23,7 @@ const SECOND: &str = if cfg!(feature = "chatgpt") { "4" } else { "2" };
 fn a_key_for_anthropic_is_connected_like_any_other() {
     let world = World::empty(either);
     let mut desk = Desk::at(&world);
-    holds(&desk.ready(), &[&format!("{FIRST}  Use an Anthropic API key · billed to its owner")]);
+    holds(&desk.ready(), &[&format!("{FIRST}  Anthropic API key · Pay for usage through your Anthropic API account.")]);
     let asked = desk.enter(FIRST);
     holds(&asked, &["invisible", "https://platform.claude.com/settings/keys", "go to Anthropic", "Anthropic bills"]);
     assert!(!asked.contains("OpenAI") && world.connections() == 0, "{asked}");
@@ -58,7 +58,7 @@ fn a_key_for_anthropic_is_connected_like_any_other() {
 
     let before = world.connections();
     let mut desk = Desk::at(&world);
-    holds(&desk.ready(), &["Claude New 1 · High · Anthropic\n", "Anthropic API key"]);
+    holds(&desk.ready(), &["Claude New 1 with high effort · Anthropic API key\n"]);
     assert_eq!(world.connections(), before);
     // Everything about it is deleted by one command.
     holds(&desk.enter("/logout"), &["deleted from this computer", "https://platform.claude.com/settings/keys"]);

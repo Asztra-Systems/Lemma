@@ -2,19 +2,23 @@
 //!
 //! The calling thread runs the conversation and prints it. A second thread reads the keyboard, so that a command
 //! can reach a run that is waiting for its model. Ctrl+C arrives on a third one, and only that decides what it means.
+//! A terminal that can show more than lines gets a [place to write](crate::live) that stays, with a thread of its own.
 
 mod saved;
 mod setup;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use self::saved::HELD;
 use crate::cancel::{Cancel, lock};
 use crate::connect::{Auth, Connection, Services};
 use crate::engine::{Control, Conversation, Event, Failure, Limits, Mode};
 use crate::history;
+use crate::live::{Act, Entry, Expects, GONE, Live, Move, Phase, Scene};
 use crate::once;
 use crate::os::{self, Cursor, Typed};
 use crate::provider::Vendor;
@@ -35,6 +39,20 @@ const PASTE: Duration = Duration::from_millis(200);
 const BUSY: &str = "Thinking. Ctrl+C stops.";
 const NATIVE_OFF: &str = "Native Persist is off again.";
 
+/// What the keys do where the place to write stays.
+const KEYS: &str = "\
+Enter          Send, or queue while there is an answer to wait for
+Ctrl+Enter     Send now: this adds to the question that is being answered
+Shift+Enter    Begin a new line. So does Ctrl+J
+Up             Bring back a queued message, or what you wrote before
+Ctrl+C         Stop the answer, or empty the line. Twice leaves
+Esc            Go back";
+const LEAVE: &str = "Press Ctrl+C twice or type /quit to leave.";
+const LEAVE_NOW: &str = "Press Ctrl+C again or type /quit to leave.";
+/// What there is to connect with.
+const CONNECT: &str = if cfg!(feature = "chatgpt") { "Connect ChatGPT or an API key" } else { "Connect an API key" };
+const NOT_CONNECTED: &str = "Not connected. Type /login to choose how Lemma gets its answers.";
+
 const HELP: &str = "\
 /persist       Keep working on the next question until it is settled
 /persist off   Go back to one answer per question
@@ -45,12 +63,13 @@ const HELP: &str = "\
 /pause         Let the current step finish and then wait
 /resume        Go on with what is paused or was not sent. More for it: /resume 15m 10 $2
 /attempt       Show the last work on a question that has no answer
-/steer TEXT    Add something to the question that is being answered
+/now TEXT      Add this to the question that is being answered or paused
 /queue TEXT    Ask this next. During an answer, plain messages do the same
 /status        Show what is going on, who pays and what is left
 /usage         Show what this conversation has used
 /model         Choose the model
 /effort        Choose how much the model thinks
+/login         Choose how Lemma gets its answers, and who pays
 /account       See or change who pays
 /logout        Sign out, or delete the saved key
 /quit          Leave
@@ -68,10 +87,10 @@ pub fn run(
     id: Option<&str>,
     log: Option<Log>,
 ) -> i32 {
-    let _modes = os::Modes::keep();
-    let paper = Paper::detect();
+    let modes = os::Modes::keep();
+    let mut paper = Paper::detect();
     let mut chat = Chat {
-        keyboard: Keyboard::listen(paper),
+        keyboard: Keyboard::new(paper),
         conversation: Conversation::default(),
         connection: demo,
         used: None,
@@ -80,6 +99,9 @@ pub fn run(
         store: None,
         open: None,
         is_stale: false,
+        withdrawn: Vec::new(),
+        unclear: Vec::new(),
+        is_answered: true,
         paper,
         mode: Mode::Usual,
         preset: settings::Preset::default(),
@@ -101,13 +123,14 @@ pub fn run(
         once::note(&screen::failure("not_connected", None, None, Place::Shell));
         return 2;
     }
+    let mut closing = Closing(None);
     if paper.watched == Watched::Output {
-        let (state, provider) = match &chat.connection {
-            None => ("Not connected", None),
-            Some(connection) => (&*connection.name, connection.auth.map(|auth| auth.vendor().facts().name)),
-        };
-        print(&paper.look.header(state, provider, &directory(), os::columns()));
+        paper.live = Live::start(paper.look, &modes);
+        closing.0 = paper.live;
+        (chat.paper, chat.keyboard) = (paper, Keyboard::new(paper));
+        chat.head();
     }
+    chat.keyboard.listen();
     if let Some(problem) = problem.filter(|problem| problem.code != "not_connected") {
         paper.aside("\n");
         chat.explain(&problem, Place::Menu);
@@ -117,7 +140,21 @@ pub fn run(
     }
     // A terminal that is gone ends the conversation like any other way of leaving.
     let _ = chat.converse();
+    drop(closing);
+    drop(modes);
     0
+}
+
+/// Whatever happens, the place to write is gone before the shell comes back.
+struct Closing(Option<&'static Live>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|live| live.close());
+        if let Some(problem) = crate::live::problem() {
+            once::note(&problem);
+        }
+    }
 }
 
 struct Chat {
@@ -135,6 +172,12 @@ struct Chat {
     open: Option<saved::Open>,
     /// The store may know more about the conversation than this window, because something could not be saved.
     is_stale: bool,
+    /// Messages that somebody has taken back from the queue, by their names, as long as the store may not know it.
+    withdrawn: Vec<String>,
+    /// Messages that were waiting when nobody could tell whether they are saved.
+    unclear: Vec<Message>,
+    /// The last question has got its answer. What was queued behind it goes out only then.
+    is_answered: bool,
     paper: Paper,
     /// How to work on the next question. Persist also applies to a paused one if that goes on instead.
     mode: Mode,
@@ -162,10 +205,13 @@ struct Leave;
 impl Chat {
     fn converse(&mut self) -> Result<(), Leave> {
         let mut interrupted: Option<Instant> = None;
+        let mut is_first = true;
         loop {
-            if self.connection.is_none() {
+            // Where the place to write stays, somebody can look around without a connection.
+            if self.connection.is_none() && (self.paper.live.is_none() || is_first) {
                 self.account()?;
             }
+            is_first = false;
             self.compose();
             match self.keyboard.read(Ask::Message) {
                 Typed::End => return Err(Leave),
@@ -176,20 +222,94 @@ impl Chat {
                     if interrupted.is_some_and(|earlier| pressed - earlier < TWICE) {
                         return Err(Leave);
                     }
-                    self.note("Press Ctrl+C twice or type /quit to leave.");
+                    match self.paper.live {
+                        // Whoever is in the middle of something means that.
+                        Some(live) if live.clear() => {
+                            interrupted = None;
+                            continue;
+                        }
+                        Some(live) => live.remark_for(LEAVE_NOW, TWICE),
+                        None => self.note(LEAVE),
+                    }
                     interrupted = Some(pressed);
                 }
                 Typed::Line(line) => {
                     interrupted = None;
-                    self.entered(line)?;
+                    self.entered(line.to_string())?;
                 }
+                Typed::Said { text, now, during } => {
+                    interrupted = None;
+                    self.said(text, now, during)?;
+                }
+                Typed::Back => {}
             }
         }
+    }
+
+    /// The first lines of the conversation. As long as they can be seen, they say how it goes on.
+    fn head(&self) {
+        let state = self.connection.as_ref().map_or_else(|| "Not connected".into(), Connection::title);
+        let header = self.paper.look.header(&state, &directory(), os::columns());
+        match self.paper.live {
+            Some(live) => live.set_header(&header),
+            None => print(&header),
+        }
+    }
+
+    /// What there is to know and to do around the place to write.
+    fn scene(&mut self) -> Scene {
+        let paused = self.standing_question();
+        let mut menu = Vec::new();
+        let mut offer = |is_offered: bool, name: &'static str, about: &'static str| {
+            menu.extend(is_offered.then_some(Entry { name, about, takes_text: false }));
+        };
+        let connection = self.connection.as_ref();
+        let has_accounts = self.services.is_some();
+        let has_tools = connection.is_some_and(|connection| connection.traits.tools);
+        offer(connection.is_none(), "/login", CONNECT);
+        offer(connection.is_some() && paused.is_some(), "/resume", "Go on with what waits");
+        offer(connection.is_some() && paused.is_some(), "/stop", "End what waits");
+        offer(
+            has_tools && self.mode == Mode::Usual,
+            "/persist",
+            "Keep working on the next question until it is settled",
+        );
+        offer(has_tools && self.mode != Mode::Usual, "/persist", "Keep it on for the next question");
+        offer(self.mode != Mode::Usual, "/persist off", "Go back to one answer per question");
+        offer(connection.is_some() && has_accounts, "/model", "Choose the model");
+        offer(connection.is_some() && has_accounts, "/effort", "Choose how much the model thinks");
+        offer(connection.is_some(), "/limits", "See or change what Persist may use");
+        offer(connection.is_some(), "/status", "Show what is going on, who pays and what is left");
+        offer(connection.is_some() && self.open.is_some(), "/usage", "Show what this conversation has used");
+        offer(self.open.is_some(), "/attempt", "Show the last work on a question that has no answer");
+        offer(connection.is_some() && has_accounts, "/login", CONNECT);
+        offer(connection.is_some() && has_accounts, "/account", "See or change who pays");
+        offer(connection.is_some() && has_accounts, "/logout", "Sign out, or delete the saved key");
+        offer(true, "/help", "List the keys and commands");
+        offer(true, "/quit", "Leave");
+        let Some(connection) = connection else {
+            return Scene { state: vec!["Not connected".into()], is_unconnected: true, menu, ..Scene::default() };
+        };
+        let mut state: Vec<String> = connection.answers(self.mode).into_iter().map(str::to_owned).collect();
+        state.push(if self.mode == Mode::Usual { "Persist off".into() } else { "Persist on".into() });
+        if self.mode != Mode::Usual {
+            state.push(format!("up to {}", screen::either(&screen::limits(&self.limits()))));
+        }
+        let billing = connection.auth.map_or(&[][..], Auth::billing).iter().map(|part| (*part).to_owned()).collect();
+        let suggestion = if self.conversation.items.is_empty() { connection.suggestion } else { "" };
+        let suggestion = suggestion.into();
+        let is_strong = self.mode != Mode::Usual;
+        Scene { state, is_strong, billing, suggestion, keys: paused, is_unconnected: false, menu }
     }
 
     /// The quiet lines above an empty prompt.
     fn compose(&mut self) {
         self.correct();
+        if let Some(live) = self.paper.live {
+            self.head();
+            let scene = self.scene();
+            return live.set_scene(scene);
+        }
         let Some(connection) = &self.connection else { return };
         self.paper.aside("\n");
         if self.paper.watched != Watched::Nothing {
@@ -215,10 +335,62 @@ impl Chat {
         }
     }
 
+    /// Takes a message from the place to write. Nothing gets lost there, and nothing goes to anybody that its author did
+    /// not have in mind.
+    fn said(&mut self, text: String, now: bool, during: bool) -> Result<(), Leave> {
+        let Some(live) = self.paper.live else { return self.entered(text) };
+        let command = Command::of(&text);
+        let give_back = |text: String, why: &str| {
+            live.give_back(text);
+            live.remark(why);
+        };
+        if let Some(command) = command {
+            if during && command.is_about_a_run() {
+                // Whatever waits here now is not what somebody had in front of them.
+                give_back(text, LATE);
+                return Ok(());
+            }
+            // These have panels, and those say everything.
+            let is_panel = matches!(command, Command::Account | Command::Model | Command::Effort);
+            let is_panel = is_panel || command == Command::Limits && rest(&text).is_empty();
+            if !is_panel && command != Command::Quit {
+                live.echo(&text);
+            }
+            return self.entered(text);
+        }
+        if self.connection.is_none() {
+            // What was written stays there until somebody answers.
+            live.give_back(text);
+            return self.entered("/login".into());
+        }
+        let paused = self.standing_question().is_some_and(|keys| keys != HELD);
+        if during && !now && !self.is_answered {
+            give_back(
+                text,
+                if paused {
+                    "The question before this is paused, so this was not sent. Ctrl+Enter adds it to that one."
+                } else {
+                    "The question before this has no answer, so this was not sent. Enter sends it."
+                },
+            );
+        } else if during && now && !paused {
+            give_back(text, "That answer was finished already, so this was not added. Enter asks it next.");
+        } else {
+            self.ask(text, now)?;
+        }
+        Ok(())
+    }
+
     fn entered(&mut self, line: String) -> Result<(), Leave> {
-        match Command::of(&line) {
+        let command = Command::of(&line);
+        let needs_nobody = [Command::Account, Command::Attempt, Command::Status, Command::Help, Command::Quit];
+        if self.connection.is_none() && command.is_some_and(|command| !needs_nobody.contains(&command)) {
+            self.note(NOT_CONNECTED);
+            return Ok(());
+        }
+        match command {
             None if line.trim().is_empty() => {}
-            None => self.ask(line)?,
+            None => self.ask(line, false)?,
             Some(Command::Resume) => self.go_on(rest(&line))?,
             Some(Command::Attempt) => self.attempt(),
             Some(Command::Usage) => self.usage(),
@@ -226,17 +398,27 @@ impl Chat {
             Some(Command::Limits) => self.set_limits(rest(&line)),
             Some(Command::Queue) => match rest(&line) {
                 // Nothing is running that this would have to wait for.
-                text if !text.is_empty() => self.ask(text.to_owned())?,
+                text if !text.is_empty() => {
+                    if !self.is_waiting() {
+                        self.ask(text.to_owned(), false)?;
+                    } else if let Some(live) = self.paper.live {
+                        live.give_back(text.to_owned());
+                    }
+                }
                 _ => {
+                    if let Err(failure) = self.runs() {
+                        self.explain(&failure, Place::Conversation);
+                        return Ok(());
+                    }
                     let lines: Vec<String> =
                         self.standing().into_iter().filter(|line| line.starts_with("Not sent")).collect();
                     self.note(if lines.is_empty() { "Nothing is queued.".into() } else { lines.join("\n") }.as_str());
                 }
             },
             Some(Command::Pause) => self.note("Nothing is running."),
-            Some(Command::Steer) => match rest(&line) {
-                "" => self.note("Type /steer and what you want to add."),
-                text => self.steer(text),
+            Some(Command::Now) => match rest(&line) {
+                "" => self.note("Type /now and what you want to add."),
+                text => self.add(text),
             },
             // A question that waits is what somebody means, and otherwise the next one.
             Some(Command::Persist(true)) if self.connection.as_ref().is_some_and(|used| !used.traits.tools) => {
@@ -261,6 +443,7 @@ impl Chat {
             Some(Command::Logout) => self.logout()?,
             Some(Command::Model) => self.model()?,
             Some(Command::Effort) => self.effort()?,
+            Some(Command::Help) if self.paper.live.is_some() => self.note(&format!("{KEYS}\n\n{HELP}")),
             Some(Command::Help) => self.note(HELP),
             Some(Command::Quit) => return Err(Leave),
             Some(Command::Unknown) => self.note("There is no such command. /help lists them."),
@@ -268,9 +451,27 @@ impl Chat {
         Ok(())
     }
 
-    fn ask(&mut self, prompt: String) -> Result<(), Leave> {
-        if self.connection.is_none() || self.is_waiting() {
+    /// Asks this. If an earlier question waits for a decision, or if this is meant for one that waits, it becomes a part
+    /// of that instead, and nothing is sent yet.
+    fn ask(&mut self, prompt: String, now: bool) -> Result<(), Leave> {
+        if self.connection.is_none() {
             return Ok(());
+        }
+        match self.is_for_paused(now) {
+            // What comes from a file or another program was hardly written for a question that waits here.
+            Ok(true) if !os::is_console() && self.is_waiting() => return Ok(()),
+            Ok(true) => {
+                self.add(&prompt);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(failure) => {
+                self.unreachable(&failure);
+                if let Some(live) = self.paper.live {
+                    live.give_back(prompt);
+                }
+                return Ok(());
+            }
         }
         match Message::new(prompt) {
             Ok(message) => self.send(vec![message]),
@@ -321,6 +522,9 @@ impl Chat {
     }
 
     fn set_limits(&mut self, words: &str) {
+        if words.is_empty() && self.paper.live.is_some() {
+            return self.in_panel(Self::ask_for_limits);
+        }
         let is_change = !words.is_empty();
         if is_change {
             let Some(preset) = self.preset.changed(words) else {
@@ -344,7 +548,7 @@ impl Chat {
     }
 
     fn status(&mut self) {
-        let Some(connection) = &self.connection else { return self.note("Not connected. Type /account.") };
+        let Some(connection) = &self.connection else { return self.note("Not connected. Type /login.") };
         let limits = screen::either(&screen::limits(&self.limits()));
         let persist = match self.mode {
             Mode::Usual => format!("Persist off. /persist gives your next question up to {limits}."),
@@ -353,6 +557,9 @@ impl Chat {
         };
         let mut lines = vec![self.paper.look.own(&who(connection, self.mode)), persist + &self.why_no_dollars()];
         lines.extend(self.standing());
+        if self.paper.look == Look::Plain && std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+            lines.push("There are no colors here, because NO_COLOR is set.".into());
+        }
         self.note(&lines.join("\n"));
     }
 
@@ -365,7 +572,9 @@ impl Chat {
     }
 
     fn explain_for(&self, vendor: Option<Vendor>, failure: &Failure, place: Place) {
-        self.paper.say(&screen::failure(&failure.code, failure.detail.as_deref(), vendor, place));
+        let text = screen::failure(&failure.code, failure.detail.as_deref(), vendor, place);
+        // A question that somebody has paused is no problem.
+        self.paper.say(&if failure.code == "held" { text } else { self.paper.marked(text) });
     }
 
     /// Whose models this conversation uses, or would use if that worked.
@@ -384,7 +593,7 @@ enum Command {
     Resume,
     Attempt,
     /// What follows it is what the person wants to add.
-    Steer,
+    Now,
     Queue,
     Limits,
     Status,
@@ -403,7 +612,28 @@ fn rest(line: &str) -> &str {
     line.split_once(' ').map_or("", |(_, rest)| rest.trim())
 }
 
+/// What somebody has written in a message, without the command that says where it goes. Other commands have nothing of
+/// that kind.
+pub(crate) fn words(text: &str) -> &str {
+    match Command::of(text) {
+        None | Some(Command::Unknown) => text,
+        Some(Command::Now | Command::Queue) => rest(text),
+        Some(_) => "",
+    }
+}
+
+/// Whether this is a whole command that there is.
+pub(crate) fn is_command(text: &str) -> bool {
+    Command::of(text).is_some_and(|command| command != Command::Unknown)
+}
+
 impl Command {
+    /// Whether it changes something about the question that there is. Then it is only about the one that somebody had
+    /// in front of them.
+    fn is_about_a_run(self) -> bool {
+        matches!(self, Self::Persist(_) | Self::Native | Self::Stop | Self::Pause | Self::Resume | Self::Now)
+    }
+
     /// A command is a single line that starts with a slash. Anything else is a message.
     fn of(line: &str) -> Option<Self> {
         if !line.starts_with('/') || line.contains('\n') {
@@ -418,11 +648,9 @@ impl Command {
             "/attempt" => Self::Attempt,
             "/usage" => Self::Usage,
             "/status" => Self::Status,
-            line if ["/steer", "/queue", "/limits", "/resume"]
-                .contains(&line.split(' ').next().unwrap_or_default()) =>
-            {
+            line if ["/now", "/queue", "/limits", "/resume"].contains(&line.split(' ').next().unwrap_or_default()) => {
                 match line.as_bytes()[1] {
-                    b's' => Self::Steer,
+                    b'n' => Self::Now,
                     b'q' => Self::Queue,
                     b'r' => Self::Resume,
                     _ => Self::Limits,
@@ -430,7 +658,7 @@ impl Command {
             }
             "/model" => Self::Model,
             "/effort" => Self::Effort,
-            "/account" => Self::Account,
+            "/account" | "/login" => Self::Account,
             "/logout" => Self::Logout,
             "/help" => Self::Help,
             "/quit" | "/exit" => Self::Quit,
@@ -450,6 +678,8 @@ fn print(text: &str) {
 struct Paper {
     look: Look,
     watched: Watched,
+    /// Where the place to write stays at the bottom. Then nobody else may print anything.
+    live: Option<&'static Live>,
 }
 
 /// Where a person sees more than the answers.
@@ -463,10 +693,10 @@ enum Watched {
 impl Paper {
     fn detect() -> Self {
         if io::stdout().is_terminal() {
-            return Self { look: Look::detect(), watched: Watched::Output };
+            return Self { look: Look::detect(), watched: Watched::Output, live: None };
         }
         let watched = if io::stderr().is_terminal() { Watched::Errors } else { Watched::Nothing };
-        Self { look: Look::Plain, watched }
+        Self { look: Look::Plain, watched, live: None }
     }
 
     /// Says something quietly.
@@ -478,11 +708,26 @@ impl Paper {
         self.lines(text, str::to_owned);
     }
 
+    /// Makes a problem stand out among everything else that is said in the conversation.
+    fn marked(self, text: String) -> String {
+        if self.live.is_some_and(|live| !live.has_panel()) { format!("! {text}") } else { text }
+    }
+
     fn lines(self, text: &str, style: impl Fn(&str) -> String) {
         if self.watched == Watched::Nothing {
             return once::note(text);
         }
         let text = screen::escape(text);
+        if let Some(live) = self.live {
+            // It breaks lines by itself, and again when the window changes.
+            let lines = text.lines().map(|line| match (line, live.has_panel()) {
+                ("", _) => "\n".into(),
+                // There one key does what the other does elsewhere.
+                (line, true) => format!("{}\n", line.replace("Ctrl+C", "Esc")),
+                (line, false) => format!("  {}\n", style(line)),
+            });
+            return live.say(&lines.collect::<String>());
+        }
         let lines = text.lines().flat_map(|line| screen::flow(line.split(' '), " ", self.room()));
         let indented = |line: String| match line.trim_end() {
             "" => "\n".into(),
@@ -502,6 +747,10 @@ impl Paper {
 
     /// Prints what only matters to somebody who is watching.
     fn aside(self, text: &str) {
+        if let Some(live) = self.live {
+            // The only thing that it does not know by itself is where a paragraph ends.
+            return live.gap();
+        }
         match self.watched {
             Watched::Output => print(text),
             Watched::Errors => {
@@ -542,7 +791,7 @@ impl Transcript {
 
     fn begin(paper: Paper, auth: Option<Auth>, control: Option<Arc<Control>>) -> Self {
         let mut transcript = Self::new(paper, auth, control);
-        if paper.look == Look::Plain && paper.watched != Watched::Nothing {
+        if paper.look == Look::Plain && paper.watched != Watched::Nothing && paper.live.is_none() {
             // A terminal like this may not be able to take it back.
             paper.note(BUSY);
         }
@@ -552,6 +801,9 @@ impl Transcript {
 
     /// Says that the model is busy, until there is something else to say.
     fn wait(&mut self) {
+        if let Some(live) = self.paper.live {
+            return live.set_phase(Phase::Thinking);
+        }
         if self.paper.look != Look::Plain && self.paper.room() >= BUSY.len() {
             self.paper.aside(&format!("  {}", self.paper.look.dim(BUSY)));
             self.is_waiting = true;
@@ -563,6 +815,10 @@ impl Transcript {
             Event::Text(text) => {
                 let mut safe = String::with_capacity(text.len());
                 self.escaper.push(text, &mut safe);
+                if let Some(live) = self.paper.live {
+                    live.answer(&safe);
+                    return live.set_phase(Phase::Answering);
+                }
                 self.write(|wrap, cursor, out| wrap.push(&safe, cursor, out));
             }
             Event::Check { result, .. } => {
@@ -577,7 +833,11 @@ impl Transcript {
             }
             Event::Left(_) => {
                 self.end_line();
-                self.paper.note("Your addition was not sent. It stays in this conversation for whatever you ask next.");
+                // Whether it stays depends on whether it could be saved, and that is said once for all of them.
+                if self.paper.live.is_none() {
+                    self.paper
+                        .note("Your addition was not sent. It stays in this conversation for whatever you ask next.");
+                }
             }
             Event::Addressed { how, .. } => {
                 self.end_line();
@@ -595,10 +855,24 @@ impl Transcript {
                 self.paper.note(screen::WITHHELD);
                 self.wait();
             }
-            Event::Drafted(_) | Event::Settled(..) => {}
+            Event::Settled(_, asked) if asked.checks > 0 => {
+                if let Some(live) = self.paper.live {
+                    live.set_phase(Phase::Checking);
+                }
+            }
+            Event::Settled(..) => {
+                if let Some(live) = self.paper.live {
+                    live.set_phase(Phase::Thinking);
+                }
+            }
+            Event::Drafted(_) => {}
             Event::Attempt(number) => {
                 self.end_line();
                 let mut parts = vec![format!("attempt {number}")];
+                if self.paper.live.is_some() {
+                    // What is above this looks like an answer, and it is none.
+                    parts.insert(0, "Not settled yet".into());
+                }
                 parts.extend(self.control.iter().flat_map(|control| allowance(control)));
                 parts.extend(self.auth.map(|auth| auth.billing()[0].to_owned()));
                 let lines = screen::flow(parts.iter().map(String::as_str), " · ", self.paper.room());
@@ -610,6 +884,11 @@ impl Transcript {
 
     /// Says something in between.
     fn interject(&mut self, text: &str) {
+        if let Some(live) = self.paper.live {
+            let text = screen::escape(text);
+            let lines = text.lines().map(|line| format!("  {}\n", self.paper.look.dim(line)));
+            return live.interject(&lines.collect::<String>());
+        }
         let was_waiting = self.is_waiting;
         self.clear();
         if self.paper.watched == Watched::Output && self.wrap.interrupt() {
@@ -627,6 +906,9 @@ impl Transcript {
     }
 
     fn end_line(&mut self) {
+        if let Some(live) = self.paper.live {
+            return live.end_line();
+        }
         self.write(|wrap, cursor, out| {
             if wrap.finish(cursor, out) == Line::Text {
                 out.push('\n');
@@ -664,6 +946,8 @@ enum Ask {
     Message,
     /// One line.
     Answer,
+    /// One line that no menu can offer.
+    Text,
     /// One line that nobody can see.
     Secret,
 }
@@ -678,6 +962,8 @@ struct Keyboard {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    /// It reads the keyboard then, and there is no console to clear.
+    live: Option<&'static Live>,
 }
 
 #[derive(Default)]
@@ -689,6 +975,8 @@ struct State {
     cuts: u32,
     /// The console is collecting a line.
     is_reading: bool,
+    /// Something else reads the keyboard all the time.
+    is_live: bool,
     has_ended: bool,
 }
 
@@ -724,7 +1012,13 @@ struct Running {
     /// Who answers and who pays.
     who: String,
     queued: Vec<Message>,
+    /// These were in the queue before, by their names.
+    withdrawn: Vec<String>,
+    /// These as well, and now they are a part of the question.
+    promoted: Vec<Message>,
     leave: bool,
+    /// Tells the questions of this window apart, where the place to write stays. Nobody needs that elsewhere.
+    number: u64,
 }
 
 impl Running {
@@ -744,19 +1038,41 @@ impl Running {
 }
 
 impl Keyboard {
-    fn listen(paper: Paper) -> Self {
-        let shared = Arc::new(Shared::default());
-        let on_interrupt = shared.clone();
+    fn new(paper: Paper) -> Self {
+        let state = Mutex::new(State { is_live: paper.live.is_some(), ..State::default() });
+        Self { shared: Arc::new(Shared { state, live: paper.live, changed: Condvar::new() }), paper }
+    }
+
+    fn listen(&self) {
+        let on_interrupt = self.shared.clone();
         os::on_interrupt(Some(Box::new(move || on_interrupt.interrupt())));
-        let reader = Reader::new(shared.clone(), paper);
-        std::thread::spawn(move || reader.read());
-        Self { shared, paper }
+        let reader = Reader::new(self.shared.clone(), self.paper);
+        let Some(live) = self.paper.live else {
+            std::thread::spawn(move || reader.read());
+            return;
+        };
+        let (sender, receiver) = channel();
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            // Whatever happens, nobody goes on waiting for it.
+            let end = End(shared);
+            live.run(&mut |act| end.0.take(act, &sender));
+        });
+        // What a message leads to can take a while, and typing must not wait for that.
+        std::thread::spawn(move || reader.pass_on(&receiver));
+    }
+
+    /// Makes room for a panel. A message that has not got anywhere yet goes back to where it was written, because who it
+    /// goes to may change now.
+    fn call_back(&self) {
+        self.shared.lock().cut();
+        self.shared.changed.notify_all();
     }
 
     /// Shows a prompt and waits for what is entered there.
     fn read(&self, ask: Ask) -> Typed {
         let is_console = os::is_console();
-        if !is_console {
+        if !is_console && self.paper.live.is_none() {
             // The other thread is in the middle of a read already.
             self.paper.prompt();
         }
@@ -764,6 +1080,15 @@ impl Keyboard {
         assert!(ask != Ask::Secret || !state.is_reading, "an earlier read would show this");
         state.listener = Listener::Prompt { ask, is_shown: !is_console };
         self.shared.changed.notify_all();
+        if let Some(live) = self.paper.live {
+            // Only now is there somebody to take the answer.
+            live.expect(match ask {
+                Ask::Message => Expects::Nothing,
+                Ask::Answer => Expects::Choice,
+                Ask::Text => Expects::Text,
+                Ask::Secret => Expects::Secret,
+            });
+        }
         loop {
             state = self.shared.wait(state, |state| state.entered.is_none() && !state.has_ended);
             if state.entered != Some(Typed::Interrupted) {
@@ -843,10 +1168,65 @@ impl Shared {
         match &state.listener {
             Listener::Run(run) => run.stop(),
             Listener::Work(cancel) => cancel.trip(),
-            Listener::Prompt { .. } | Listener::Nobody => state.entered = Some(Typed::Interrupted),
+            Listener::Prompt { .. } | Listener::Nobody => {
+                let earlier = state.entered.replace(Typed::Interrupted);
+                if let (Some(live), Some(Typed::Said { text, .. })) = (self.live, earlier) {
+                    // Nobody has seen it yet, so it goes back to where it was written.
+                    live.give_back(text);
+                }
+            }
         }
         state.cut();
         self.changed.notify_all();
+        drop(state);
+        if let Some(live) = self.live {
+            live.refresh();
+        }
+    }
+
+    /// Takes what somebody has done where the place to write stays.
+    fn take(&self, act: Act, sender: &Sender<(Act, u32)>) {
+        match act {
+            Act::Interrupt => self.interrupt(),
+            Act::Answer(typed) => {
+                let mut state = self.lock();
+                if state.entered.is_none()
+                    && matches!(state.listener, Listener::Prompt { ask, .. } if ask != Ask::Message)
+                {
+                    state.entered = Some(typed);
+                    self.changed.notify_all();
+                }
+            }
+            act => {
+                let cuts = self.lock().cuts;
+                // If nobody takes it, the conversation is over.
+                let _ = sender.send((act, cuts));
+            }
+        }
+    }
+
+    /// Nobody may wait for a keyboard that is gone.
+    fn end(&self) {
+        let mut state = self.lock();
+        state.has_ended = true;
+        match &mut state.listener {
+            Listener::Run(run) => {
+                run.leave = true;
+                run.stop();
+            }
+            Listener::Work(cancel) => cancel.trip(),
+            Listener::Prompt { .. } | Listener::Nobody => {}
+        }
+        self.changed.notify_all();
+    }
+}
+
+/// Says so when the keyboard is gone.
+struct End(Arc<Shared>);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.0.end();
     }
 }
 
@@ -854,11 +1234,18 @@ impl State {
     /// Makes everything void that has been typed so far.
     fn cut(&mut self) {
         self.cuts = self.cuts.wrapping_add(1);
-        if self.is_reading {
+        if self.is_live {
+            // Nothing waits in the console then.
+        } else if self.is_reading {
             os::end_line();
         } else if os::is_console() {
             os::forget_typed();
         }
+    }
+
+    /// Whether a message has somewhere to go. A panel wants an answer and not that.
+    fn takes_messages(&self) -> bool {
+        self.is_open() && !matches!(self.listener, Listener::Prompt { ask, .. } if ask != Ask::Message)
     }
 
     /// Whether what is entered now has somewhere to go.
@@ -887,13 +1274,13 @@ impl Reader {
     fn read(mut self) {
         loop {
             match if self.is_console { self.console_line() } else { self.piped_line() } {
-                Typed::End => return,
+                Typed::End | Typed::Back | Typed::Said { .. } => return,
                 // Ctrl+Z is the traditional end of input here, and Ctrl+D is elsewhere.
                 Typed::Line(line) if self.message.is_empty() && line.starts_with(['\u{4}', '\u{1a}']) => return,
                 // Whatever that means has happened already.
                 Typed::Interrupted => continue,
                 // This can be a key, so it is not copied without need.
-                Typed::Line(line) if self.message.is_empty() => self.message = line,
+                Typed::Line(mut line) if self.message.is_empty() => self.message = std::mem::take(&mut line),
                 Typed::Line(line) => self.message.push_str(&line),
             }
             if self.is_complete() {
@@ -928,7 +1315,7 @@ impl Reader {
                 Listener::Run(run) => {
                     self.is_single = false;
                     if let Some(line) = os::take_line() {
-                        return Typed::Line(line);
+                        return Typed::Line(line.into());
                     }
                     let transcript = run.transcript.clone();
                     drop(self.shared.changed.wait_timeout(state, Duration::from_millis(50)));
@@ -987,61 +1374,196 @@ impl Reader {
                     self.paper.prompt();
                     self.paper.aside(&(screen::escape(&message) + "\n"));
                 }
-                state.entered = Some(Typed::Line(message));
+                state.entered = Some(Typed::Line(message.into()));
                 self.shared.changed.notify_all();
             }
-            Listener::Run(run) => {
-                let command = Command::of(&message);
-                let is_persist = matches!(command, Some(Command::Persist(_)));
-                let is_addition = matches!(command, Some(Command::Steer));
-                let (reply, transcript) = (during_a_run(run, message), run.transcript.clone());
-                let (recorder, control) = (run.recorder.clone(), run.control.clone());
-                // The disk and the terminal can block, and Ctrl+C must not wait for that.
-                drop(state);
-                if let Some(mut reply) = reply {
-                    // Nobody is told that something is so before it is.
-                    match recorder.map(|recorder| recorder.confirm(&control)) {
-                        // The run is over. If it can go on, whoever began it sees to this and says so.
-                        Some(Err("superseded")) if is_persist => return,
-                        // The question waits, and this is not a part of it.
-                        Some(Err("superseded")) if is_addition => {
-                            reply = "This could not be saved, so the question waits without it. Say it again with \
-                                /steer and then type /resume."
-                                .into();
-                        }
-                        Some(Err(code)) if code != "superseded" => {
-                            reply = screen::failure(code, None, None, Place::Conversation);
-                        }
-                        _ => {}
+            Listener::Run(_) => self.on_run(state, |run| during_a_run(run, message, false)),
+            Listener::Nobody | Listener::Work(_) => {}
+        }
+    }
+
+    /// Passes on what somebody does where the place to write stays, one thing after the other. Whatever cannot get to
+    /// where it was meant for goes back there.
+    fn pass_on(self, receiver: &Receiver<(Act, u32)>) {
+        let live = self.paper.live.expect("it has sent this");
+        while let Ok((act, cuts)) = receiver.recv() {
+            let is_waiting = |state: &mut State| state.cuts == cuts && !state.has_ended && !state.takes_messages();
+            let mut state = self.shared.wait(self.shared.lock(), is_waiting);
+            let is_void = state.cuts != cuts || state.has_ended;
+            let is_running = matches!(state.listener, Listener::Run(_));
+            match act {
+                Act::Say { text, .. } if is_void => live.give_back(text),
+                Act::Say { text, now, during } if is_running => {
+                    self.on_run(state, |run| {
+                        // The question that this was meant for can have ended a moment ago.
+                        let is_other = during.is_some_and(|number| number != run.number);
+                        let command = Command::of(&text);
+                        let is_about_it = now && command.is_none() || command.is_some_and(Command::is_about_a_run);
+                        if is_other && is_about_it { Some(Reply::late(text)) } else { during_a_run(run, text, now) }
+                    });
+                }
+                Act::Say { text, now, during } => {
+                    state.entered = Some(Typed::Said { text, now, during: during.is_some() });
+                    self.shared.changed.notify_all();
+                }
+                Act::Queued(name, how, during) if is_running && !is_void => self.on_run(state, |run| {
+                    // An addition is only for the question that somebody had in front of them.
+                    let is_late = how == Move::Promote && during.is_some_and(|number| number != run.number);
+                    if is_late {
+                        let text = "The question before is finished already, so this stays in the queue.".into();
+                        return Some(Reply { text, about: About::Remark });
                     }
-                    lock(&transcript).interject(&reply);
+                    moved(run, &name, how)
+                }),
+                Act::Queued(..) => live.remark(GONE),
+                Act::Answer(_) | Act::Interrupt => {}
+            }
+        }
+    }
+
+    /// Has something act on the run, and says what has come of it.
+    fn on_run(&self, mut state: MutexGuard<'_, State>, act: impl FnOnce(&mut Running) -> Option<Reply>) {
+        let Listener::Run(run) = &mut state.listener else { return };
+        let (reply, transcript) = (act(run), run.transcript.clone());
+        let (recorder, control) = (run.recorder.clone(), run.control.clone());
+        if let Some(live) = self.paper.live {
+            live.set_queue(run.queued.clone());
+        }
+        // The disk and the terminal can block, and Ctrl+C must not wait for that.
+        drop(state);
+        let Some(Reply { mut text, about }) = reply else { return };
+        let live = self.paper.live;
+        // Nobody is told that something is so before it is.
+        let saved = recorder.as_ref().map_or(Ok(()), |recorder| recorder.confirm(&control));
+        // Once the run is over, nobody tries to save anything of it again.
+        let is_over = || {
+            let state = self.shared.lock();
+            !matches!(&state.listener, Listener::Run(run) if Arc::ptr_eq(&run.control, &control))
+        };
+        let is_superseded = saved == Err("superseded") || saved.is_err() && is_over();
+        // Otherwise whoever has ended the run has seen to it.
+        let retract = |words: &str| recorder.as_ref().is_some_and(|recorder| recorder.retract(words));
+        if saved.is_err() && !is_superseded && live.is_some() && control.grant().stopped {
+            // Nobody tries again, and the end says what has become of it.
+            return;
+        }
+        match (about, live) {
+            // The run is over. If it can go on, whoever began it sees to this and says so.
+            (About::Persist, _) if is_superseded => return,
+            // The question waits, and this is not a part of it.
+            (About::Addition(words), live) if is_superseded => {
+                text =
+                    "This could not be saved, so the question waits without it. Say it again with /now and then type \
+                    /resume."
+                        .into();
+                let is_left = retract(&words);
+                if let Some(live) = live {
+                    // Otherwise it is there again already, and so is the reason.
+                    if is_left {
+                        live.give_back(words);
+                        live.remark(if saved == Err("superseded") {
+                            "The question waits without this. Ctrl+Enter adds it, and /resume goes on."
+                        } else {
+                            "This could not be saved with the question, so it is here again."
+                        });
+                    }
+                    return;
                 }
             }
-            Listener::Nobody | Listener::Work(_) => {}
+            (About::Promotion(words), Some(live)) if is_superseded => {
+                // Both would have happened together, so it is still in the queue. If the run is over, that says so.
+                if retract(&words) {
+                    live.remark("This could not be added to the question, so it still waits in the queue.");
+                }
+                return;
+            }
+            (About::Late(words), Some(live)) => {
+                let is_command = Command::of(&words).is_some();
+                live.give_back(words);
+                return live.remark(if is_command {
+                    LATE
+                } else {
+                    "That answer was finished already, so this was not added. Enter asks it next."
+                });
+            }
+            (About::Remark, Some(live)) => return live.remark(&text),
+            (About::Edit(words), Some(live)) => return live.edit(words),
+            (About::Addition(words) | About::Promotion(words), Some(live)) => live.added(&words),
+            _ => {}
+        }
+        match saved {
+            // It counts, and whoever says it again says it twice.
+            Err("history_busy") => {
+                text =
+                    "This counts, but it is not saved yet, because another program is using the saved conversations. \
+                    Lemma keeps trying."
+                        .into();
+            }
+            Err(code) if !is_superseded => {
+                text = self.paper.marked(screen::failure(code, None, None, Place::Conversation));
+            }
+            _ => {}
+        }
+        if !text.is_empty() {
+            lock(&transcript).interject(&text);
         }
     }
 }
 
 impl Drop for Reader {
-    /// Nobody may wait for a keyboard that is gone.
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        state.has_ended = true;
-        match &mut state.listener {
-            Listener::Run(run) => {
-                run.leave = true;
-                run.stop();
-            }
-            Listener::Work(cancel) => cancel.trip(),
-            Listener::Prompt { .. } | Listener::Nobody => {}
-        }
-        self.shared.changed.notify_all();
+        self.shared.end();
+    }
+}
+
+/// What to say about a command whose question is over.
+const LATE: &str = "That came too late for the question that it was about, so nothing has happened.";
+
+/// What to say about something once it is saved. There can be nothing to say.
+struct Reply {
+    text: String,
+    about: About,
+}
+
+enum About {
+    Other,
+    /// This is only of interest for a moment.
+    Remark,
+    Persist,
+    /// These words were added to the question.
+    Addition(String),
+    /// These were in the queue before.
+    Promotion(String),
+    /// These came too late for that.
+    Late(String),
+    /// These are to be written again.
+    Edit(String),
+}
+
+impl Reply {
+    fn late(words: String) -> Self {
+        Self { text: "This answer is finished already. Ask again instead.".into(), about: About::Late(words) }
     }
 }
 
 /// Lets a message act on the run. Returns what to say about that.
-fn during_a_run(run: &mut Running, message: String) -> Option<String> {
-    Some(match Command::of(&message) {
+fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> {
+    let command = Command::of(&message);
+    let words = match command {
+        None if now => Some(message.trim_end()),
+        Some(Command::Now) => Some(rest(&message)),
+        _ => None,
+    };
+    if let (Some(words), Some(recorder)) = (words.filter(|words| !words.trim().is_empty()), &run.recorder) {
+        return Some(if recorder.amend(&run.control, words, None) {
+            let text = "Added to this question. The next request contains it.".into();
+            Reply { text, about: About::Addition(words.to_owned()) }
+        } else {
+            Reply::late(words.to_owned())
+        });
+    }
+    let about = if matches!(command, Some(Command::Persist(_))) { About::Persist } else { About::Other };
+    let text = match command {
         None if message.trim().is_empty() => return None,
         None => queue(run, message),
         Some(Command::Queue) if rest(&message).is_empty() => {
@@ -1075,16 +1597,7 @@ fn during_a_run(run: &mut Running, message: String) -> Option<String> {
         Some(Command::Limits) => {
             "What is running keeps its limits. Change them for the next question once this one is finished.".into()
         }
-        Some(Command::Steer) => match (rest(&message), &run.recorder) {
-            (text, Some(recorder)) if !text.is_empty() => {
-                if recorder.amend(&run.control, text, None) {
-                    "Added to this question. The next request contains it.".into()
-                } else {
-                    "This answer is finished already. Ask again instead.".into()
-                }
-            }
-            _ => "Type /steer and what you want to add.".into(),
-        },
+        Some(Command::Now) => "Type /now and what you want to add.".into(),
         Some(Command::Pause) => {
             run.control.pause();
             "Pausing. What is on its way still arrives.".into()
@@ -1117,15 +1630,61 @@ fn during_a_run(run: &mut Running, message: String) -> Option<String> {
             run.set_persist(false);
             "Persist off. No further attempt will start.".into()
         }
-        Some(_) => "While an answer is running you can use /stop, /pause, /steer, /queue, /status, /limits, /persist, \
+        Some(_) => "While an answer is running you can use /stop, /pause, /now, /queue, /status, /limits, /persist, \
                 /persist off and /quit."
             .into(),
-    })
+    };
+    Some(Reply { text, about })
+}
+
+/// Does something with a queued message. It can have left the queue in the meantime.
+fn moved(run: &mut Running, name: &str, how: Move) -> Option<Reply> {
+    let Some(index) = run.queued.iter().position(|message| message.submission == name) else {
+        return Some(Reply { text: GONE.into(), about: About::Remark });
+    };
+    if how == Move::Promote {
+        let message = &run.queued[index];
+        if !run.recorder.as_ref().is_some_and(|recorder| recorder.promote(&run.control, message)) {
+            let text = "This answer is finished already, so the message stays in the queue.".into();
+            return Some(Reply { text, about: About::Remark });
+        }
+        let text = "Added to this question. The next request contains it.".into();
+        let message = run.queued.remove(index);
+        run.promoted.push(message.clone());
+        return Some(Reply { text, about: About::Promotion(message.text) });
+    }
+    let Message { submission, text } = run.queued.remove(index);
+    run.withdrawn.push(submission.clone());
+    if let Some(recorder) = &run.recorder {
+        recorder.drop_queued(submission);
+    }
+    let about = if how == Move::Edit { About::Edit(text) } else { About::Other };
+    Some(Reply { text: String::new(), about })
+}
+
+/// The commands that can be used while there is an answer to wait for.
+fn menu_during(can_persist: bool, is_native: bool) -> Vec<Entry> {
+    let entry = |name, about| Entry { name, about, takes_text: matches!(name, "/now" | "/queue") };
+    let mut menu = vec![
+        entry("/stop", "Stop this answer, like Ctrl+C"),
+        entry("/pause", "Let the current step finish and then wait"),
+        entry("/now", "Add something to this question"),
+        entry("/queue", "Ask something once this is finished, like Enter"),
+    ];
+    if can_persist && !is_native {
+        menu.push(entry("/persist", "Keep working on this question until it is settled"));
+        menu.push(entry("/persist off", "Begin no further attempt"));
+    }
+    menu.push(entry("/status", "Show what is going on, who pays and what is left"));
+    menu.push(entry("/limits", "Show what is left for this question"));
+    menu.push(entry("/quit", "Stop and leave"));
+    menu
 }
 
 /// Asks this once the answer is finished. It is an ordinary question then.
 fn queue(run: &mut Running, text: String) -> String {
-    let reply = format!("Queued until this answer is finished: {text}");
+    // Where the queue can be seen, there is nothing to say about it.
+    let reply = if run.number > 0 { String::new() } else { format!("Queued until this answer is finished: {text}") };
     match Message::new(text) {
         Ok(message) => {
             if let Some(recorder) = &run.recorder {
@@ -1142,7 +1701,7 @@ fn queue(run: &mut Running, text: String) -> String {
 mod tests {
     use super::*;
 
-    const PAPER: Paper = Paper { look: Look::Plain, watched: Watched::Nothing };
+    const PAPER: Paper = Paper { look: Look::Plain, watched: Watched::Nothing, live: None };
 
     fn keyboard() -> (Keyboard, Reader) {
         let shared = Arc::new(Shared::default());
@@ -1160,7 +1719,10 @@ mod tests {
             limits: Limits::standard(true),
             who: String::new(),
             queued: Vec::new(),
+            withdrawn: Vec::new(),
+            promoted: Vec::new(),
             leave: false,
+            number: 0,
         });
         control
     }
@@ -1213,7 +1775,7 @@ mod tests {
         keyboard.shared.lock().entered = None;
         reader.message = "a moment too early".into();
         reader.deliver();
-        assert_eq!(keyboard.shared.lock().entered, Some(Typed::Line("a moment too early".into())));
+        assert_eq!(keyboard.shared.lock().entered, Some(Typed::Line("a moment too early".to_owned().into())));
         keyboard.shared.interrupt();
         assert_eq!(keyboard.read(Ask::Message), Typed::Interrupted);
     }
@@ -1257,8 +1819,8 @@ mod tests {
         assert_eq!(Command::of("/persist native"), Some(Command::Native));
         assert_eq!(Command::of("/persist native 24h"), Some(Command::Unknown));
         assert_eq!(Command::of("/usr/bin"), Some(Command::Unknown));
-        assert_eq!(Command::of("/steer only over ℚ"), Some(Command::Steer));
-        assert_eq!(Command::of("/steering"), Some(Command::Unknown));
+        assert_eq!(Command::of("/now only over ℚ"), Some(Command::Now));
+        assert_eq!(Command::of("/nowhere"), Some(Command::Unknown));
         for (line, command) in [("/queue", Command::Queue), ("/limits", Command::Limits), ("/status", Command::Status)]
         {
             assert_eq!(Command::of(line), Some(command));

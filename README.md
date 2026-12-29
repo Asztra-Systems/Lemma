@@ -24,8 +24,24 @@ For a program that also starts on computers without the Visual C++ runtime, set
 
 ## Use
 
-`lemma` starts a conversation. The first time, it asks who pays and which model should answer. You can type the next
-message while an answer is still coming. Lemma sends it once that answer is complete.
+`lemma` starts a conversation. The first time, it asks how it should get its answers and which model you want. Write at
+the bottom. `/` shows the commands, and everything can be done from the keyboard.
+
+You can go on writing while an answer is still coming:
+
+| Key | Effect |
+| --- | --- |
+| Enter | Send. During an answer, your message waits above the line and goes out once that answer is complete |
+| Ctrl+Enter | Add your message to the question that is being answered. `/now TEXT` does the same |
+| Shift+Enter, Ctrl+J | Begin a new line |
+| Up | Go to the messages that wait: Enter changes one, Ctrl+Enter sends it now, Delete removes it. Otherwise bring back what you wrote before |
+| Ctrl+C | Stop the answer, or empty the line. Twice leaves |
+| Esc | Go back, without any change |
+
+What you add during an answer cannot change a request that has already left. The next request of the same question
+contains it, and if the answer was already complete, Lemma sends one more. If it comes too late even for that, it goes
+back to where you wrote it. What waits goes out only after an answer that has come to a good end.
+Otherwise Lemma keeps it and asks you.
 
 | Command | Effect |
 | --- | --- |
@@ -34,12 +50,12 @@ message while an answer is still coming. Lemma sends it once that answer is comp
 | `/pause`, `/resume` | Wait after the current step, go on |
 | `/resume 15m 10 $2` | Go on with more time, requests or dollars than before |
 | `/attempt` | Show the last work that is there although there is no answer |
-| `/steer TEXT` | Add something to the question that is being answered |
+| `/now TEXT` | Add something to the question that is being answered or paused |
 | `/queue TEXT` | Ask something next. While an answer is coming, a plain message does the same |
 | `/limits` | See or change what Persist may use for one question |
 | `/status`, `/usage` | Show what is going on and what is left, or what this conversation has used |
 | `/model`, `/effort` | Choose the model and how much it thinks |
-| `/account`, `/logout` | See or change who pays, sign out or delete the key |
+| `/login` or `/account`, `/logout` | See or change who pays, sign out or delete the key |
 | `/help`, `/quit` | List the commands, leave |
 
 With Persist, a question gets up to 15 minutes and 24 requests, and with an API key up to $2.00. `/limits 30m 40 $5`
@@ -78,6 +94,10 @@ nobody and costs nothing.
 you may have to pay for it. After a limit, say how much more the question may use, for example `/resume 10` for ten more
 requests. Nothing goes on by itself. If you ask something else, the question before it ends there, and its work stays in
 the conversation.
+
+You can still change a question that waits. If you have paused it, or if Lemma was closed in the middle of it, whatever
+you write is added to it, and only `/resume` sends anything. If a limit or a failure has ended the work, Enter asks
+something new instead, and Ctrl+Enter or `/now` adds to the question.
 
 You cannot go on after `/stop`, after the model has declined, or with another account or key. The same holds if the
 provider has turned a request down because of its policies, because the request was invalid, or for a reason that Lemma
@@ -192,7 +212,9 @@ Every run ends with one of these. An answer that has arrived is not an answer th
 | `incomplete` | The reply had no words, or it ended early, for example at the longest one that the model may write |
 | `paused`, `failed` | Something else is in the way, such as a limit of your plan, a missing connection or a request that the provider turned away. The message says what |
 
-Set `LEMMA_THEME` to `dark`, `light` or `plain` if the colors do not suit your terminal. `NO_COLOR` works too.
+Set `LEMMA_THEME` to `dark` or `light` if the colors do not suit your terminal. With `NO_COLOR` there are none. With
+`LEMMA_THEME=lines` the conversation goes on line by line instead of having a place to write at the bottom, which suits
+screen readers, and `plain` is the same without colors. There `/now` does what Ctrl+Enter does otherwise.
 
 ## Who pays
 
@@ -205,9 +227,9 @@ Set `LEMMA_THEME` to `dark`, `light` or `plain` if the colors do not suit your t
 Models differ in what they offer. `/effort` lists what the chosen one accepts, and Persist needs a model that can use
 tools.
 
-Lemma itself is free. It shows who pays above every prompt and never changes that on its own, also not when a limit is
-reached or another window saves another key. Nothing is sent twice. You can limit a run by time and by number of
-requests, and with an API key in dollars. Before each request Lemma works out the most that it could cost, and sends it
+Lemma itself is free. It always shows who pays below the place where you write, and never changes that on its own, also
+not when a limit is reached or another window saves another key. Nothing is sent twice. You can limit a run by time and
+by number of requests, and with an API key in dollars. Before each request Lemma works out the most that it could cost, and sends it
 only if that still fits. A limit that you set during a request holds from the next one on. This uses the list prices of
 2026-12-26 without taxes or discounts. It leaves room for the 10% that Anthropic adds if a workspace keeps its data in
 the United States. For a model whose price it does not know, and once these prices are half a year old, Lemma refuses a

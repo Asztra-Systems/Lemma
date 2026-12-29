@@ -50,6 +50,9 @@ mod hosts;
 #[path = "connections/native.rs"]
 mod native;
 #[cfg(windows)]
+#[path = "connections/panels.rs"]
+mod panels;
+#[cfg(windows)]
 #[path = "connections/payers.rs"]
 mod payers;
 #[path = "connections/providers.rs"]
@@ -129,7 +132,7 @@ fn run_tests() -> i32 {
     #[cfg(windows)]
     tests.extend(recovery::windows::TESTS.iter().chain(native::windows::TESTS));
     #[cfg(windows)]
-    tests.extend(claude::TESTS);
+    tests.extend(claude::TESTS.iter().chain(panels::TESTS));
     fixture::run(&tests)
 }
 

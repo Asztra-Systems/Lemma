@@ -192,9 +192,16 @@ fn start_with_a_key(desk: &mut Desk) -> String {
     // There is nothing to go back to yet.
     holds(&opening, &["Lemma CLI", "Not connected", "Ctrl+C leaves."]);
     assert!(!opening.contains("goes back"), "{opening}");
-    let offered = format!("{KEY}  Use an OpenAI API key · billed to its owner");
+    let offered = format!("{KEY}  OpenAI API key · Pay for usage through your OpenAI API account.");
     assert_eq!(opening.contains("1  Continue with ChatGPT"), cfg!(feature = "chatgpt"), "{opening}");
-    holds(&opening, &["Connect a model to begin.", &offered, "Use an Anthropic API key · billed to its owner"]);
+    holds(
+        &opening,
+        &[
+            "How should Lemma get its answers?",
+            &offered,
+            "Anthropic API key · Pay for usage through your Anthropic API account.",
+        ],
+    );
     let asked = desk.enter(KEY);
     holds(&asked, &["Ctrl+C goes back."]);
     asked
@@ -235,7 +242,7 @@ fn a_key_is_connected_and_never_shown() {
     let mut desk = Desk::at(&world);
     holds(
         &desk.ready(),
-        &["GPT-6.2 Sol · Medium · OpenAI\n", "OpenAI API key", "Try: Find a counterexample and check it"],
+        &["GPT-6.2 Sol with medium effort · OpenAI API key\n", "Try: Find a counterexample and check it"],
     );
     assert_eq!(world.connections(), before);
 }
@@ -253,7 +260,7 @@ fn a_key_is_only_saved_once_it_works() {
     assert!(world.vault().read("cli/openai").unwrap().is_none());
     let text = desk.terminal.text();
     assert!(!text.contains("sk-") && !text.contains("secret key"), "{text}");
-    holds(&desk.interrupt(), &["Use an OpenAI API key"]);
+    holds(&desk.interrupt(), &["OpenAI API key · Pay for usage"]);
     desk.terminal.interrupt();
     assert_eq!(desk.terminal.exit(), 0);
     assert!(!world.home().join("cli/settings.json").exists());
@@ -382,7 +389,7 @@ fn a_key_stays_hidden_in_a_burst() {
     desk.enter(KEY);
     holds(&desk.enter(&format!("{OTHER_KEY}\r{NEW_KEY}")), &["That was more than one line, so none of it was used."]);
     desk.terminal.press(&format!("{}\x03", format!("{OTHER_KEY}\r").repeat(400)));
-    holds(&desk.ready(), &["Use an OpenAI API key"]);
+    holds(&desk.ready(), &["OpenAI API key · Pay for usage"]);
     desk.terminal.press("/quit\r");
     assert_eq!(desk.terminal.exit(), 0);
     let text = desk.terminal.text();
@@ -474,7 +481,7 @@ fn a_key_needs_a_terminal_that_can_hide_it() {
     desk.ready();
     let answer = desk.enter(KEY);
     holds(&answer, &explained);
-    holds(&answer, &["Use an OpenAI API key"]);
+    holds(&answer, &["OpenAI API key · Pay for usage"]);
     assert!(!answer.contains("Paste"), "{answer}");
     desk.terminal.interrupt();
     assert_eq!(desk.terminal.exit(), 0);
@@ -908,7 +915,7 @@ fn answers_can_go_to_a_file() {
     // Somebody still watches, so everything but the answers looks as usual.
     let opening = desk.ready();
     assert!(!opening.contains("Lemma CLI") && !opening.contains("lemma: "), "{opening}");
-    holds(&opening, &[&format!("\n  {KEY}  Use an OpenAI API key - billed to its owner\n")]);
+    holds(&opening, &[&format!("\n  {KEY}  OpenAI API key - Pay for usage through your OpenAI API account.\n")]);
     desk.enter(KEY);
     desk.enter(OTHER_KEY);
     holds(&desk.enter(""), &["  OpenAI API key\n", "  Try: "]);
@@ -924,7 +931,7 @@ fn without_protected_storage_nothing_is_asked_for() {
     desk.ready();
     for choice in ["1", "2"] {
         let answer = desk.enter(choice);
-        holds(&answer, &["protected storage", "Use an Anthropic API key"]);
+        holds(&answer, &["protected storage", "Anthropic API key · Pay for usage"]);
         assert_eq!(answer.matches("protected storage").count(), 1, "{answer}");
         assert!(!answer.contains("Paste") && !answer.contains("browser"), "{answer}");
     }
@@ -939,7 +946,7 @@ fn without_protected_storage_nothing_is_asked_for() {
 fn a_plan_is_connected_in_a_few_steps() {
     let world = World::empty(model);
     let mut desk = Desk::at(&world);
-    holds(&desk.ready(), &["Not connected", "1  Continue with ChatGPT", "2  Use an OpenAI API key"]);
+    holds(&desk.ready(), &["Not connected", "1  Continue with ChatGPT", "2  OpenAI API key"]);
     let terms = desk.enter("");
     holds(&terms, &["Lemma CLI", "to OpenAI", "credits", USAGE, "/logout", "Press Enter to open your browser"]);
     // Nothing happens before the person agrees, and only Enter means yes.
@@ -1045,7 +1052,15 @@ fn a_plan_needs_permission_to_be_used() {
     let without = Person { scope: SCOPES.replace(" chatgpt.tokens.use.direct", ""), ..ada.clone() };
     visit(&world.issuer.authorize(&desk.agree(&world), &without));
     let menu = desk.ready();
-    holds(&menu, &["permission", "ada@example.com · plan use is off", "Another ChatGPT account", "OpenAI API key"]);
+    holds(
+        &menu,
+        &[
+            "permission",
+            "ada@example.com · plan use is off",
+            "Another ChatGPT account · Use its subscription.",
+            "OpenAI API key",
+        ],
+    );
     assert!(!menu.contains("You're using"), "{menu}");
     desk.enter("1");
     let address = desk.agree(&world);

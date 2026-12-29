@@ -156,6 +156,8 @@ struct Pending {
     /// Comes after the events.
     text: String,
     is_over: bool,
+    /// Whatever could not be saved has gone back to whoever wanted it.
+    is_settled: bool,
 }
 
 #[derive(Default)]
@@ -163,6 +165,8 @@ struct News {
     events: Vec<String>,
     amendments: Vec<String>,
     questions: Vec<Message>,
+    /// The names of queued questions that nobody wants any more.
+    dropped: Vec<String>,
     persist: Option<bool>,
     /// What Persist may use, if it has been on.
     limits: Option<Limits>,
@@ -178,7 +182,7 @@ impl News {
     /// Whether there is something besides events.
     fn has_more(&self) -> bool {
         let is_quiet = self.amendments.is_empty() && self.questions.is_empty() && self.receipts.is_empty();
-        !is_quiet || self.persist.is_some() || self.is_stopping
+        !is_quiet || !self.dropped.is_empty() || self.persist.is_some() || self.is_stopping
     }
 }
 
@@ -197,6 +201,7 @@ impl Pending {
         self.news.events.splice(0..0, news.events);
         self.news.amendments.splice(0..0, news.amendments);
         self.news.questions.splice(0..0, news.questions);
+        self.news.dropped.splice(0..0, news.dropped);
         self.news.receipts.splice(0..0, news.receipts);
         self.news.persist = self.news.persist.or(news.persist);
         self.news.limits = news.limits.or(self.news.limits);
@@ -292,7 +297,12 @@ impl Recorder {
     /// Keeps what has gathered. Once this returns, it is on the disk.
     pub fn flush(&self) -> Result<(), Refusal> {
         let mut store = lock(&self.store);
-        let news = lock(&self.pending).take();
+        let mut pending = lock(&self.pending);
+        if pending.is_settled {
+            return Err("superseded");
+        }
+        let news = pending.take();
+        drop(pending);
         self.changed.notify_all();
         if news.is_empty() {
             return Ok(());
@@ -319,9 +329,9 @@ impl Recorder {
     fn publish(&self, store: &mut Store, news: &News) -> Result<(), Refusal> {
         let questions: Vec<_> =
             news.questions.iter().map(|message| message.question(false, Limits::standard(false))).collect();
-        let News { events, amendments, persist, limits, is_stopping, receipts, .. } = news;
+        let News { events, amendments, dropped, persist, limits, is_stopping, receipts, .. } = news;
         let (persist, limits, is_stopping, questions) = (*persist, *limits, *is_stopping, &questions);
-        let news = store::News { events, amendments, questions, persist, limits, is_stopping, receipts };
+        let news = store::News { events, amendments, questions, dropped, persist, limits, is_stopping, receipts };
         store.publish(&self.owned, &news).map(drop)
     }
 
@@ -370,6 +380,43 @@ impl Recorder {
     pub fn queue(&self, message: Message) {
         lock(&self.pending).news.questions.push(message);
         self.changed.notify_all();
+    }
+
+    /// Takes back a question that was to follow this one.
+    pub fn drop_queued(&self, submission: String) {
+        lock(&self.pending).news.dropped.push(submission);
+        self.changed.notify_all();
+    }
+
+    /// Adds a queued question to this one instead of asking it later. Both happen or neither does. Returns false if the
+    /// run cannot take it any more. Then it stays in the queue.
+    pub fn promote(&self, control: &Control, message: &Message) -> bool {
+        let mut pending = lock(&self.pending);
+        let is_taken = control.amend(&message.text);
+        if is_taken {
+            pending.news.amendments.push(message.text.clone());
+            pending.news.dropped.push(message.submission.clone());
+            self.changed.notify_all();
+        }
+        is_taken
+    }
+
+    /// Takes back an addition that has not been saved. No request contains it then. Returns false if there is none left.
+    pub fn retract(&self, text: &str) -> bool {
+        let mut pending = lock(&self.pending);
+        let found = pending.news.amendments.iter().position(|amendment| amendment == text);
+        found.map(|index| pending.news.amendments.remove(index)).is_some()
+    }
+
+    /// Takes everything that this could not save before the run was over: what was added, and the names of what was to
+    /// leave the queue. Nobody else tries that again.
+    pub fn unsaved(&self) -> (Vec<String>, Vec<String>) {
+        // Whoever is saving something right now either succeeds or puts it back first.
+        let _store = lock(&self.store);
+        let mut pending = lock(&self.pending);
+        pending.is_settled = true;
+        let news = &mut pending.news;
+        (std::mem::take(&mut news.amendments), std::mem::take(&mut news.dropped))
     }
 
     /// Adds to the question, both here and in the store. Returns false if the run cannot take it any more.

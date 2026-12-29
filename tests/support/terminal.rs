@@ -11,13 +11,14 @@ use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, S_OK, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_OUTBOUND;
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, ENABLE_ECHO_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-    GetConsoleMode, GetStdHandle, HPCON, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+    GetConsoleMode, GetStdHandle, HPCON, ResizePseudoConsole, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleCtrlHandler, SetConsoleMode,
 };
 use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, CreatePipe};
 use windows_sys::Win32::System::Threading::{
@@ -30,8 +31,8 @@ use windows_sys::Win32::System::Threading::{
 
 use super::PATIENCE;
 
-/// More than any test fills, so that nothing scrolls away.
-const ROWS: NonZero<u16> = NonZero::new(300).unwrap();
+/// More than any test of a conversation in lines fills, so that nothing scrolls away.
+const ROWS: u16 = 300;
 
 pub struct Terminal {
     console: HPCON,
@@ -40,9 +41,12 @@ pub struct Terminal {
     keyboard: File,
     output: Receiver<Vec<u8>>,
     screen: vt100::Parser,
+    /// Everything that the terminal was ever sent.
+    received: Vec<u8>,
 }
 
 impl Terminal {
+    /// A terminal where the conversation goes on line by line.
     pub fn start(
         program: &Path,
         arguments: &[&str],
@@ -50,8 +54,23 @@ impl Terminal {
         environment: &[(&str, &str)],
         columns: u16,
     ) -> Self {
+        let theme = environment.iter().find(|(name, _)| *name == "LEMMA_THEME").map_or("", |(_, theme)| theme);
+        let theme = if theme == "plain" { theme.to_owned() } else { format!("lines {theme}").trim().to_owned() };
+        let others = environment.iter().filter(|(name, _)| *name != "LEMMA_THEME").copied();
+        let environment: Vec<_> = others.chain([("LEMMA_THEME", &*theme)]).collect();
+        Self::sized(program, arguments, directory, &environment, (columns, ROWS))
+    }
+
+    /// A terminal as it is, with this many columns and rows. What leaves the screen can be scrolled to.
+    pub fn sized(
+        program: &Path,
+        arguments: &[&str],
+        directory: &Path,
+        environment: &[(&str, &str)],
+        (columns, rows): (u16, u16),
+    ) -> Self {
         let ((child_input, keyboard), (mut display, child_output)) = (pipe(), pipe());
-        let size = COORD { X: columns as i16, Y: ROWS.get() as i16 };
+        let size = COORD { X: columns as i16, Y: rows as i16 };
         let mut console: HPCON = 0;
         // SAFETY: both pipe ends are open, and `console` outlives the call that fills it.
         let created = unsafe {
@@ -77,8 +96,9 @@ impl Terminal {
                 }
             }
         });
-        let screen = vt100::Parser::new(ROWS, NonZero::new(columns).unwrap(), 0);
-        Self { console, process, main_thread, keyboard, output, screen }
+        let [rows, columns] = [rows, columns].map(|size| NonZero::new(size).unwrap());
+        let screen = vt100::Parser::new(rows, columns, 20_000);
+        Self { console, process, main_thread, keyboard, output, screen, received: Vec::new() }
     }
 
     /// Ctrl+C from somebody who presses it once. In quick succession it would seem to be held down.
@@ -124,6 +144,57 @@ impl Terminal {
         self.keyboard.write_all(keys.as_bytes()).unwrap();
     }
 
+    fn take(&mut self, bytes: &[u8]) {
+        self.screen.process(bytes);
+        self.received.extend(bytes);
+    }
+
+    pub fn received(&self) -> String {
+        String::from_utf8_lossy(&self.received).into_owned()
+    }
+
+    /// Reads for a while, and returns how many bytes have arrived.
+    pub fn listen(&mut self, time: Duration) -> usize {
+        let (end, before) = (Instant::now() + time, self.received.len());
+        while let Ok(bytes) = self.output.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            self.take(&bytes);
+        }
+        self.received.len() - before
+    }
+
+    /// Drags the edge of the window.
+    pub fn resize(&mut self, columns: u16, rows: u16) {
+        // SAFETY: the handle is valid as long as the console is open, and no memory is involved.
+        let resized = unsafe { ResizePseudoConsole(self.console, COORD { X: columns as i16, Y: rows as i16 }) };
+        assert_eq!(resized, S_OK);
+        let [rows, columns] = [rows, columns].map(|size| NonZero::new(size).unwrap());
+        self.screen.screen_mut().set_size(rows, columns);
+    }
+
+    /// Where the cursor is, by row and column, if there is one to see.
+    pub fn cursor(&self) -> Option<(u16, u16)> {
+        let screen = self.screen.screen();
+        (!screen.hide_cursor()).then(|| screen.cursor_position())
+    }
+
+    /// Everything that somebody finds who scrolls up, and then what is on the screen.
+    pub fn history(&mut self) -> Vec<String> {
+        let (rows, columns) = self.screen.screen().size();
+        let screen = self.screen.screen_mut();
+        screen.set_scrollback(usize::MAX);
+        let mut left = screen.scrollback();
+        let mut lines = Vec::new();
+        while left > 0 {
+            screen.set_scrollback(left);
+            let shown = left.min(rows.get().into());
+            lines.extend(screen.rows(0, columns.get()).take(shown));
+            left -= shown;
+        }
+        screen.set_scrollback(0);
+        lines.extend(screen.rows(0, columns.get()));
+        lines
+    }
+
     pub fn text(&self) -> String {
         self.screen.screen().contents()
     }
@@ -142,7 +213,7 @@ impl Terminal {
     pub fn until(&mut self, what: &str, condition: impl Fn(&str) -> bool) -> String {
         while !condition(&self.text()) {
             match self.output.recv_timeout(PATIENCE) {
-                Ok(bytes) => self.screen.process(&bytes),
+                Ok(bytes) => self.take(&bytes),
                 Err(error) => {
                     // Exit code 0 and nothing on the screen: the console itself has crashed. That happens now and then
                     // if a computer has far more to do than it can.
@@ -172,7 +243,7 @@ impl Terminal {
         let code = self.ended_within(PATIENCE).unwrap_or_else(|| panic!("still running:\n{}", self.text()));
         self.close();
         while let Ok(bytes) = self.output.recv() {
-            self.screen.process(&bytes);
+            self.take(&bytes);
         }
         code
     }
@@ -213,7 +284,12 @@ impl Drop for Terminal {
 
 /// A key that has no character of its own, or one that depends on Ctrl. This is how terminals pass such keys on.
 pub fn key(code: u16, character: char, is_ctrl: bool) -> String {
-    let (character, control) = (u32::from(character), if is_ctrl { 8 } else { 0 });
+    key_with(code, character, if is_ctrl { 8 } else { 0 })
+}
+
+/// A key together with those that are held down, as Windows counts them.
+pub fn key_with(code: u16, character: char, control: u32) -> String {
+    let character = u32::from(character);
     [1, 0].map(|is_down| format!("\x1b[{code};0;{character};{is_down};{control};1_")).concat()
 }
 

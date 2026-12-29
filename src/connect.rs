@@ -253,6 +253,14 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Who answers, how and on whose bill, for example `GPT-6.2 Sol with high effort · ChatGPT plan`.
+    pub fn title(&self) -> String {
+        let effort = EFFORTS.iter().find(|(effort, _)| self.effort == Some(*effort));
+        let effort = effort.map(|(_, name)| format!(" with {} effort", name.to_lowercase())).unwrap_or_default();
+        let payer = self.auth.map(|auth| format!(" · {}", auth.billing()[0].trim_start_matches("Using ")));
+        format!("{}{effort}{}", self.label, payer.unwrap_or_default())
+    }
+
     /// What its model may ask for.
     pub fn tools(&self) -> Vec<Tool> {
         self.checker.map(Tools::tools).unwrap_or_default()

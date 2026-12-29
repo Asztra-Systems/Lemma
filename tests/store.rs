@@ -16,7 +16,7 @@ use lemma::engine::{
     Outcome, Provider, REPORT, Request, Sample, Tool, Tools, Usage, Work,
 };
 use lemma::price::{Rates, Tariff};
-use lemma::record::{Bell, Recorder};
+use lemma::record::{Bell, Message, Recorder};
 use lemma::store::{self, More, News, Owned, Party, Place, Question, Refusal, Run, Saved, Spent, Status, Store};
 use lemma::turn::{Bound, Reason};
 use rusqlite::{Connection, params};
@@ -927,6 +927,71 @@ fn a_question_gets_the_limits_of_persist_once() {
     let grant = control.grant();
     assert_eq!((grant.persist, grant.cost, grant.requests), (false, Some(500), 40));
     assert!(kept.deadline.is_some() && grant.deadline.is_some() && world.open().unfinished(&saved).is_ok());
+}
+
+/// The questions of a conversation with what has become of them.
+fn questions(world: &World) -> Vec<(String, String)> {
+    let db = world.look();
+    let mut rows =
+        db.prepare("SELECT submission, status || coalesce(' ' || reason, '') FROM run ORDER BY key").unwrap();
+    rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn what_is_taken_back_from_the_queue_never_begins() {
+    let world = World::new(Vec::new());
+    let mut store = world.open();
+    let (saved, run, owned, ..) = world.accept(&mut store, None, "question", false).unwrap();
+    let running = questions(&world)[0].0.clone();
+    let [first, second, third] =
+        ["first", "second", "third"].map(|name| Message { submission: name.into(), text: name.into() });
+    let queued = [&first, &second].map(|message| message.question(false, Limits::standard(false)));
+    store.publish(&owned, &News { questions: &queued, ..News::default() }).unwrap();
+    // One that is new, one that has already begun, one that nobody knows, and one that comes and goes at once.
+    let dropped = ["first".to_owned(), running.clone(), "unknown".into(), "third".into()];
+    let new = [third.question(false, Limits::standard(false))];
+    for questions in [&new[..], &[]] {
+        store.publish(&owned, &News { questions, dropped: &dropped, ..News::default() }).unwrap();
+        assert_eq!(self::questions(&world), [(running.clone(), "active".into()), ("second".into(), "queued".into()),]);
+    }
+    // Nobody has been asked these, so they are no part of what this conversation has used.
+    assert_eq!(store.latest(&saved).unwrap().unwrap().id, run.id);
+    assert_eq!(store.spent(&saved, None).unwrap().runs, 1);
+    // Whoever has lost the conversation takes nothing back.
+    recover(&mut store, &saved).unwrap();
+    let later = ["second".to_owned()];
+    assert!(store.publish(&owned, &News { dropped: &later, ..News::default() }).is_err());
+    assert_eq!(questions(&world).len(), 2);
+    assert_eq!(store_run(&world, &run).id, run.id);
+    // Whoever has it can still do so, even once nobody works on it any more.
+    store.withdraw(&saved, &["second".to_owned(), running.clone()]).unwrap();
+    assert_eq!(questions(&world).iter().map(|(name, _)| name).collect::<Vec<_>>(), [&running]);
+}
+
+#[test]
+fn a_question_that_moves_is_only_in_one_place() {
+    let world = World::new(Vec::new());
+    let mut store = world.open();
+    let (saved, _, owned, ..) = world.accept(&mut store, None, "question", false).unwrap();
+    let held = store.hold(&saved.id).unwrap();
+    let recorder = Recorder::new(Arc::new(Mutex::new(store)), owned, &held, Arc::new(Instant::now), Arc::default());
+    let control = recorder.control(false, &LIMITS, Vec::new());
+    let [first, second] = ["first", "second"].map(|name| Message { submission: name.into(), text: name.into() });
+    recorder.queue(first.clone());
+    recorder.queue(second.clone());
+    recorder.flush().unwrap();
+    assert!(recorder.promote(&control, &first));
+    recorder.flush().unwrap();
+    let added = || {
+        let count = "SELECT count(*) FROM amendment";
+        world.look().query_row(count, [], |row| row.get::<_, i64>(0)).unwrap()
+    };
+    assert_eq!((questions(&world).len(), questions(&world)[1].0.as_str(), added()), (2, "second", 1));
+    // It is too late for this one, so it stays where it was.
+    control.stop();
+    assert!(!recorder.promote(&control, &second));
+    recorder.flush().unwrap();
+    assert_eq!((questions(&world)[1].1.as_str(), added()), ("queued", 1));
 }
 
 /// Both providers report the parts of their input as parts of one sum, so one kind of price fits both.
