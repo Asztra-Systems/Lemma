@@ -287,6 +287,84 @@ fn a_search_that_waits_next_to_a_note_is_no_answer() {
     assert!(results["content"].as_array().unwrap().iter().all(|block| block["type"] == "tool_result"), "{results}");
 }
 
+fn report(index: usize, status: &str) -> Vec<Value> {
+    let input = json!({"status": status, "addressed": []});
+    vec![begin(index, json!({"type": "tool_use", "id": "r1", "name": "report", "input": input})), end(index)]
+}
+
+fn persistent() -> Control {
+    let control = Control::new(true, Limits { cost: None, ..Limits::standard(true) });
+    control.set_web(Web::Live);
+    control
+}
+
+#[test]
+fn a_remark_before_a_search_is_not_the_answer_that_a_report_is_about() {
+    let page = "https://example.org/a";
+    let looked = move || [plainly(0, "Let me look that up."), search(1, "s1", "x"), found(2, "s1", &[page])].concat();
+    let server = answering(move |number| match number {
+        1 => whole([looked(), report(3, "complete")].concat(), "tool_use"),
+        _ => whole(said("It is Theorem 7."), "end_turn"),
+    });
+    let mut conversation = Conversation::default();
+    let (outcome, _) = ask(&mut provider(&server), &mut conversation, &persistent());
+    assert_eq!((outcome.requests, &*outcome.answer), (2, "It is Theorem 7."), "{outcome:?}");
+    // Nothing of it is gone all the same.
+    assert!(server.received()[1].body.contains("Let me look that up."));
+}
+
+#[test]
+fn many_remarks_between_searches_are_no_answer_either() {
+    let page = "https://example.org/a";
+    let steps = move || -> Vec<Value> {
+        let step = |index: usize| {
+            let id = format!("s{index}");
+            let remark = plainly(3 * index, "This page only cites it, so now I look for the paper that it comes from.");
+            [remark, search(3 * index + 1, &id, "x"), found(3 * index + 2, &id, &[page])].concat()
+        };
+        (0..7).flat_map(step).collect()
+    };
+    let server = answering(move |number| match number {
+        1 => whole([steps(), report(21, "complete")].concat(), "tool_use"),
+        _ => whole(said("It is Theorem 7."), "end_turn"),
+    });
+    let (outcome, _) = ask(&mut provider(&server), &mut Conversation::default(), &persistent());
+    assert_eq!((outcome.requests, &*outcome.answer), (2, "It is Theorem 7."), "{outcome:?}");
+}
+
+#[test]
+fn a_whole_answer_stays_one_if_a_last_search_follows_it() {
+    let whole_answer = "It holds for every n. ".repeat(20);
+    let looked =
+        |text: &str| [plainly(0, text), search(1, "s1", "x"), found(2, "s1", &["https://example.org/a"])].concat();
+    let reply = looked(&whole_answer);
+    let server = answering(move |_| whole([reply.clone(), report(3, "complete")].concat(), "tool_use"));
+    let (outcome, _) = ask(&mut provider(&server), &mut Conversation::default(), &persistent());
+    assert_eq!((outcome.reason, outcome.requests, &*outcome.answer), (Reason::Answered, 1, &*whole_answer));
+}
+
+#[test]
+fn an_answer_with_its_citations_and_a_report_need_one_request() {
+    let page = "https://example.org/a";
+    let place = json!({"type": "web_search_result_location", "url": page, "title": "A page", "encrypted_index": "Eo8=",
+        "cited_text": "∀x"});
+    let answer = move || {
+        [search(0, "s1", "x"), found(1, "s1", &[page]), cited(2, "∀x: $x \\le 7$", std::slice::from_ref(&place))]
+            .concat()
+    };
+    for (status, reason) in
+        [("complete", Reason::Answered), ("candidate", Reason::Unverified), ("partial", Reason::Partial)]
+    {
+        let answer = answer.clone();
+        let server = answering(move |_| whole([answer(), report(3, status)].concat(), "tool_use"));
+        let mut conversation = Conversation::default();
+        let (outcome, _) = ask(&mut provider(&server), &mut conversation, &persistent());
+        assert_eq!((outcome.reason, outcome.requests, &*outcome.answer), (reason, 1, "∀x: $x \\le 7$"), "{outcome:?}");
+        let research = Research::of((1..).zip(&conversation.items));
+        assert_eq!(research.cited(0, 99).map(|(_, form)| &*form.url).collect::<Vec<_>>(), [page]);
+    }
+}
+
 fn thought(index: usize, signature: &str) -> Vec<Value> {
     vec![begin(index, json!({"type": "thinking", "thinking": "", "signature": signature})), end(index)]
 }

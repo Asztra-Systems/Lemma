@@ -77,17 +77,29 @@ you are signed out.
 - `live` is what you get unless you choose something else. `cached` uses only pages that OpenAI has kept from before.
   Anthropic has no such choice, so Lemma does not search there with `cached`. `off` offers no search at all.
 - **Whatever is in the conversation can get into a search**, in the model's own words. If something was said while the web
-  was off, Lemma asks you once before that conversation can be used for a search. For a question on the side, `/research`
+  was off, Lemma asks you before that conversation can be used for a search. For a question on the side, `/research`
   begins an empty one.
 - `/web off` counts from the next request on, also in the middle of an answer. It cannot take back a search that has begun.
   It is remembered for new conversations. A version of Lemma from before there was a search forgets it if you change a
   setting there.
 - The provider searches, not Lemma, and only within your request. A ChatGPT plan has no price for that. With a key, OpenAI
   and Anthropic charge $10 for 1,000 searches, and for what these bring as input. Nobody can say beforehand how many
-  there will be, so there is no search in a question with a limit in dollars. To search with Persist and a key, drop that
-  limit with `/limits $off`.
-- With OpenAI, what a page said is there for the model only until its answer ends. Lemma tells the model to write down what
-  matters. For a later question it may have to open the page again.
+  there will be, so there is no search in a question with a limit in dollars. Persist has such a limit with a key. What you
+  say for such a question counts as said while the web was off. To search all the same, drop the limit with
+  `/limits $off`, or with `--max-cost off` for one `lemma run`. The first one also holds for later questions, until
+  `/limits default` or a new amount. The limits for time and requests stay.
+- With OpenAI, what a page said can be gone for the model once its reply has ended. Without Persist, Lemma tells the model
+  to answer in the same reply, and always to write down what it needs later, with the address, the version and the place.
+  A later question can still make it open the page again. Notes of a model are its own words, and nothing here has checked
+  them.
+- With Persist, what a model of OpenAI writes in the reply that reports is usually only a remark, and Lemma never takes a
+  remark for an answer. So Lemma asks it for two replies when it looks something up: one to read, write down and report, and
+  one for the answer. If the limit leaves only one request, Lemma asks for the answer in that one. If the model has not
+  reported by then that the question is settled, what it says is kept as an attempt, see `/attempt`.
+- OpenAI puts a link where an answer cites what the same reply has looked up. For anything older it can send a mark that
+  nobody else can read. Lemma leaves it out and says how many citations have no address.
+- Nobody can see how much of a page or a PDF a model has read, so a long document may have been read only in part. Numbers
+  of theorems and pages differ between versions of a paper. Look them up yourself before you rely on them.
 - If a model or an account has no search, Lemma says so and sends nothing a second time. Ask again to go on without it.
 
 A source below an answer is where the model says that something comes from. It does not show that the source says so, that
@@ -294,9 +306,19 @@ however sure the model is.
 - Set `LEMMA_HOME` to the full path of another folder to keep all of this there. Lemma does not check or change who may
   open that folder, so choose one that is yours alone, on a disk of this computer. Keys stay encrypted anywhere.
   Conversations do not, and on a network drive two computers could damage them.
+- A new version of Lemma can change the form of that file, and then an earlier version cannot read it any more. Before that,
+  Lemma keeps the file as it was, for example as `conversations.v5.db` in the same folder, and says so. If it cannot, it
+  changes nothing. Close every other Lemma before you use a new version for the first time. With a very large file they
+  could be kept waiting for too long.
+- To go back, close every Lemma. Move `conversations.db`, any `conversations.db-wal` and `conversations.db-shm`, and the
+  folder `open` next to them somewhere else. Then copy the kept file to `conversations.db` and use the earlier version.
+  What was said since the update is only in the file that you have moved. A question that was open then is open again, even
+  if it has been answered since, and going on with it asks the model once more. Delete the kept file once you do not need
+  it.
 - `lemma delete` removes a conversation from that file and leaves accounts and keys alone. It is no secure erasure:
-  traces can remain on the disk or in backups. If a conversation has open work, a request without a known end or an
-  account that is not connected, it asks for `--anyway`. What stays on record of a request without a known end is its
+  traces can remain on the disk or in backups. If there is a file from before an update, the conversation can still be in
+  there, and Lemma says where that file is. If a conversation has open work, a request without a known end or an account
+  that is not connected, it asks for `--anyway`. What stays on record of a request without a known end is its
   time and random names for the question and for whoever paid, but nothing that was said.
 - `/logout` ends the session at OpenAI and removes it here, or deletes the saved key. You can also disconnect Lemma in
   ChatGPT's settings. To remove everything, log out and delete that folder.

@@ -384,12 +384,18 @@ impl Research {
         match block["type"].as_str() {
             Some("message") => {
                 for text in list(content) {
-                    list(&text["annotations"]).for_each(|cited| self.cite(number, *part, cited));
+                    let words = text["text"].as_str().unwrap_or_default();
+                    let (seen, marks) = Marks::without(words);
+                    // The provider has replaced all that it could.
+                    self.unlisted.extend(std::iter::repeat_n(number, marks));
+                    // A place in there is another one if somebody sees less of it.
+                    let has_place = seen == words;
+                    list(&text["annotations"]).for_each(|cited| self.cite(number, *part, cited, has_place));
                     *part += 1;
                 }
             }
             Some("text") => {
-                list(&block["citations"]).for_each(|cited| self.cite(number, *part, cited));
+                list(&block["citations"]).for_each(|cited| self.cite(number, *part, cited, true));
                 *part += 1;
             }
             _ => {}
@@ -419,7 +425,7 @@ impl Research {
     }
 
     /// Takes in where a text says that something comes from.
-    fn cite(&mut self, item: u64, part: u32, cited: &Value) {
+    fn cite(&mut self, item: u64, part: u32, cited: &Value, has_place: bool) {
         let place = |name: &str| cited[name].as_u64();
         let document = || {
             let index = place("document_index").filter(|_| !self.is_part)?;
@@ -428,7 +434,7 @@ impl Research {
             is_it.then(|| (url.clone(), title.clone()))
         };
         let named = cited["url"].as_str().map(|url| (url.to_owned(), cited["title"].as_str().map(str::to_owned)));
-        let range = place("start_index").zip(place("end_index")).filter(|(start, end)| start <= end);
+        let range = place("start_index").zip(place("end_index")).filter(|(start, end)| has_place && start <= end);
         // The page after the last one is where it says that this ends.
         let pages = place("start_page_number").zip(place("end_page_number"));
         let pages = pages.filter(|(start, end)| (1..*end).contains(start)).map(|(start, end)| (start, end - 1));
@@ -498,9 +504,57 @@ impl Research {
 /// What the signs of a page that was read begin with.
 const READ: &str = "read ";
 
+/// Leaves out the marks with which a model of OpenAI names what it cites. The provider puts a link in their place if it can.
+/// It cannot if an earlier reply has looked that up, and then nobody else knows what they stand for. Text can come in pieces.
+#[derive(Default)]
+pub struct Marks {
+    /// What there is of a mark that has begun. If it does not go on like one, it is text.
+    held: Option<String>,
+    pub count: usize,
+}
+
+impl Marks {
+    /// No mark is longer than this, in bytes.
+    const LONGEST: usize = 1_000;
+
+    pub fn push(&mut self, text: &str, out: &mut String) {
+        for character in text.chars() {
+            match (&mut self.held, character) {
+                // The name of what kind of mark it is ends with a separator.
+                (Some(held), '\u{e201}') if held.contains('\u{e202}') => {
+                    (self.held, self.count) = (None, self.count + 1)
+                }
+                (Some(held), '!'..='~' | '\u{e202}') if held.len() < Self::LONGEST => held.push(character),
+                (_, '\u{e200}') => {
+                    self.release(out);
+                    self.held = Some(String::new());
+                }
+                (_, '\u{e201}' | '\u{e202}') => self.release(out),
+                (_, _) => {
+                    self.release(out);
+                    out.push(character);
+                }
+            }
+        }
+    }
+
+    /// The same for a text that is there as a whole, with the number of marks in it.
+    pub fn without(text: &str) -> (String, usize) {
+        let (mut marks, mut out) = (Self::default(), String::with_capacity(text.len()));
+        marks.push(text, &mut out);
+        (out, marks.count)
+    }
+
+    fn release(&mut self, out: &mut String) {
+        out.extend(self.held.take().unwrap_or_default().chars().filter(|character| *character != '\u{e202}'));
+    }
+}
+
 /// Whether it can be worth it to look into this at all. Nearly everything in a history is something else.
 fn is_about(block: &str) -> bool {
-    ["\"web_", "\"url_citation\"", "\"server_tool_use\"", "\"document_index\""].iter().any(|mark| block.contains(mark))
+    ["\"web_", "\"url_citation\"", "\"server_tool_use\"", "\"document_index\"", "\u{e200}", r"\ue200"]
+        .iter()
+        .any(|mark| block.contains(mark))
 }
 
 fn is_text(block: &str) -> bool {
@@ -908,6 +962,33 @@ mod tests {
         // Only what the later one cites stands below it, and what cannot be shown is not kept quiet about.
         let since: Vec<_> = research.cited(1, 2).map(|(_, form)| &*form.url).collect();
         assert_eq!((since, &research.unlisted[..]), (vec![pdf], &[2, 2][..]));
+    }
+
+    /// Such a text cites something, and nobody can say what.
+    #[test]
+    fn a_mark_without_an_address_is_counted_and_not_kept_quiet_about() {
+        let text = |annotations: Value| {
+            json!({"type": "message", "content": [{"type": "output_text", "annotations": annotations,
+                "text": "It holds. \u{e200}cite\u{e202}turn8view0\u{e201} So does this. \u{e200}cite\u{e202}turn6view0\u{e201}"}]})
+        };
+        let page = "https://a.example/";
+        let named = json!([{"type": "url_citation", "url": page, "title": "A", "start_index": 40, "end_index": 50}]);
+        let plain = Item::Model(raw(&[text(json!([]))]));
+        let escaped = text(json!([])).to_string().replace('\u{e200}', &format!("{}ue200", '\\'));
+        let escaped = Item::Model(vec![RawValue::from_string(escaped).unwrap()]);
+        let research = Research::of((1..).zip(&[plain, escaped, Item::Model(raw(&[text(named)]))]));
+        assert_eq!(research.unlisted, [1, 1, 2, 2, 3, 3]);
+        // Where a text without the marks has the place, nobody knows. The address still counts.
+        let expected = Citation { item: 3, part: 0, url: page.into(), start: None, end: None, pages: None };
+        assert_eq!(research.sources[0].citations, [expected]);
+        // What only looks like one is text, without the characters that nobody can see.
+        for (text, seen) in [
+            ("\u{e200}cite\u{e202}turn 8\u{e201}.", "citeturn 8."),
+            ("a \u{e200}b\u{e201} c", "a b c"),
+            ("\u{e200}\u{e200}cite\u{e202}turn8view0\u{e201}\u{e202}.", "."),
+        ] {
+            assert_eq!(Marks::without(text).0, seen);
+        }
     }
 
     #[test]

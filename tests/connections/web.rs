@@ -1,6 +1,7 @@
 //! What somebody asks a model to look up in public, from the command to the request and back. Everything that a search
 //! finds here is invented, and so are the addresses.
 
+use super::dialogs::{Desk, holds};
 use super::*;
 
 pub const TESTS: &[(&str, fn())] = tests![
@@ -11,6 +12,10 @@ pub const TESTS: &[(&str, fn())] = tests![
     a_model_without_a_search_says_so_once_and_nothing_is_sent_again,
     an_answer_that_breaks_off_after_a_search_is_not_asked_for_again,
     a_search_that_nobody_can_limit_or_do_is_refused_before_anything_is_sent,
+    an_answer_and_a_report_on_what_was_read_need_one_request_and_nothing_else_is_taken_for_one,
+    what_was_written_down_about_a_page_is_there_in_the_next_window,
+    an_answer_from_notes_shows_no_mark_that_leads_nowhere,
+    the_last_request_of_a_search_brings_words_and_not_only_a_report,
     a_host_that_has_not_asked_for_it_never_gets_a_search,
     a_host_says_for_every_question_whether_it_may_search,
     a_host_reads_what_was_found_without_a_key,
@@ -239,7 +244,191 @@ fn a_search_that_nobody_can_limit_or_do_is_refused_before_anything_is_sent() {
     // Persist has a limit in dollars unless somebody has dropped it, and a plan never has one.
     let done = finish(&mut world.lemma(&["run", "--auth", "api-key", "--web", "live", "--persist", "hello"]), b"");
     assert_eq!(done.code(), 2, "{}", done.stderr);
+    assert!(done.stderr.contains("--max-cost off for lemma run"), "{}", done.stderr);
     assert_eq!(world.questions().len(), 0);
+    // That is how. Every other limit stays, and it is for this run only.
+    let mut arguments = vec!["run", "--auth", "api-key", "--web", "live", "--persist", "--max-cost", "off"];
+    arguments.extend(["--max-requests", "1", "where is this shown?"]);
+    let done = finish(&mut world.lemma(&arguments), b"");
+    assert!(done.stdout.contains("It is shown in §3."), "{}", done.stderr);
+    let [request] = &world.questions()[..] else { panic!("one request") };
+    let tools = request.json()["tools"].as_array().unwrap().clone();
+    assert!(tools.iter().any(|tool| tool["type"] == "web_search"), "{tools:?}");
+    let arguments = ["run", "--auth", "api-key", "--web", "live", "--persist", "hello"];
+    assert_eq!(finish(&mut world.lemma(&arguments), b"").code(), 2);
+}
+
+fn own_call(id: &str, name: &str, arguments: Value) -> Value {
+    json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": name, "status": "completed",
+        "arguments": arguments.to_string()})
+}
+
+const PROPOSITION: &str = "It is Proposition 4.3: $\\sum_{h \\le x} 1 \\ge m$.";
+
+/// Looks something up and then says it in every way that a model can choose. The first two are how it once got lost.
+fn reporter(request: &Received, reply: &mut Reply) {
+    if request.path != "/v1/responses" {
+        return model(request, reply);
+    }
+    let body = request.json();
+    let input = body["input"].as_array().unwrap();
+    let results: Vec<_> = input.iter().filter(|item| item["type"] == "function_call_output").collect();
+    let asked = input.iter().rfind(|item| item["role"] == "user").unwrap()["content"].as_str().unwrap();
+    let report = |status: &str| own_call("r1", "report", json!({"status": status, "addressed": []}));
+    let looked = [search("ws_1", &["marmalade"], &[PAPER, INDEX]), open("ws_2", PAPER)];
+    let answer = cites(PROPOSITION, &[(PAPER, "On marmalade")]);
+    let mut remark = answer.clone();
+    remark["phase"] = "commentary".into();
+    let rest = match (asked, results.len()) {
+        ("report alone", 0) => vec![report("complete")],
+        ("a remark", 0) => vec![remark, report("complete")],
+        ("notes", 0) => {
+            vec![own_call("n1", "note", json!({"text": "arXiv:2601.01234v2, Proposition 4.3, for x > 7. Read there."}))]
+        }
+        ("report alone" | "a remark", _) => return play(reply, &[open("ws_3", PAPER), answer]),
+        ("report first", _) => vec![report("complete"), answer],
+        ("partial", _) => vec![answer, report("partial")],
+        // It has only its notes, so the provider cannot turn this into a link.
+        ("from notes", 0) => {
+            vec![own_call("n1", "note", json!({"text": format!("Proposition 4.3, {PAPER}")})), report("complete")]
+        }
+        ("from notes", _) | ("only a draft", _) => {
+            let mark = "\u{e200}cite\u{e202}turn8view0\u{e202}turn6view0\u{e201}";
+            return play(reply, &[cites(&format!("{PROPOSITION}{mark}\nSee {PAPER}."), &[])]);
+        }
+        ("a tight limit", 0) => vec![own_call("n1", "note", json!({"text": format!("Proposition 4.3, {PAPER}")}))],
+        ("a tight limit", 1) if !request.body.contains("this is the last request") => {
+            return play(reply, &[own_call("n2", "note", json!({"text": "The same."})), report("complete")]);
+        }
+        ("a tight limit", _) => return play(reply, &[cites(&format!("{PROPOSITION} See {PAPER}."), &[])]),
+        ("notes", _) => vec![answer, own_call("r2", "report", json!({"status": "complete", "addressed": []}))],
+        _ => vec![answer, report("complete")],
+    };
+    play(reply, &[&looked[..], &rest].concat());
+}
+
+fn an_answer_and_a_report_on_what_was_read_need_one_request_and_nothing_else_is_taken_for_one() {
+    let auths = if cfg!(feature = "chatgpt") { &["chatgpt", "api-key"][..] } else { &["api-key"] };
+    for auth in auths {
+        for (prompt, requests, code) in
+            [("report alone", 2, 0), ("a remark", 2, 0), ("at once", 1, 0), ("report first", 1, 0), ("partial", 1, 1)]
+        {
+            let world = World::new(reporter);
+            let mut arguments = vec!["run", "--auth", auth, "--web", "live", "--persist", prompt];
+            if *auth == "api-key" {
+                arguments.extend(["--max-cost", "off"]);
+            }
+            let done = finish(&mut world.lemma(&arguments), b"");
+            let sent = world.questions();
+            assert_eq!((sent.len(), done.code()), (requests, code), "{prompt}: {}", done.stderr);
+            assert_eq!(done.stdout.matches("Proposition 4.3").count(), 1, "{prompt}: {}", done.stdout);
+            assert!(done.stdout.contains(PROPOSITION), "{}", done.stdout);
+            assert!(done.stderr.contains(PAPER), "{prompt}: {}", done.stderr);
+            // It is told how to end before it has read anything, and after what it is told otherwise.
+            let body = &sent[0].body;
+            let order = body.find("call note and report in one reply").unwrap();
+            assert!(!body.contains("answer and report in one reply"));
+            assert!(body.find("Persist is on for the next message").unwrap() < order);
+            if requests == 2 {
+                let second = sent[1].json();
+                let input = second["input"].as_array().unwrap();
+                let result = input.iter().find(|item| item["type"] == "function_call_output").unwrap();
+                let output = result["output"].as_str().unwrap();
+                assert!(output.contains(&format!("Opened: {PAPER}")), "{output}");
+                let looked = input.iter().filter(|item| item["type"] == "web_search_call").count();
+                assert_eq!((looked, sent[1].body.matches("call note and report in one reply").count()), (2, 1));
+            }
+        }
+    }
+}
+
+fn an_answer_from_notes_shows_no_mark_that_leads_nowhere() {
+    let world = World::searching(reporter);
+    let mut arguments = vec!["run", "--auth", "api-key", "--max-cost", "off", "--web", "live", "--persist"];
+    arguments.push("from notes");
+    let done = finish(&mut world.lemma(&arguments), b"");
+    assert_eq!((world.questions().len(), done.code()), (2, 0), "{}", done.stderr);
+    assert_eq!(done.stdout, format!("{PROPOSITION}\nSee {PAPER}.\n"));
+    assert!(done.stderr.contains("1 citation has no address that can be shown."), "{}", done.stderr);
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    desk.enter("/persist");
+    desk.enter("/limits 5 $off");
+    let answer = desk.enter("from notes");
+    holds(&answer, &["It is Proposition 4.3", "1 citation has no address that can be shown."]);
+    assert!(!answer.contains("turn8view0"), "{answer}");
+    desk.leave();
+    // Nor does work that is read again later, when there was no request left to report it.
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    desk.enter("/persist");
+    desk.enter("/limits 1 $off");
+    holds(&desk.enter("only a draft"), &["Request limit reached."]);
+    let draft = desk.enter("/attempt");
+    holds(&draft, &["It is Proposition 4.3"]);
+    assert!(!draft.contains("turn8view0"), "{draft}");
+    desk.leave();
+}
+
+/// A limit that is used up by reading and reporting would leave nothing that a person could use.
+fn the_last_request_of_a_search_brings_words_and_not_only_a_report() {
+    let world = World::searching(reporter);
+    let run = |requests: &str| {
+        let mut arguments = vec!["run", "--auth", "api-key", "--max-cost", "off", "--web", "live", "--persist"];
+        arguments.extend(["--max-requests", requests, "a tight limit"]);
+        finish(&mut world.lemma(&arguments), b"")
+    };
+    let done = run("2");
+    // Nobody has said that the question is settled, so this is no answer. But it is there.
+    assert_eq!((world.questions().len(), done.code()), (2, 1), "{}", done.stderr);
+    assert!(done.stdout.contains(PROPOSITION), "{} {}", done.stdout, done.stderr);
+    assert!(done.stderr.contains("it is not an answer yet"), "{}", done.stderr);
+    let told = |at: usize| world.questions()[at].body.matches("this is the last request").count();
+    assert_eq!((told(0), told(1)), (0, 1));
+    // With one more, the model reports as usual and then answers.
+    let done = run("3");
+    assert_eq!((world.questions().len(), done.code()), (5, 0), "{}", done.stderr);
+    assert!(done.stdout.contains(PROPOSITION), "{}", done.stdout);
+    assert_eq!((told(2), told(3), told(4)), (0, 0, 1));
+    // Whoever gets more hears again how to go on with more.
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    desk.enter("/persist");
+    desk.enter("/limits 2 $off");
+    holds(&desk.enter("a tight limit"), &["Request limit reached."]);
+    desk.enter("/resume 5");
+    let body = &world.questions()[7].body;
+    let last = |words: &str| body.rfind(words).unwrap();
+    assert!(last("this is the last request") < last("call note in every reply"), "{body}");
+    desk.leave();
+}
+
+fn what_was_written_down_about_a_page_is_there_in_the_next_window() {
+    let world = World::searching(reporter);
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    desk.enter("/persist");
+    desk.enter("/limits 1 $off");
+    holds(&desk.enter("notes"), &["Request limit reached."]);
+    let sources = desk.enter("/sources");
+    holds(&sources, &[PAPER, "found, not opened"]);
+    let status = desk.enter("/status");
+    let id = status.split("Conversation ").nth(1).unwrap().split('.').next().unwrap().to_owned();
+    desk.leave();
+    let mut desk = Desk::with(&world, &["resume", &id], &[]);
+    desk.ready();
+    holds(&desk.enter("/sources"), &[PAPER, "found, not opened"]);
+    assert_eq!(world.questions().len(), 1);
+    holds(&desk.enter("/resume 1"), &["It is Proposition 4.3"]);
+    desk.leave();
+    let sent = world.questions();
+    assert_eq!(sent.len(), 2);
+    for part in ["Proposition 4.3, for x > 7. Read there.", PAPER, "\"content\":\"notes\""] {
+        assert!(sent[1].body.contains(part), "{part}: {}", sent[1].body);
+    }
+    // It is one question, so both requests count for it.
+    let mut lemma = world.lemma(&["history", &id]);
+    assert!(finish(&mut lemma, b"").stdout.contains("Proposition 4.3"));
 }
 
 const HELLO: &str =
@@ -574,6 +763,14 @@ pub mod windows {
         turning_it_off_counts_for_the_other_conversation_as_well,
         a_model_without_a_search_is_asked_for_one_once,
         a_limit_in_dollars_comes_before_a_search,
+        what_is_said_while_a_limit_keeps_the_web_away_needs_a_yes_as_well,
+        what_is_added_once_persist_has_taken_the_web_away_stays_private,
+        what_is_added_stays_private_if_the_window_closes_before_the_answer_ends,
+        a_question_that_waits_gets_a_limit_and_loses_the_web,
+        a_limit_asks_nothing_about_what_was_said_before_it,
+        nobody_is_told_that_the_web_is_off_if_that_cannot_be_saved,
+        whoever_reads_that_the_web_is_off_adds_something_private,
+        what_was_private_stays_so_through_back_a_restart_and_an_older_file,
         an_addition_from_before_is_not_used_without_a_yes,
     ];
 
@@ -832,7 +1029,9 @@ pub mod windows {
         window.shows("You said turned down.");
         window.send("/web live");
         window.shows("This model or account has no web search that Lemma can use.");
-        window.send("/research something");
+        // The text comes back to where it was written.
+        window.write("/research something");
+        window.terminal.press(&support::window::enter());
         window.shows("This was not sent.");
         assert_eq!(asked(&world).iter().map(|(_, search)| *search).collect::<Vec<_>>(), [Some(true), None]);
         window.interrupt();
@@ -863,6 +1062,238 @@ pub mod windows {
         assert_eq!(settings::load(&world.home()).web.as_deref(), Some("cached"));
         dialogs::holds(&desk.enter("/web everything"), &["Type /web live, /web cached or /web off."]);
         desk.leave();
+    }
+
+    /// Whether a request that could search has had these words in it, wherever they stand.
+    fn has_leaked(world: &World, words: &str) -> bool {
+        world.questions().iter().any(|request| offered(&request.json()).is_some() && request.body.contains(words))
+    }
+
+    fn what_is_said_while_a_limit_keeps_the_web_away_needs_a_yes_as_well() {
+        for turns_on in [false, true] {
+            let world = World::searching(searcher);
+            world.choose("api_key", |_| {});
+            let mut desk = Desk::at(&world);
+            desk.ready();
+            let on = desk.enter("/persist");
+            assert!(on.contains("Web off for it."), "{on}");
+            dialogs::holds(&desk.enter("MARKER unpublished"), &["You said MARKER unpublished."]);
+            if turns_on {
+                dialogs::holds(
+                    &desk.enter("/web live"),
+                    &["Can what was said in this conversation be used for a search?"],
+                );
+                desk.enter("");
+            }
+            desk.enter("where is this shown?");
+            assert_eq!(asked(&world).last().unwrap().1, None);
+            assert!(!has_leaked(&world, "MARKER"));
+            // A question of its own can still look around, and takes nothing along.
+            desk.enter("/research where is this shown?");
+            assert_eq!(asked(&world).last().unwrap(), &(vec!["where is this shown?".into()], Some(true)));
+            assert!(!has_leaked(&world, "MARKER"));
+            desk.leave();
+        }
+    }
+
+    /// Somebody pays with a key, and "hold" gets its answer once the gate opens.
+    fn holding() -> (World, Arc<Gate>) {
+        let gate = Gate::new();
+        let waiting = gate.clone();
+        let world = World::searching(move |request, reply| {
+            if request.path == "/v1/responses" && said(request).last().is_some_and(|text| text == "hold") {
+                waiting.hold();
+            }
+            searcher(request, reply);
+        });
+        world.choose("api_key", |_| {});
+        (world, gate)
+    }
+
+    fn what_is_added_once_persist_has_taken_the_web_away_stays_private() {
+        let (world, gate) = holding();
+        let mut window = at(&world);
+        window.send("hold");
+        gate.reached(1);
+        window.send("/persist");
+        window.shows("Web off for it.");
+        window.send("/now MARKER unpublished");
+        window.shows("Added to this question.");
+        gate.open();
+        window.shows("You said MARKER unpublished.");
+        window.until("the end", |window| window.place().is_some() && window.below().contains("Web off"));
+        let before = world.questions().len();
+        window.send("where is this shown?");
+        window.until("the next question", |_| world.questions().len() > before);
+        window.leave();
+        assert_eq!(asked(&world)[before].1, None);
+        assert!(!has_leaked(&world, "MARKER"));
+    }
+
+    fn what_is_added_stays_private_if_the_window_closes_before_the_answer_ends() {
+        for (command, shown) in [("/persist", "Web off for it."), ("/web off", "Web off.")] {
+            let (world, gate) = holding();
+            let mut window = at(&world);
+            window.send("hold");
+            gate.reached(1);
+            window.send(command);
+            window.shows(shown);
+            window.send("/now MARKER unpublished");
+            window.shows("Added to this question.");
+            window.terminal.close();
+            drop(window);
+            gate.open();
+            let db = rusqlite::Connection::open(world.home().join("cli/conversations.db")).unwrap();
+            let id: String = db.query_row("SELECT id FROM conversation", [], |row| row.get(0)).unwrap();
+            // Somebody has it on in another window.
+            settings::update(&world.home(), |all| all.web = Some("live".into())).unwrap();
+            let mut window = window_of(&world, &["resume", &id], SIZE);
+            window.until("the state", |window| window.place().is_some() && window.below().contains("Web off"));
+            let before = world.questions().len();
+            window.send("where is this shown?");
+            window.until("the next question", |_| world.questions().len() > before);
+            window.leave();
+            assert_eq!(asked(&world)[before].1, None, "{command}");
+            assert!(!has_leaked(&world, "MARKER"), "{command}");
+        }
+    }
+
+    fn a_question_that_waits_gets_a_limit_and_loses_the_web() {
+        let (world, gate) = holding();
+        let mut window = at(&world);
+        window.send("/limits $off");
+        window.shows("Persist may use up to");
+        window.send("/persist");
+        window.shows("Persist on for your next question");
+        window.send("hold");
+        gate.reached(1);
+        window.send("/pause");
+        window.shows("Pausing.");
+        gate.open();
+        window.until("the pause", |window| window.place().is_some() && !window.below().contains("Esc"));
+        window.send("/limits default");
+        window.shows("$");
+        window.send("/persist");
+        window.shows("Persist on for the question that is paused");
+        window.shows("Nobody can say what a search costs at most");
+        // Nothing has been sent since, so only what is saved can say that this is private.
+        window.send("/now MARKER unpublished");
+        window.shows("Added to this question.");
+        window.send("/stop");
+        window.until("the state", |window| window.place().is_some() && window.below().contains("Web off"));
+        let before = world.questions().len();
+        window.send("where is this shown?");
+        window.until("the next question", |_| world.questions().len() > before);
+        window.leave();
+        assert_eq!(asked(&world)[before].1, None);
+        assert!(!has_leaked(&world, "MARKER"));
+    }
+
+    fn whoever_reads_that_the_web_is_off_adds_something_private() {
+        let (world, gate) = holding();
+        let mut window = at(&world);
+        window.send("/limits $off 1");
+        window.shows("Persist may use up to");
+        window.send("/persist");
+        window.shows("Persist on for your next question");
+        window.send("hold");
+        gate.reached(1);
+        gate.open();
+        window.shows("/resume");
+        window.until("the pause", |window| window.place().is_some() && !window.below().contains("Esc"));
+        window.send("/persist");
+        window.shows("question gets it instead.");
+        window.send("/limits default");
+        window.until("the state", |window| window.below().contains("Web off"));
+        window.send("/now MARKER unpublished");
+        window.shows("Added to this question.");
+        let before = world.questions().len();
+        window.send("/resume 4");
+        window.until("the next request", |_| world.questions().len() > before);
+        window.until("the end", |window| window.place().is_some() && !window.below().contains("Esc"));
+        window.leave();
+        assert!(!has_leaked(&world, "MARKER"));
+    }
+
+    fn nobody_is_told_that_the_web_is_off_if_that_cannot_be_saved() {
+        let (world, gate) = holding();
+        let mut window = at(&world);
+        window.send("hold");
+        gate.reached(1);
+        let db = rusqlite::Connection::open(world.home().join("cli/conversations.db")).unwrap();
+        let refuses =
+            "CREATE TRIGGER refuses BEFORE UPDATE OF sealed ON conversation BEGIN SELECT RAISE(ABORT, 'no'); END";
+        db.execute_batch(refuses).unwrap();
+        window.send("/web off");
+        window.shows("Lemma cannot save conversations in its folder.");
+        assert!(!window.terminal.text().contains("Web off. The request"), "{}", window.terminal.text());
+        db.execute_batch("DROP TRIGGER refuses").unwrap();
+        gate.open();
+        window.shows("It is shown in §3.");
+        window.leave();
+    }
+
+    fn a_limit_asks_nothing_about_what_was_said_before_it() {
+        let world = World::searching(searcher);
+        world.choose("api_key", |_| {});
+        let mut desk = Desk::at(&world);
+        desk.ready();
+        desk.enter("where is this shown?");
+        desk.enter("/persist");
+        let live = desk.enter("/web live");
+        assert!(!live.contains("Can what was said") && live.contains("Web off for the next question."), "{live}");
+        assert!(desk.enter("/persist off").contains("Web live"));
+        desk.enter("and since when?");
+        assert_eq!(asked(&world).last().unwrap().1, Some(true));
+        desk.leave();
+    }
+
+    fn what_was_private_stays_so_through_back_a_restart_and_an_older_file() {
+        let world = World::searching(searcher);
+        let mut window = at(&world);
+        window.send("/web off");
+        window.shows("Nothing from here on gets into a search.");
+        window.send("MARKER unpublished");
+        window.shows("You said MARKER unpublished.");
+        let id = id_of(&mut window);
+        window.send("/research where is this shown?");
+        window.shows("It is shown in §3.");
+        window.send("/web live");
+        window.until("the web", |window| window.place().is_some() && window.below().contains("Web live"));
+        window.send("/back");
+        window.shows("Back in the conversation from before.");
+        window.until("the state", |window| window.below().contains("Web off"));
+        window.send("still private");
+        window.shows("You said still private.");
+        window.leave();
+        // The file as an earlier version has left it does not say what was private, so all of it is.
+        let steps =
+            "DROP TRIGGER unsearched; ALTER TABLE dispatch DROP COLUMN web; ALTER TABLE dispatch DROP COLUMN looked;
+            ALTER TABLE conversation DROP COLUMN sealed; PRAGMA user_version = 5";
+        let folder = world.home().join("cli");
+        for way in ["again", "older", "restored"] {
+            match way {
+                "older" => {
+                    let db = rusqlite::Connection::open(folder.join("conversations.db")).unwrap();
+                    db.execute_batch(steps).unwrap();
+                }
+                "restored" => {
+                    for name in ["conversations.db-wal", "conversations.db-shm"] {
+                        let _ = fs::remove_file(folder.join(name));
+                    }
+                    fs::copy(folder.join("conversations.v5.db"), folder.join("conversations.db")).unwrap();
+                }
+                _ => {}
+            }
+            let mut window = window_of(&world, &["resume", &id], SIZE);
+            window.until("the state", |window| window.place().is_some() && window.below().contains("Web off"));
+            window.send(way);
+            window.shows(&format!("You said {way}."));
+            window.leave();
+            assert_eq!(asked(&world).last().unwrap().1, None, "{way}");
+        }
+        assert!(!has_leaked(&world, "MARKER"));
+        assert!(asked(&world).iter().any(|(_, search)| *search == Some(true)));
     }
 
     fn an_addition_from_before_is_not_used_without_a_yes() {

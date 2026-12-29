@@ -28,6 +28,7 @@ pub const TESTS: &[(&str, fn())] = tests![
     a_window_without_its_key_leaves_the_conversation_alone,
     what_cannot_be_kept_is_not_confirmed,
     a_conversation_is_deleted_and_nothing_else,
+    whoever_updates_hears_where_everything_is_kept_as_it_was,
     without_a_place_to_save_nothing_is_sent,
     the_store_has_no_secrets,
 ];
@@ -723,6 +724,38 @@ fn a_conversation_is_deleted_and_nothing_else() {
     assert_eq!((output, code), (format!("Deleted {gone}. No account or key was touched.\n"), 0));
     assert_eq!((ids(&world), secrets()), (vec![kept], before));
     assert_eq!(shell(&world, &["delete", &gone]).1, 1);
+}
+
+fn whoever_updates_hears_where_everything_is_kept_as_it_was() {
+    let world = World::new(model);
+    let mut desk = Desk::at(&world);
+    desk.ready();
+    desk.enter("hello");
+    desk.leave();
+    let [id] = ids(&world).try_into().unwrap();
+    // What version 5 of the file had.
+    let go_back = || {
+        let steps =
+            "DROP TRIGGER unsearched; ALTER TABLE dispatch DROP COLUMN web; ALTER TABLE dispatch DROP COLUMN looked;
+            ALTER TABLE conversation DROP COLUMN sealed; PRAGMA user_version = 5";
+        database(&world).execute_batch(steps).unwrap();
+    };
+    let said = "How they were before is kept in";
+    go_back();
+    let mut desk = resume(&world, &id);
+    let screen = desk.ready();
+    desk.leave();
+    assert!(screen.contains("conversations.v5.db"), "{screen}");
+    let (list, code) = shell(&world, &["history"]);
+    assert!(code == 0 && !list.contains(said), "{list}");
+    go_back();
+    let (list, _) = shell(&world, &["history"]);
+    assert!(list.contains(said) && list.contains("conversations.v5-2.db") && list.contains(&id), "{list}");
+    // Whoever deletes something hears where it still is, and only that.
+    let (output, code) = shell(&world, &["delete", &id]);
+    let copies: Vec<_> = output.lines().filter(|line| line.starts_with("It can still be in this copy")).collect();
+    assert!(code == 0 && copies.len() == 2 && copies[0].ends_with("conversations.v5-2.db"), "{output}");
+    assert!(database(&world).query_row("SELECT count(*) = 0 FROM conversation", [], |row| row.get(0)).unwrap_or(false));
 }
 
 fn without_a_place_to_save_nothing_is_sent() {

@@ -58,8 +58,13 @@ impl Chat {
             return Ok(store.clone());
         }
         let scope = history::scope(self.services.is_none());
-        let store = Arc::new(Mutex::new(Store::open(&self.home, scope, store::wall()).map_err(refused)?.recovering()));
+        let store = Store::open(&self.home, scope, store::wall()).map_err(refused)?.recovering();
+        let kept = store.kept().map(screen::kept);
+        let store = Arc::new(Mutex::new(store));
         self.store = Some(store.clone());
+        if let Some(kept) = kept {
+            self.note(&kept);
+        }
         Ok(store)
     }
 
@@ -289,7 +294,8 @@ impl Chat {
         let amended = self.paused().and_then(|run| {
             let Some(run) = run else { return Ok(false) };
             let store = self.store()?;
-            if !self.next_reach().0.is_on() {
+            // The line about the state is about the next question, and whoever reads "Web off" there relies on it.
+            if !(self.reach_of(&run).0.is_on() && self.next_reach().0.is_on()) {
                 // Whoever turns the web on later has not said that this can be used for it.
                 self.seal(true).map_err(refused)?;
             }
@@ -339,10 +345,12 @@ impl Chat {
             Err(_) if on && self.check().is_err() => return false,
             Ok(true) if on => {
                 // What it has got before can be less than what the next question would get.
-                let limits = self.paused().ok().flatten().map(|run| screen::either(&screen::limits(&run.limits)));
+                let run = self.paused().ok().flatten();
+                let limits = run.as_ref().map(|run| screen::either(&screen::limits(&run.limits)));
                 let limits = limits.map(|limits| format!(", for up to {limits} in all")).unwrap_or_default();
+                let web = run.map(|run| self.why_no_web_for(&run)).unwrap_or_default();
                 let next = if self.mode == Mode::Persist { " A new question gets it instead." } else { "" };
-                self.note(&format!("Persist on for the question that is paused{limits}.{next}"));
+                self.note(&format!("Persist on for the question that is paused{limits}.{web}{next}"));
             }
             Ok(true) => self.note("Persist off for the question that is paused."),
             Err(failure) => self.explain(&failure, Place::Conversation),

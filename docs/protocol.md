@@ -395,7 +395,8 @@ the provider had then is not known. Each of these is a thing of its own, and non
   the piece of text within the response, from 0, `start` and `end` count within that piece as the provider has counted
   them, and `pages` has the first and the last page of a document. The `text` events
   of a run do not say where a piece begins. So a host lists the links with an answer and does not guess their place in it. `unlisted` says how often a text cites something
-  without an address that a person could be sent to.
+  without an address that a person could be sent to. That includes marks of OpenAI that only its model can read. They are not
+  in the `text` events, and `start` and `end` are `null` for a piece of text that had any.
 - `examined` would say that somebody has looked whether a theorem applies, and `verified` that somebody has checked it.
   Lemma knows neither, so both are always `null`. If a model says so in its answer, that is what the model says.
 
@@ -827,7 +828,7 @@ has its own `dollars`.
 | `storage_unavailable` | The protected storage of this computer cannot be read right now |
 | `persist_unsupported` | This model cannot work with `persist` |
 | `api_key_required`, `auth_not_allowed` | There is no key for this profile and provider, or the host may not use this way to pay |
-| `history_newer`, `history_damaged`, `history_unavailable`, `history_full` | The file is from a newer version, damaged, out of reach, or the disk is full. Lemma leaves it as it is |
+| `history_newer`, `history_damaged`, `history_unavailable`, `history_full` | The file is from a newer version, damaged, out of reach, or the disk is full. Lemma leaves it as it is. The last two also come if it is from an earlier version and there is no room for a copy of it, see [below](#where-it-is) |
 | `context_full` | What cannot be left out is too long for the model. The run is paused, and nothing is lost |
 | `cost_unsupported`, `prices_outdated` | No limit in dollars is possible for this model or with this old version |
 | `connection_silent` | Nothing at all came for ten minutes, or nothing could be sent for one or two, so Lemma gave up. A model that thinks does not count as silent as long as its provider sends something |
@@ -852,9 +853,12 @@ Conversations are in `host-NAME\conversations.db` below `%LOCALAPPDATA%\Lemma`, 
 that to the full path of another folder. The file and those that SQLite keeps next to it are not encrypted, and Lemma
 does not check who may open the folder. They also contain every passage of a document that a model has read or changed.
 It should belong to the user alone and be on a disk of this computer. Only one version of Lemma works with a profile at
-a time: an update ends the old process before it starts the new one. A host that deletes these files also deletes what
-Lemma knows about earlier commands and requests without a known end. If it then sends one of those commands again, that
-is a new request.
+a time: an update ends the old process before it starts the new one. If a new version changes the form of the file, it
+keeps the file as it was next to it, as `conversations.v5.db` or `conversations.v5-2.db` with the number of the earlier
+form. It does not report that, and the answer to `hello` can take some seconds then if the file is very large. Whoever
+wants to delete conversations for good has to delete these copies as well. A host that deletes the file itself also
+deletes what Lemma knows about earlier commands and requests without a known end. If it then sends one of those commands
+again, that is a new request.
 
 ## What a host has to do
 

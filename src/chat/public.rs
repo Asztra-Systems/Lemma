@@ -9,7 +9,7 @@ use crate::history::ago;
 use crate::record::Message;
 use crate::screen::{self, Place};
 use crate::settings;
-use crate::store::{Refusal, Status};
+use crate::store::{Refusal, Run, Status};
 use crate::turn::Reason;
 use crate::web::{Form, Research, Source, Web};
 
@@ -43,8 +43,6 @@ impl Chat {
             return (Web::Off, Some("web_unsupported"));
         }
         match connection.searches(wish, mode, limits) {
-            // This is about one question. What is said for it can still be used for a search later.
-            Err(code @ ("web_native" | "web_uncapped")) => (wish, Some(code)),
             Err(code) => (Web::Off, Some(code)),
             Ok(()) if self.conversation.mood.sealed => (wish, Some("web_sealed")),
             Ok(()) => (wish, None),
@@ -83,10 +81,17 @@ impl Chat {
 
     /// Says so if somebody expects a search and there is none for the next question.
     pub(super) fn why_no_web(&self) -> String {
-        match self.next_reach().1.filter(|code| matches!(*code, "web_native" | "web_uncapped")) {
-            Some(code) => format!(" Web off for it. {}", screen::no_web(code)),
-            None => String::new(),
-        }
+        no_web(self.next_reach())
+    }
+
+    /// The same for a question that waits.
+    pub(super) fn why_no_web_for(&self, run: &Run) -> String {
+        no_web(self.reach_of(run))
+    }
+
+    /// How far the model may look around for a question that waits.
+    pub(super) fn reach_of(&self, run: &Run) -> (Web, Option<Refusal>) {
+        self.reach(if run.is_native { Mode::Native } else { Mode::Usual }, &run.limits)
     }
 
     /// `/web`
@@ -138,7 +143,8 @@ impl Chat {
             self.note(screen::no_web(code));
             return Ok(());
         }
-        let was_off = !self.next_reach().0.is_on();
+        // A limit is about one question. Whatever was said under it is closed already.
+        let was_off = !self.reach(Mode::Usual, &Limits::standard(false)).0.is_on();
         // What waits here was written while nothing of it could get into a search.
         let is_closed = self.conversation.mood.sealed || was_off && self.open.is_some();
         self.web = web;
@@ -364,6 +370,13 @@ impl Chat {
         }
         let aside = self.aside.take_if(|_| is_new)?;
         Some(left(&aside.open?, false))
+    }
+}
+
+fn no_web((_, why): (Web, Option<Refusal>)) -> String {
+    match why.filter(|code| matches!(*code, "web_native" | "web_uncapped")) {
+        Some(code) => format!(" Web off for it. {}", screen::no_web(code)),
+        None => String::new(),
     }
 }
 

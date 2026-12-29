@@ -194,6 +194,10 @@ pub fn delete(services: &Services, demo: bool, id: &str, insist: bool) -> i32 {
             let verb = if left == 1 { "stays" } else { "stay" };
             text += &format!("{} without a known end {verb} on record.\n", screen::count(left, "request"));
         }
+        for copy in store.copies() {
+            let copy = screen::escape(&copy.display().to_string());
+            text += &format!("It can still be in this copy from before an update: {copy}\n");
+        }
         Ok(text)
     };
     match delete() {
@@ -219,7 +223,11 @@ fn open(home: &Path, demo: bool) -> Result<Store, Refusal> {
     if !Store::exists(home, scope(demo)) {
         return Err("unknown_conversation");
     }
-    Ok(Store::open(home, scope(demo), store::wall())?.recovering())
+    let store = Store::open(home, scope(demo), store::wall())?.recovering();
+    if let Some(kept) = store.kept() {
+        note(&screen::kept(kept));
+    }
+    Ok(store)
 }
 
 /// The conversation, if whoever pays for it is still connected.

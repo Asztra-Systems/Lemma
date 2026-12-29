@@ -22,6 +22,7 @@ use support::{Host as Child, PATIENCE, Scratch};
 fn main() {
     std::process::exit(match fixture::role().as_deref() {
         Some("serve") => serve(),
+        Some("update") => update(),
         Some(role) => panic!("{role}"),
         None => fixture::run(tests![
             a_host_that_asks_for_it_gets_saved_conversations,
@@ -65,6 +66,7 @@ fn main() {
             whoever_watches_hears_about_a_dead_process,
             two_that_say_the_same_at_once_get_one_run,
             a_host_that_leaves_interrupts_its_run,
+            whoever_dies_during_an_update_loses_nothing,
             #[cfg(windows)]
             a_long_conversation_is_only_read_where_somebody_looks,
         ]),
@@ -185,6 +187,73 @@ fn serve() -> i32 {
         give_up: || std::process::exit(1),
     };
     stdio::serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout(), host)
+}
+
+/// Opens the store and nothing else.
+fn update() -> i32 {
+    let home = PathBuf::from(std::env::var_os("LEMMA_HOME").unwrap());
+    i32::from(Store::open(&home, "demo-host", store::wall()).is_err())
+}
+
+fn whoever_dies_during_an_update_loses_nothing() {
+    let sums = |db: &Database| {
+        let sql = "SELECT (SELECT count(*) || total(length(title)) || total(length(body)) FROM conversation, item), \
+            (SELECT integrity_check FROM pragma_integrity_check)";
+        db.query_row(sql, [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap()
+    };
+    let version = |db: &Database| db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for turn in 0..12u64 {
+        let world = World::new();
+        drop(world.desk(&[]));
+        let folder = world.scratch.path().join("home/demo-host");
+        let db = world.database();
+        let steps =
+            "DROP TRIGGER unsearched; ALTER TABLE dispatch DROP COLUMN web; ALTER TABLE dispatch DROP COLUMN looked;
+            ALTER TABLE conversation DROP COLUMN sealed; PRAGMA user_version = 5; PRAGMA wal_autocheckpoint = 0;
+            INSERT INTO conversation (key, id, payer, provider, model, label, title, created, updated, items)
+                VALUES (7, 'c1', 'p', 'demo', 'm', 'M', '∀ε>0 数学', 1, 1, 3000);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+                INSERT INTO item SELECT 7, i, 'user', NULL, hex(randomblob(2000)) FROM n;";
+        db.execute_batch(steps).unwrap();
+        let before = sums(&db);
+        let copies = || {
+            let files = std::fs::read_dir(&folder).unwrap().map(|file| file.unwrap().path());
+            files.filter(|path| path.to_str().unwrap().contains("conversations.v5")).collect::<Vec<_>>()
+        };
+        let mut one = child(&world.scratch, "update").spawn().unwrap();
+        // While it copies, once it has a copy, or whenever it happens.
+        let start = Instant::now();
+        while one.try_wait().unwrap().is_none() && start.elapsed() < PATIENCE {
+            let is_time = match turn % 4 {
+                0 => folder.join("conversations.part").exists(),
+                1 => folder.join("conversations.ready").exists(),
+                2 => !copies().is_empty(),
+                _ => start.elapsed() > Duration::from_millis(turn * 7),
+            };
+            if is_time {
+                let _ = one.kill();
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        one.wait().unwrap();
+        let (now, kept) = (version(&db), copies());
+        seen.insert((now, kept.len()));
+        // It is one or the other, and never without a whole copy of what it was. Only its last name can be missing.
+        let has_copy = kept.len() == 1 || folder.join("conversations.ready").exists();
+        assert!(now == 5 && kept.is_empty() || now == 6 && has_copy, "{now} {kept:?}");
+        assert_eq!(sums(&db), before);
+        assert!(child(&world.scratch, "update").status().unwrap().success());
+        assert_eq!((version(&db), sums(&db)), (6, before.clone()));
+        let has_rest = ["part", "ready"].iter().any(|end| folder.join(format!("conversations.{end}")).exists());
+        assert!(copies().len() == 1 && !has_rest);
+        for copy in copies() {
+            let copy = Database::open(copy).unwrap();
+            assert_eq!((version(&copy), sums(&copy)), (5, before.clone()));
+        }
+    }
+    assert!(seen.contains(&(5, 0)), "nobody has died before there was a copy: {seen:?}");
 }
 
 /// The things on the disk that several processes in a row, or at once, have in common.

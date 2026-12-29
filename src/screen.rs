@@ -1,6 +1,7 @@
 //! Text for people: safe to print, and free of decoration unless a terminal asked for it.
 
 use std::fmt::Write;
+use std::path::Path;
 use std::time::Instant;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -317,6 +318,15 @@ pub fn no_dollars(code: &str) -> &'static str {
         "prices_outdated" => "The prices that Lemma knows are too old for a limit in dollars.",
         _ => "Lemma does not know what this model costs, so there is no limit in dollars.",
     }
+}
+
+/// What to say once saved conversations have been brought up to date.
+pub fn kept(copy: &Path) -> String {
+    format!(
+        "Your saved conversations now have the form that this version of Lemma needs, and earlier versions cannot read \
+            them any more. How they were before is kept in {}.",
+        escape(&copy.display().to_string())
+    )
 }
 
 /// Why nothing is searched for in a conversation although somebody could expect it.
@@ -698,8 +708,8 @@ fn meaning(code: &str) -> Option<Meaning> {
         ),
         "web_uncapped" => (
             "Nobody can say what a web search costs at most, so it does not go together with a limit in dollars. Nothing \
-                was sent.",
-            Some(("/limits $off", "to drop that limit")),
+                was sent. To go on without that limit, use /limits $off, or --max-cost off for lemma run.",
+            None,
         ),
         "web_native" => ("OpenAI's own persistent reasoning does not search the web here. Nothing was sent.", None),
         "cost_of_plan" => (

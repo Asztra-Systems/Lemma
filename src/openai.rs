@@ -21,8 +21,8 @@ use crate::cancel::Cancel;
 use crate::context::NOTE;
 use crate::context::Room;
 use crate::engine::{
-    Call, Cause, Failure, Fate, Item, Naming, Native, Provider, REPORT, Request, Rest, Sample, Served, Show, Told,
-    Usage,
+    Call, Cause, Failure, Fate, Item, Naming, Native, Provider, REMARK, REPORT, Request, Rest, Sample, Served, Show,
+    Told, Usage,
 };
 use crate::http::{self, Client, Trouble, is_harmless};
 use crate::price::{self, Rates, Tariff};
@@ -31,7 +31,7 @@ use crate::provider::{
     naming, receive, rejection, tokens, unanswered, with_usage,
 };
 use crate::turn::Reason;
-use crate::web::{self, Act, Counts, Stage, Web};
+use crate::web::{self, Act, Counts, Marks, Stage, Web};
 
 pub const FACTS: Facts = Facts {
     word: "openai",
@@ -133,6 +133,11 @@ impl Provider for OpenAi {
     /// nothing but the answer to a question says so.
     fn searches(&self, web: Web) -> bool {
         web.is_on()
+    }
+
+    /// Its guide calls whatever comes before a call commentary, and an answer ends the reply.
+    fn answers_beside_calls(&self) -> bool {
+        false
     }
 
     fn is_timed(&self, items: &[Item]) -> bool {
@@ -431,6 +436,8 @@ struct Reply<'a> {
     items: BTreeMap<usize, Box<RawValue>>,
     /// The items whose text is on display.
     shown: Vec<usize>,
+    /// For the text of each item, by its place.
+    marks: BTreeMap<usize, Marks>,
     /// Missing if nobody wants to know.
     thoughts: Option<&'a mut Thoughts>,
     /// Like [`Course::has_odd_usage`].
@@ -457,6 +464,7 @@ enum Output {
         #[serde(default)]
         deadline: Value,
     },
+    WebSearchCall,
     #[serde(other)]
     Other,
 }
@@ -600,7 +608,9 @@ impl Reply<'_> {
     }
 
     fn show(&mut self, index: usize, piece: &str, show: &mut dyn FnMut(Show<'_>)) {
-        if piece.is_empty() {
+        let mut text = String::with_capacity(piece.len());
+        self.marks.entry(index).or_default().push(piece, &mut text);
+        if text.is_empty() {
             return;
         }
         if self.shown.last() != Some(&index) {
@@ -609,7 +619,7 @@ impl Reply<'_> {
             }
             self.shown.push(index);
         }
-        show(Show::Text(piece));
+        show(Show::Text(&text));
     }
 
     /// Tells of a search or a page once when it begins and once when it has ended.
@@ -640,6 +650,7 @@ impl Reply<'_> {
         if let Output::Message { content, .. } = parse(item.get().as_bytes())?
             && !self.shown.contains(&index)
         {
+            self.marks.remove(&index);
             self.show(index, &words(&content), show);
         }
         self.look(index, &item, false, show);
@@ -691,6 +702,8 @@ impl Reply<'_> {
     fn read(&self) -> Result<Sample, Failure> {
         let (mut answer, mut unmarked, mut remarks) = (String::new(), String::new(), String::new());
         let (mut calls, mut refused, mut cutoff) = (Vec::new(), false, None);
+        // How much unmarked text there is before the last search, and the most of it between two of them.
+        let (mut before, mut most) = (0, 0);
         for item in self.items.values() {
             match parse(item.get().as_bytes())? {
                 Output::Message { phase, content } => {
@@ -702,17 +715,27 @@ impl Reply<'_> {
                         Some("commentary") => &mut remarks,
                         _ => &mut unmarked,
                     };
-                    if !target.is_empty() {
+                    let words = words(&content);
+                    if !target.is_empty() && !words.is_empty() {
                         target.push_str("\n\n");
                     }
-                    target.push_str(&words(&content));
+                    target.push_str(&words);
                 }
                 Output::FunctionCall { call_id, name, arguments } => calls.push(Call { id: call_id, name, arguments }),
                 Output::ReasoningDeadline { deadline } => {
                     cutoff = deadline.as_str().and_then(native::moment).or(cutoff)
                 }
+                Output::WebSearchCall => {
+                    most = most.max(unmarked[before..].trim().len());
+                    before = unmarked.len();
+                }
                 Output::Other => {}
             }
+        }
+        // What somebody says before they look something up is not what they report on afterwards, unless it is more than a
+        // remark. Many remarks are not more than that either.
+        if before > 0 && most <= REMARK && !calls.is_empty() && unmarked[before..].trim().is_empty() {
+            remarks.push_str(&std::mem::take(&mut unmarked));
         }
         // Whoever asks for a check is not done, so unmarked text next to that is a remark. Neither a report nor a note
         // asks for anything.
@@ -772,8 +795,12 @@ fn usage(value: &Value) -> Option<Usage> {
     Some(Usage { input, cached, written, output, reasoning, served: Served::Usual })
 }
 
+/// What a person sees of it.
 fn words(content: &[Part]) -> String {
-    content.iter().filter_map(|part| part.text.as_deref().or(part.refusal.as_deref())).collect()
+    let (mut marks, mut text) = (Marks::default(), String::new());
+    let parts = content.iter().filter_map(|part| part.text.as_deref().or(part.refusal.as_deref()));
+    parts.for_each(|part| marks.push(part, &mut text));
+    text
 }
 
 fn parse<T: DeserializeOwned>(data: &[u8]) -> Result<T, Failure> {
@@ -1428,6 +1455,51 @@ mod tests {
         assert_eq!(end.unwrap().unwrap().text, "Yes.");
     }
 
+    /// A mark that OpenAI has not turned into a link says nothing to anybody else.
+    #[test]
+    fn nobody_sees_a_mark_that_only_the_provider_can_read() {
+        let text = "It holds. \u{e200}cite\u{e202}turn8view0\u{e202}turn6view0\u{e201}\nSo \u{e200} does this, \u{e200}cite 3.";
+        let seen = "It holds. \nSo  does this, cite 3.";
+        let answer = message(json!("final_answer"), text);
+        let pieces: Vec<Value> = text.chars().map(|character| delta(0, &character.to_string())).collect();
+        for pieces in [vec![delta(0, text)], pieces, vec![]] {
+            let (end, shown) = play(&[&pieces[..], &[done(0, &answer), completed(&[])]].concat());
+            let sample = end.unwrap().unwrap();
+            assert_eq!((sample.text.as_str(), shown.as_str()), (seen, seen));
+            // The model gets back exactly what it has said.
+            assert_eq!(serde_json::from_str::<Value>(sample.replay[0].get()).unwrap(), answer);
+        }
+        // Two texts can arrive at the same time, and one with nothing else in it leaves nothing behind.
+        let mark = message(json!("final_answer"), "\u{e200}cite\u{e202}turn1view0\u{e201}");
+        let events = [
+            delta(0, "It is 3.\u{e200}cite\u{e202}"),
+            delta(1, "\u{e200}cite\u{e202}"),
+            delta(0, "turn8view0\u{e201}"),
+        ];
+        let whole = message(json!("final_answer"), "It is 3.\u{e200}cite\u{e202}turn8view0\u{e201}");
+        let (end, shown) = play(&[&events[..], &[done(0, &whole), done(1, &mark), completed(&[])]].concat());
+        assert_eq!((end.unwrap().unwrap().text.as_str(), shown.as_str()), ("It is 3.", "It is 3."));
+        // If the text comes as a whole after all, it begins anew.
+        let (_, shown) =
+            play(&[delta(0, "\u{e200}cite\u{e202}tu"), done(0, &message(json!("final_answer"), "It is 3."))]);
+        assert_eq!(shown, "It is 3.");
+        // One that has not come to its end is not carried over into the next text.
+        let half = message(json!("commentary"), "Wait. \u{e200}cite\u{e202}turn");
+        let last = message(json!("final_answer"), "It is 3.");
+        let events = [delta(0, "Wait. \u{e200}cite\u{e202}turn"), done(0, &half), delta(1, "It is 3."), done(1, &last)];
+        let (end, shown) = play(&[&events[..], &[completed(&[])]].concat());
+        assert_eq!((end.unwrap().unwrap().text.as_str(), shown.as_str()), ("It is 3.", "Wait. \n\nIt is 3."));
+        // Whatever is too long for a mark is text, and it does not swallow what follows.
+        let long = "x".repeat(1_100);
+        let (_, shown) = play(&[delta(0, &format!("\u{e200}{long} So it is."))]);
+        assert_eq!(shown, format!("{long} So it is."));
+        let (_, shown) = play(&[delta(0, &format!("\u{e200}{long}"))]);
+        assert_eq!(shown, long);
+        // Nothing but a mark is no text.
+        let (_, shown) = play(&[delta(0, "\u{e200}cite\u{e202}turn1view0\u{e201}"), delta(1, "Yes.")]);
+        assert_eq!(shown, "Yes.");
+    }
+
     #[test]
     fn a_call_exists_only_in_a_complete_response() {
         let events = [
@@ -1483,6 +1555,37 @@ mod tests {
                 [message(phase.clone(), "It is 3.")].into_iter().chain(others.into_iter().cloned()).collect();
             let sample = play(&[completed(&output)]).0.unwrap().unwrap();
             assert_eq!((sample.text.as_str(), sample.calls.len()), (text, output.len() - 1), "{phase}");
+        }
+    }
+
+    /// "Let me look that up" is no answer, whoever reports after it. Without a mark only its place tells.
+    #[test]
+    fn what_was_said_before_a_search_is_not_the_answer_to_a_report() {
+        let report = json!({"type": "function_call", "call_id": "r1", "name": "report",
+            "arguments": "{\"status\":\"complete\"}"});
+        let looked = json!({"type": "web_search_call", "id": "ws", "status": "completed",
+            "action": {"type": "search", "query": "x"}});
+        let (null, last) = (|text| message(json!(null), text), message(json!("final_answer"), "It is 3."));
+        let whole = "It holds for every n. ".repeat(20);
+        let remark = "Now the next one. ".repeat(23)[..400].to_owned();
+        let short = || null(&remark);
+        for (output, text, remarks) in [
+            (vec![null("I will look."), looked.clone(), report.clone()], "", 12),
+            (
+                vec![null("I will look."), looked.clone(), null("It is 3."), report.clone()],
+                "I will look.\n\nIt is 3.",
+                0,
+            ),
+            (vec![short(), looked.clone(), short(), looked.clone(), short(), looked.clone(), report.clone()], "", 1204),
+            // A whole answer stays one, even if somebody has looked something up once more.
+            (vec![null(&whole), looked.clone(), report.clone()], &whole, 0),
+            // Whoever marks it knows what it is.
+            (vec![last, looked.clone(), report], "It is 3.", 0),
+            // Without a report nobody claims that this is an answer, and it stays what it was.
+            (vec![null("It is 3."), looked], "It is 3.", 0),
+        ] {
+            let sample = play(&[completed(&output)]).0.unwrap().unwrap();
+            assert_eq!((sample.text.as_str(), sample.remarks), (text, remarks));
         }
     }
 

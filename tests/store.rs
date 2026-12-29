@@ -1295,6 +1295,194 @@ fn what_version_3_has_saved_goes_on_unchanged() {
     assert_eq!(world.open().find(&saved.id).unwrap().effort.as_deref(), Some("high"));
 }
 
+/// A home with a file as version 3 has left it, and what is in there. Another process still has it open, so a part of it is
+/// only in the log next to it.
+fn from_version_3() -> (World, Connection, Vec<String>) {
+    let mut world =
+        World::new(vec![say("∀x: $x \\le 7$ 🦉"), Err(Failure::new(Reason::Interrupted, "connection_lost"))]);
+    let (saved, ..) = world.ask(None, "Gilt ∫₀¹ f = 0? 数学", false);
+    world.ask(Some(&saved), "lost", false);
+    let old = world.look();
+    go_back_to_version_3(&old);
+    old.execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE conversation SET title = 'only in the log'").unwrap();
+    let before = everything(&old);
+    (world, old, before)
+}
+
+fn copies(world: &World) -> Vec<String> {
+    let files = fs::read_dir(world.home().join("cli")).unwrap().map(|file| file.unwrap().file_name());
+    let mut names: Vec<_> = files.map(|name| name.into_string().unwrap()).collect();
+    names.retain(|name| name.starts_with("conversations.") && !name.starts_with("conversations.db"));
+    names.sort();
+    names
+}
+
+fn version(db: &Connection) -> i64 {
+    db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
+}
+
+#[test]
+fn whoever_brings_a_file_up_to_date_keeps_it_as_it_was() {
+    let (world, old, before) = from_version_3();
+    let folder = world.home().join("cli");
+    // Something with that name can be there already, whoever has put it there.
+    fs::write(folder.join("conversations.v3.db"), "mine").unwrap();
+    // This is what is left of somebody who died while they were copying.
+    fs::write(folder.join("conversations.part"), "half").unwrap();
+    let store = world.open();
+    let kept = folder.join("conversations.v3-2.db");
+    assert_eq!(store.kept(), Some(&*kept));
+    assert_eq!(copies(&world), ["conversations.v3-2.db", "conversations.v3.db"]);
+    assert_eq!(fs::read_to_string(folder.join("conversations.v3.db")).unwrap(), "mine");
+    let copy = Connection::open(&kept).unwrap();
+    assert_eq!((version(&copy), everything(&copy)), (3, before.clone()));
+    assert_eq!((version(&old), everything(&old)), (6, before.clone()));
+    let check: String = copy.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+    assert_eq!(check, "ok");
+    drop((copy, store));
+    // Once is enough.
+    assert_eq!(world.open().kept(), None);
+    assert_eq!(copies(&world).len(), 2);
+
+    // Whoever goes back puts it where the other one was, and nothing is missing.
+    let other = World::new(Vec::new());
+    fs::create_dir_all(other.home().join("cli")).unwrap();
+    fs::copy(&kept, other.home().join("cli/conversations.db")).unwrap();
+    assert_eq!((version(&other.look()), everything(&other.look())), (3, before.clone()));
+    assert!(other.open().kept().is_some());
+    assert_eq!(everything(&other.look()), before);
+}
+
+#[test]
+fn without_a_copy_nothing_is_brought_up_to_date() {
+    // A folder is in the way, so there cannot be one.
+    let (world, old, before) = from_version_3();
+    let part = world.home().join("cli/conversations.part");
+    fs::create_dir(&part).unwrap();
+    fs::write(part.join("x"), "").unwrap();
+    for _ in 0..2 {
+        assert_eq!(world.try_open().err(), Some("history_unavailable"));
+        assert_eq!(
+            (version(&old), everything(&old), copies(&world)),
+            (3, before.clone(), vec!["conversations.part".into()])
+        );
+    }
+    fs::remove_dir_all(&part).unwrap();
+
+    // If it fails after that, everything is as before, and there is no copy of what is still there.
+    old.execute_batch("ALTER TABLE dispatch ADD COLUMN written INTEGER").unwrap();
+    for _ in 0..2 {
+        assert!(world.try_open().is_err());
+        assert_eq!((version(&old), copies(&world)), (3, Vec::new()));
+    }
+    old.execute_batch("ALTER TABLE dispatch DROP COLUMN written").unwrap();
+
+    // Whoever is about to write something finishes that first.
+    old.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(world.try_open().err(), Some("history_busy"));
+    old.execute_batch("ROLLBACK").unwrap();
+    assert_eq!((version(&old), copies(&world)), (3, Vec::new()));
+    world.open();
+    assert_eq!((version(&old), everything(&old), copies(&world)), (6, before, vec!["conversations.v3.db".into()]));
+}
+
+#[test]
+fn a_copy_gets_its_name_only_once_the_file_is_up_to_date() {
+    // Somebody has died right after the file was up to date.
+    let (world, old, before) = from_version_3();
+    let folder = world.home().join("cli");
+    let [part, ready, kept] = ["part", "ready", "v3.db"].map(|end| folder.join(format!("conversations.{end}")));
+    world.open();
+    fs::rename(&kept, &ready).unwrap();
+    let store = world.open();
+    assert_eq!((store.kept(), copies(&world)), (Some(&*kept), vec!["conversations.v3.db".into()]));
+    assert_eq!(everything(&Connection::open(&kept).unwrap()), before);
+    assert_eq!(world.open().kept(), None);
+    // What nobody has finished is no copy, and it never keeps anybody from their conversations.
+    fs::write(&part, "half").unwrap();
+    assert_eq!((world.open().kept(), copies(&world).len(), version(&old), part.exists()), (None, 1, 6, false));
+    fs::create_dir(&part).unwrap();
+    assert_eq!(world.open().kept(), None);
+    fs::remove_dir(&part).unwrap();
+
+    // A whole one stays if it cannot be read right now, and gets its name the next time.
+    fs::rename(&kept, &ready).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Others may delete it, but not read it.
+        let busy = fs::File::options().read(true).share_mode(4).open(&ready).unwrap();
+        let store = world.open();
+        assert_eq!((store.kept(), store.copies(), ready.exists()), (None, vec![ready.clone()], true));
+        drop(busy);
+    }
+    assert_eq!(world.open().kept(), Some(&*kept));
+
+    // A later version has been here, and its copy waits. This is none of our business.
+    fs::rename(&kept, &ready).unwrap();
+    old.execute_batch("PRAGMA user_version = 7").unwrap();
+    assert_eq!((world.try_open().err(), ready.exists(), kept.exists()), (Some("history_newer"), true, false));
+
+    // Next to a file that is still as it was, a copy says nothing new.
+    let (world, old, _) = from_version_3();
+    let folder = world.home().join("cli");
+    for name in ["conversations.part", "conversations.ready"] {
+        old.execute("VACUUM INTO ?1", [folder.join(name).to_str().unwrap()]).unwrap();
+    }
+    old.execute_batch("UPDATE conversation SET title = 'since then'").unwrap();
+    let before = everything(&old);
+    let store = world.open();
+    assert_eq!((copies(&world), store.copies().len()), (vec!["conversations.v3.db".into()], 1));
+    assert_eq!(everything(&Connection::open(store.kept().unwrap()).unwrap()), before);
+
+    // The file of another application is not touched, even if it is old.
+    let (world, old, before) = from_version_3();
+    old.execute_batch("UPDATE scope SET name = 'other'").unwrap();
+    assert_eq!(world.try_open().err(), Some("history_damaged"));
+    assert_eq!((version(&old), everything(&old), copies(&world)), (3, before, Vec::new()));
+}
+
+#[test]
+fn whoever_waits_for_a_later_version_leaves_its_copy_alone() {
+    let (world, old, _) = from_version_3();
+    let folder = world.home().join("cli");
+    let ready = folder.join("conversations.ready");
+    world.open();
+    fs::rename(folder.join("conversations.v3.db"), &ready).unwrap();
+    // The later one has this while it works, and dies before its copy has a name.
+    let busy = lemma::vault::lock(&folder.join("setup"), Duration::ZERO).unwrap();
+    let found = std::thread::scope(|scope| {
+        let waits = scope.spawn(|| world.try_open().map(|store| store.kept().map(PathBuf::from)));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waits.is_finished());
+        old.execute_batch("PRAGMA user_version = 7").unwrap();
+        drop(busy);
+        waits.join().unwrap()
+    });
+    assert_eq!((found.err(), copies(&world)), (Some("history_newer"), vec!["conversations.ready".into()]));
+}
+
+#[test]
+fn many_that_find_the_same_old_file_keep_one_copy() {
+    for _ in 0..8 {
+        let (world, old, before) = from_version_3();
+        let barrier = std::sync::Barrier::new(6);
+        let kept = std::thread::scope(|scope| {
+            let open = || {
+                barrier.wait();
+                world.open().kept().is_some()
+            };
+            let all: Vec<_> = (0..6).map(|_| scope.spawn(open)).collect();
+            all.into_iter().map(|one| u32::from(one.join().unwrap())).sum::<u32>()
+        });
+        assert_eq!((kept, copies(&world).len()), (1, 1));
+        assert_eq!((version(&old), everything(&old)), (6, before));
+    }
+    // A new file has nothing that anybody could want back.
+    let world = World::new(Vec::new());
+    assert_eq!((world.open().kept(), copies(&world)), (None, Vec::new()));
+}
+
 #[test]
 fn what_was_not_carried_out_is_still_known_later() {
     let call = Call { id: "c1".into(), name: "nothing like that".into(), arguments: "{}".into() };

@@ -167,7 +167,7 @@ impl AttemptFile {
 }
 
 /// Moves a file to a name that nothing has yet. If something has it, both stay as they are.
-fn give(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn give(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
         Ok(()) => drop(fs::remove_file(from)),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(error),

@@ -1517,11 +1517,13 @@ impl Reader {
         {
             text += " This could not be saved, so it counts for this window only.";
         }
-        if let (About::Web(_), Some(recorder)) = (&about, &recorder) {
-            recorder.seal();
-        }
         // Nobody is told that something is so before it is.
-        let saved = recorder.as_ref().map_or(Ok(()), |recorder| recorder.confirm(&control));
+        let sealed = match (&about, &recorder) {
+            // Persist can come with a limit that takes the web away.
+            (About::Web(_) | About::Persist, Some(recorder)) if !control.grant().web.is_on() => recorder.seal(),
+            _ => Ok(()),
+        };
+        let saved = recorder.as_ref().map_or(Ok(()), |recorder| recorder.confirm(&control)).and(sealed);
         // Once the run is over, nobody tries to save anything of it again.
         let is_over = || {
             let state = self.shared.lock();
@@ -1742,6 +1744,10 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             let is_late = run.control.grant().cost != before;
             let late = if is_late { " The request on its way is not held to the amount." } else { "" };
             let gone = had_web && !run.searches();
+            if gone {
+                // Whatever is added from here on is said while the web is off.
+                run.control.set_web(Web::Off);
+            }
             let web = if gone { format!(" Web off for it. {}", screen::no_web("web_uncapped")) } else { String::new() };
             format!("Persist on for this question: {limits}.{late}{web}")
         }

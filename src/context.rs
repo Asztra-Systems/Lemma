@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::engine::{Conversation, Item, PERSIST_ON, REPORT, Tool, Usage, WEB_ON};
+use crate::engine::{Conversation, Item, PERSIST_ON, REPORT, Tool, Usage, allows_web};
 use crate::web::{self, Research, Source};
 use crate::workspace;
 
@@ -250,10 +250,15 @@ fn each<E>(
 
 /// Everything that was looked up in public for a conversation, also in windows that are over.
 pub fn research<E>(conversation: &Conversation, read: &Read<'_, E>) -> Result<Research, E> {
+    research_since(conversation, 1, read)
+}
+
+/// The same from this item on.
+pub fn research_since<E>(conversation: &Conversation, first: u64, read: &Read<'_, E>) -> Result<Research, E> {
     let mut research = Research::default();
     // Whoever has never been allowed to has looked up nothing, and nobody has to read all of it again for that.
     if has_looked(conversation) {
-        each(conversation, (1, conversation.last()), read, |number, item| research.read(number, item))?;
+        each(conversation, (first, conversation.last()), read, |number, item| research.read(number, item))?;
     }
     Ok(research)
 }
@@ -262,7 +267,7 @@ fn has_looked(conversation: &Conversation) -> bool {
     // What would say so can be a part of what is not here.
     conversation.is_cut()
         || conversation.active().iter().any(|item| match item {
-            Item::Guidance(text) => text == WEB_ON,
+            Item::Guidance(text) => allows_web(text),
             Item::User(text) => text.contains(FOUND_THERE),
             _ => false,
         })
@@ -576,7 +581,8 @@ fn block_said(block: &RawValue, is_record: bool, asked: &mut Vec<Value>) -> Opti
     }
     let words = |value: &Value| {
         let text = value.get("text").or_else(|| value.get("refusal"))?;
-        text.as_str().map(str::to_owned)
+        // Nobody else can read the marks of a provider.
+        text.as_str().map(|text| web::Marks::without(text).0)
     };
     if let Some(name) = block.get("name").and_then(Value::as_str) {
         // Looking something up says nothing of its own, and a search must not find itself. What comes of a call at the
@@ -805,7 +811,7 @@ mod tests {
             block(json!({"type": "text", "text": "It holds.", "citations": cited})),
         ]);
         let mut conversation = Conversation::default();
-        conversation.items.extend([Item::User("Look.".into()), Item::Guidance(WEB_ON.into()), answer]);
+        conversation.items.extend([Item::User("Look.".into()), Item::Guidance(crate::engine::WEB_ON.into()), answer]);
         conversation.items.push(Item::User("And now?".into()));
         let nothing = |_, _| Ok::<_, ()>(Vec::new());
         // Everything in full, as somebody asks for it.
@@ -842,6 +848,14 @@ mod tests {
         }
         let known = research(&conversation, &nothing).unwrap();
         assert_eq!((known.queries.len(), known.sources.len(), known.counts.searches), (1, 2, 1));
+        // What an earlier version has told the model in other words is no reason to find nothing.
+        let mut saved = Conversation::default();
+        saved.items.push(Item::Guidance(
+            "Lemma note: from here on you can look around on the public web whenever a request offers that. Do so."
+                .into(),
+        ));
+        saved.items.push(conversation.items[2].clone());
+        assert_eq!(research(&saved, &nothing).unwrap().queries, ["cubes"]);
         // So whoever looks for the same again in a later window has found nothing new.
         let again = |query: &str| {
             let call = block(call("s3", "web_search", json!({"query": query})));
@@ -878,6 +892,33 @@ mod tests {
         plain.items.push(Item::User("Hello.".into()));
         roll(&mut plain, &Task { question: 1, ..task }, &room, false, &nothing).unwrap();
         assert!(!plain.active().iter().map(said).collect::<String>().contains("web"));
+    }
+
+    /// What a page said is gone by then, and what somebody has written down about it is not.
+    #[test]
+    fn notes_about_a_page_outlast_every_window_and_so_does_what_must_not_get_out() {
+        let mut conversation = Conversation::default();
+        conversation.items.extend([Item::User("Which one?".into()), Item::Guidance(crate::engine::WEB_ON.into())]);
+        let cited = json!([{"type": "web_search_result_location", "url": "https://arxiv.org/abs/1311.4600v3"}]);
+        let found = json!({"type": "text", "text": "It is there.", "citations": cited});
+        conversation.items.push(Item::Model(vec![serde_json::value::to_raw_value(&found).unwrap()]));
+        conversation.frame.notes = "1311.4600v3, Proposition 4.3, only for admissible sets. Read in the source.".into();
+        conversation.mood.sealed = true;
+        let (added, findings, served) = (&[][..], &[][..], &[][..]);
+        let task = Task { question: 1, added, findings, persist: true, changes: false, served, is_halfway: false };
+        let room = Room { context: 40_000, output: 4_000, base: 100, tools: true };
+        for _ in 0..3 {
+            roll(&mut conversation, &task, &room, false, &|_, _| Ok::<_, ()>(Vec::new())).unwrap();
+            let window: String = conversation.active().iter().map(said).collect();
+            for part in ["Proposition 4.3, only for admissible sets.", "Nobody has checked them", "1311.4600v3 (cited"]
+            {
+                assert_eq!(window.matches(part).count(), 1, "{part}: {window}");
+            }
+            // Nothing in a new window makes something public that was not.
+            assert!(
+                conversation.mood.sealed && conversation.active().iter().any(|item| said(item).contains("Which one?"))
+            );
+        }
     }
 
     #[test]

@@ -84,6 +84,8 @@ struct Options {
     time: Option<Duration>,
     /// See [`price::amount`].
     cost: Option<i64>,
+    /// Somebody wants no limit in dollars, whatever is usual.
+    is_uncapped: bool,
     /// Another model or effort for this run only.
     model: Option<String>,
     effort: Option<&'static str>,
@@ -196,7 +198,8 @@ Options for run:
   --time 15m                  End the run after this long (s, m, h, up to 24h)
   --max-requests N            End the run after N model requests
   --max-cost 0.50             Send nothing that could cost more dollars in all.
-                              Works with API keys and models of known price
+                              Works with API keys and models of known price.
+                              off drops the limit that --persist has with a key
   --usage                     Say what the run has used, on standard error
   --report FILE               Write that and more to a new JSON file, without
                               the prompt and the answer
@@ -337,7 +340,7 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
         Limits {
             requests: options.requests.unwrap_or(usual.requests),
             time: options.time.or(usual.time),
-            cost: options.cost.or(usual.cost),
+            cost: options.cost.or(usual.cost).filter(|_| !options.is_uncapped),
         }
     };
     #[cfg(feature = "demo")]
@@ -620,8 +623,11 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
                 });
             }
             "--max-cost" => {
-                let help = "--max-cost takes an amount of dollars such as 0.50.";
-                options.cost = Some(price::amount(&value()?).ok_or(help)?);
+                let value = value()?;
+                options.is_uncapped = value == "off";
+                let help = "--max-cost takes an amount of dollars such as 0.50, or off.";
+                let amount = || price::amount(&value).ok_or(help);
+                options.cost = if options.is_uncapped { None } else { Some(amount()?) };
             }
             "--model" => {
                 let model = value()?;
@@ -680,7 +686,9 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
         Some(_) if options.demo && vendor.is_some() => {
             Err("The demo has no provider, so it takes no --provider.".into())
         }
-        Some(_) if options.demo && options.cost.is_some() => Err("The demo is free, so it takes no --max-cost.".into()),
+        Some(_) if options.demo && (options.cost.is_some() || options.is_uncapped) => {
+            Err("The demo is free, so it takes no --max-cost.".into())
+        }
         Some(_) if options.demo && options.web.is_on() => {
             Err("The demo is scripted, so it does not search the web.".into())
         }
@@ -760,6 +768,13 @@ mod tests {
         };
         assert_eq!(cost("run --max-cost 0.50 hello"), Some(price::DOLLAR / 2));
         assert_eq!(cost("run hello --max-cost=$2 --persist"), Some(2 * price::DOLLAR));
+        // The last one counts.
+        for (line, expected) in
+            [("--max-cost off", (None, true)), ("--max-cost off --max-cost 1", (Some(price::DOLLAR), false))]
+        {
+            let Ok(Command::Run { options, .. }) = parsed(&format!("run {line} hi")) else { panic!("{line}") };
+            assert_eq!((options.cost, options.is_uncapped), expected);
+        }
         for line in ["run --max-cost 0 hi", "run --max-cost -1 hi", "run --max-cost 1,50 hi", "run --max-cost=1e2 hi"] {
             assert!(parsed(line).unwrap_err().contains("such as 0.50"), "{line}");
         }

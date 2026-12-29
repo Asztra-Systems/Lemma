@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use crate::cancel::Cancel;
 use crate::context::NOTE;
 use crate::context::Room;
-use crate::engine::{Call, Failure, Fate, Item, Naming, Provider, REPORT, Request, Sample, Served, Show, Told, Usage};
+use crate::engine::{
+    Call, Failure, Fate, Item, Naming, Provider, REMARK, REPORT, Request, Sample, Served, Show, Told, Usage,
+};
 use crate::http::{self, Client, Trouble, is_harmless};
 use crate::price::{self, Rates, Tariff};
 use crate::provider::{
@@ -848,9 +850,15 @@ impl Reply {
         }
         // Whoever asks for a check is not done, so text next to that is a remark. Neither a report nor a note asks for
         // anything.
-        let is_remark = calls.iter().any(|call| ![REPORT.name, NOTE.name].contains(&&*call.name));
+        let asks = calls.iter().any(|call| ![REPORT.name, NOTE.name].contains(&&*call.name));
         let is_blank = |text: &str| text.trim().is_empty();
+        // What somebody says before they look something up is not what they report on afterwards, unless it is more than a
+        // remark. Many remarks are not more than that either.
+        let last = blocks.iter().rposition(|block| block.kind == Kind::Remote).map_or(0, |last| last + 1);
         let said = words(&blocks);
+        let is_earlier = last > 0 && !calls.is_empty() && is_blank(&words(&blocks[last..]));
+        let mut parts = blocks[..last].split(|block| block.kind == Kind::Remote);
+        let is_remark = asks || is_earlier && parts.all(|part| words(part).trim().len() <= REMARK);
         let remarks = if is_remark || continues { said.trim().len() } else { 0 };
         // Nobody has counted what came last if nothing was written after it.
         let is_result = |block: &&Block| block.fields.contains_key("tool_use_id");

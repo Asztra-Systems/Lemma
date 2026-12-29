@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,11 +15,13 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transac
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
+use crate::attempt;
 use crate::cancel::lock;
 use crate::context::{self, Frame, NOTE, RECALL};
 use crate::engine::{
     Conversation, Dispatch, Draft, Fate, Item, Limits, Mood, Origin, REPORT, Settled, Tool, Usage, Work,
 };
+use crate::os;
 use crate::price;
 use crate::provider::Traits;
 use crate::turn::{Bound, Reason};
@@ -57,6 +59,8 @@ pub fn wall() -> Wall {
 }
 
 pub struct Store {
+    /// The file as it was before this has brought it up to date.
+    kept: Option<PathBuf>,
     db: Connection,
     directory: PathBuf,
     wall: Wall,
@@ -470,8 +474,28 @@ impl Store {
         private(&directory).map_err(|_| "history_unavailable")?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut db = Connection::open_with_flags(directory.join(FILE), flags).map_err(refusal)?;
-        prepare(&mut db, scope, &directory.join("setup"))?;
-        Ok(Self { db, directory, wall, recovers: false })
+        let kept = prepare(&mut db, scope, &directory)?;
+        Ok(Self { kept, db, directory, wall, recovers: false })
+    }
+
+    /// Where the file is as it was, if this has just brought it up to date. An earlier version of Lemma can only read
+    /// that one.
+    pub fn kept(&self) -> Option<&Path> {
+        self.kept.as_deref()
+    }
+
+    /// Every file that has been kept like that. What is deleted here is still in there.
+    pub fn copies(&self) -> Vec<PathBuf> {
+        let is_copy = |name: &str| {
+            let version = name.strip_prefix("conversations.v").and_then(|name| name.strip_suffix(".db"));
+            [PART, READY].contains(&name)
+                || version.is_some_and(|version| version.starts_with(|digit: char| digit.is_ascii_digit()))
+        };
+        let files = fs::read_dir(&self.directory).into_iter().flatten().flatten();
+        let mut copies: Vec<_> =
+            files.filter(|file| file.file_name().to_str().is_some_and(is_copy)).map(|file| file.path()).collect();
+        copies.sort();
+        copies
     }
 
     /// From here on a question whose request has brought nothing, or that has reached a limit, stays open. For whoever
@@ -1237,7 +1261,8 @@ impl Store {
     }
 }
 
-fn prepare(db: &mut Connection, scope: &str, lock: &Path) -> Result<(), Refusal> {
+/// Brings a file up to date, or fills a new one. Returns where the file is as it was before, if it had anything in it.
+fn prepare(db: &mut Connection, scope: &str, directory: &Path) -> Result<Option<PathBuf>, Refusal> {
     db.busy_timeout(MOMENT).map_err(refusal)?;
     let latest = MIGRATIONS.len() as i64;
     let check = |db: &Connection| {
@@ -1251,8 +1276,18 @@ fn prepare(db: &mut Connection, scope: &str, lock: &Path) -> Result<(), Refusal>
         }
     };
     let version = check(db)?;
+    // Somebody has put the file of another application here.
+    let belongs = |db: &Connection| {
+        let owner: String = db.query_row("SELECT name FROM scope", [], |row| row.get(0)).map_err(refusal)?;
+        if owner == scope { Ok(()) } else { Err("history_damaged") }
+    };
     // SQLite does not wait for others when a file is new.
-    let alone = if version < latest { Some(vault::lock(lock, MOMENT).map_err(|_| "history_busy")?) } else { None };
+    let lock = || vault::lock(&directory.join("setup"), MOMENT);
+    let alone = match version < latest {
+        true => Some(lock().map_err(|_| "history_busy")?),
+        // Nobody has to wait for a copy that is only without its name.
+        false => [PART, READY].iter().any(|name| directory.join(name).exists()).then(lock).and_then(Result::ok),
+    };
     // Everything stays in memory that would otherwise go to temporary files. A commit is on the disk when it returns.
     let settings = "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY; \
         PRAGMA cache_size = -512; PRAGMA foreign_keys = ON;";
@@ -1261,20 +1296,91 @@ fn prepare(db: &mut Connection, scope: &str, lock: &Path) -> Result<(), Refusal>
         let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(refusal)?;
         // Another process can have been faster.
         let version = check(&transaction)?;
-        for migration in &MIGRATIONS[version as usize..] {
-            transaction.execute_batch(migration).map_err(refusal)?;
+        // No earlier version can read the file after this. Nobody can write anything from here on, so the copy has it all.
+        if (1..latest).contains(&version) {
+            belongs(&transaction)?;
+            copy(directory)?;
         }
-        if version == 0 {
-            transaction.execute("INSERT INTO scope VALUES (?1)", [scope]).map_err(refusal)?;
-        }
+        let steps = MIGRATIONS[version as usize..].iter().try_for_each(|step| transaction.execute_batch(step));
+        let name =
+            |()| if version == 0 { transaction.execute("INSERT INTO scope VALUES (?1)", [scope]) } else { Ok(0) };
         let marks = format!("PRAGMA application_id = {APPLICATION}; PRAGMA user_version = {latest};");
-        transaction.execute_batch(&marks).map_err(refusal)?;
+        if let Err(error) = steps.and_then(name).and_then(|_| transaction.execute_batch(&marks)) {
+            // The file stays as it was, so this would only be a second one.
+            clear(directory, &[READY]);
+            return Err(refusal(error));
+        }
+        // If this fails, nobody knows for sure what is on the disk. Whoever opens it next sees that, and what to do about
+        // the copy.
         transaction.commit().map_err(refusal)?;
     }
-    drop(alone);
-    let owner: String = db.query_row("SELECT name FROM scope", [], |row| row.get(0)).map_err(refusal)?;
-    // Somebody has put the file of another application here.
-    if owner == scope { Ok(()) } else { Err("history_damaged") }
+    belongs(db)?;
+    let Some(_alone) = alone else { return Ok(None) };
+    // A later version can have been here in the meantime, and then its copy is not for this one to touch.
+    check(db)?;
+    Ok(finish_copy(directory))
+}
+
+/// What a copy is called while somebody writes it.
+const PART: &str = "conversations.part";
+/// SQLite can leave this next to a copy that nobody has finished.
+const PART_LOG: &str = "conversations.part-journal";
+/// What a copy is called once it is whole, until the file itself is up to date. Next to a file that is not, it is worth
+/// nothing.
+const READY: &str = "conversations.ready";
+
+fn clear(directory: &Path, names: &[&str]) {
+    names.iter().for_each(|name| drop(fs::remove_file(directory.join(name))));
+}
+
+/// Copies the file with everything that is only in the log so far.
+fn copy(directory: &Path) -> Result<(), Refusal> {
+    let part = directory.join(PART);
+    // Somebody can have died here.
+    clear(directory, &[PART, PART_LOG, READY]);
+    let write = || {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(directory.join(FILE), flags).map_err(refusal)?;
+        db.busy_timeout(MOMENT).and_then(|()| db.execute_batch("PRAGMA temp_store = MEMORY")).map_err(refusal)?;
+        let to = part.to_str().ok_or("history_unavailable")?;
+        db.execute("VACUUM INTO ?1", [to]).map_err(refusal)?;
+        // SQLite leaves that to whoever wants the copy.
+        let kept = File::options().write(true).open(&part).and_then(|file| file.sync_all());
+        let named = kept.and_then(|()| vault::insist(|| fs::rename(&part, directory.join(READY))));
+        named.map_err(|_| "history_unavailable")
+    };
+    write().inspect_err(|_| clear(directory, &[PART, PART_LOG]))
+}
+
+/// Gives the copy a name that nothing has yet, now that the file is up to date. Whoever has made it can have died before
+/// that. Returns where it is, if there is one.
+fn finish_copy(directory: &Path) -> Option<PathBuf> {
+    // Nobody has finished this one. An earlier version can have brought the file up to date without a copy.
+    clear(directory, &[PART, PART_LOG]);
+    let ready = directory.join(READY);
+    let version = || {
+        // SQLite keeps the version there. See https://sqlite.org/fileformat.html
+        let mut head = [0; 64];
+        File::open(&ready)?.read_exact(&mut head)?;
+        Ok::<_, std::io::Error>(u32::from_be_bytes([head[60], head[61], head[62], head[63]]))
+    };
+    // Whatever cannot be read now stays for the next time. It can be the only copy there is.
+    let version = version().ok()?;
+    for number in 1.. {
+        let number = if number > 1 { format!("-{number}") } else { String::new() };
+        let kept = directory.join(format!("conversations.v{version}{number}.db"));
+        // Without a moment in which it has both names.
+        let moved = match vault::insist(|| os::move_new(&ready, &kept)) {
+            Err(error) if error.kind() == ErrorKind::Unsupported => attempt::give(&ready, &kept),
+            moved => moved,
+        };
+        match moved {
+            Ok(()) => return Some(kept),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => break,
+        }
+    }
+    Some(ready)
 }
 
 /// Creates a directory that nobody else can look into. On Windows that is so for everything in a user's profile.

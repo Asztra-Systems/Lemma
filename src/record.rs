@@ -479,8 +479,8 @@ impl Recorder {
     }
 
     /// Keeps that the web is off from now on. A run that cannot save this now does so with its next step.
-    pub fn seal(&self) {
-        let _ = lock(&self.store).seal(&self.owned);
+    pub fn seal(&self) -> Result<(), Refusal> {
+        lock(&self.store).seal(&self.owned)
     }
 
     pub fn receive(&self, receipt: Receipt) {
