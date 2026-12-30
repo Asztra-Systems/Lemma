@@ -7,8 +7,9 @@ Persist, Lemma keeps working on a question across several attempts instead of st
 
 Conversations are saved on your computer. You can close the window at any time and go on later.
 
-This is an early version. The model can search the web, if its provider offers that, and says where it has looked. Lemma
-has no file or computation tools yet, so it cannot check a result for you.
+This is an early version. The model can search the web, if its provider offers that, and says where it has looked. If you
+build Lemma [together with its Python](#with-python), the model can also run small programs, isolated from your files and
+from the network. It cannot read or change your files.
 
 ## Install
 
@@ -21,6 +22,24 @@ target\release\lemma
 
 For a program that also starts on computers without the Visual C++ runtime, set
 `$env:RUSTFLAGS = "-C target-feature=+crt-static"` first.
+
+### With Python
+
+The Lemma above cannot run programs. The one that can is a folder with three parts that belong together: `lemma.exe`,
+`exec\lemma-exec.exe`, which isolates programs with Microsoft's [MXC](https://github.com/microsoft/mxc), and `python`, a
+CPython 3.14 that nobody else uses. Download `cpython-3.14.11+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz`
+from [python-build-standalone](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215) and run
+
+```powershell
+powershell -ExecutionPolicy Bypass -File exec\package.ps1 -Python PATH\TO\THAT\ARCHIVE -Out C:\SOME\NEW\FOLDER
+C:\SOME\NEW\FOLDER\lemma
+```
+
+The script compares the archive with a known SHA-256. `lemma.exe` contains the SHA-256 of the other two parts and starts
+nothing else, so pass the folder on as a whole and replace it as a whole. Without its other parts, `lemma.exe` works as
+before and only runs no programs. It takes a Windows 11 that can isolate programs as strictly as Lemma asks for. On any
+other, Lemma says so and never runs a program without that. It also runs none while it has the rights of an
+administrator.
 
 ## Use
 
@@ -47,13 +66,15 @@ Otherwise Lemma keeps it and asks you.
 | --- | --- |
 | `/persist`, `/persist off` | Keep working on the next question until it is settled, or not |
 | `/stop` or Ctrl+C | Stop the current answer |
-| `/pause`, `/resume` | Wait after the current step, go on |
+| `/pause`, `/resume` | Wait after the current step, also if that is a program, and go on |
 | `/resume 15m 10 $2` | Go on with more time, requests or dollars than before |
 | `/attempt` | Show the last work that is there although there is no answer |
 | `/now TEXT` | Add something to the question that is being answered or paused |
 | `/queue TEXT` | Ask something next. While an answer is coming, a plain message does the same |
 | `/web live`, `/web cached`, `/web off` | Choose [how far the model may look around](#the-web) |
 | `/sources` | Show what was looked up for this conversation |
+| `/permissions` | Choose [what the model may run by itself](#programs) |
+| `/python` | Show the last program of the model and what it printed |
 | `/research TEXT`, `/back` | Ask something in a new conversation that knows nothing of this one, and return |
 | `/limits` | See or change what Persist may use for one question |
 | `/status`, `/usage` | Show what is going on and what is left, or what this conversation has used |
@@ -76,9 +97,9 @@ you are signed out.
 
 - `live` is what you get unless you choose something else. `cached` uses only pages that OpenAI has kept from before.
   Anthropic has no such choice, so Lemma does not search there with `cached`. `off` offers no search at all.
-- **Whatever is in the conversation can get into a search**, in the model's own words. If something was said while the web
-  was off, Lemma asks you before that conversation can be used for a search. For a question on the side, `/research`
-  begins an empty one.
+- **Whatever is in the conversation can get into a search**, in the model's own words, and so can what a program has
+  printed. If something was said while the web was off, Lemma asks you before that conversation can be used for a search.
+  For a question on the side, `/research` begins an empty one.
 - `/web off` counts from the next request on, also in the middle of an answer. It cannot take back a search that has begun.
   It is remembered for new conversations. A version of Lemma from before there was a search forgets it if you change a
   setting there.
@@ -105,6 +126,41 @@ you are signed out.
 A source below an answer is where the model says that something comes from. It does not show that the source says so, that
 its theorem fits your case, or that anybody has checked it. A search result is not a page that was read, and an abstract
 is not the paper. That a search finds nothing does not show that something is new or open.
+
+### Programs
+
+If your Lemma [came with its Python](#with-python), the model can write programs to compute examples, look for
+counterexamples or test a formula, read what they print, and go on from there. `/permissions` says what it may do:
+
+| Mode | What it means |
+| --- | --- |
+| `auto` | The model runs programs when they help. This is what counts until you choose something else |
+| `ask` | You see each program before it runs. A yes is for this one program and this one time. Enter alone is a no |
+| `read-only` | The model runs nothing |
+
+The choice counts at once, also during an answer, and in every window that you open later. A window that is already open
+keeps its own. `ask` and `read-only` also stop a program that is running. A model cannot change the choice, and Persist
+does not widen it. A script runs programs only with `lemma run --compute`, whatever you have chosen here.
+
+A program sees Python's standard library, itself, a folder of its own and what Windows shows to every isolated program. It
+does not see your files, the folder in which you have started Lemma, your keys or your conversations. It has no network,
+no windows and no input. Its folder is kept while the model works on the same question and is deleted after that. If you
+leave with `/quit` in between, it is deleted as well, and Lemma tells the model. If the window was closed or Lemma has
+crashed, it stays until that question goes on and ends, or until a program runs for another one.
+
+| | |
+| --- | --- |
+| Kept by Windows | 1 GiB of memory for the program and everything that it starts, 4 processes at once |
+| Watched by Lemma, which ends the program shortly after | the time that the model has asked for, at most 5 minutes and never more than the question has left, twice that in processor time, 256 MiB or 2,000 files in its folder, 4 MiB of printed text. It also ends one that writes more than about 2 GiB in all, or that leaves less than 1 GiB free on the disk |
+| Not limited | how fast it reads and writes, how much of the processor it uses in its time, and memory that it only shares |
+
+The model reads at most 24 KiB of what a program prints and as much of its error messages, and is told if something was
+left out. Whatever a program finds is evidence for the cases that it has tried. It is no proof, and Lemma does not call an
+answer supported because of it. `ctypes`, `ssl`, `tkinter` and `winsound` do not work in there, and neither do `pbkdf2_hmac`
+and `scrypt` of `hashlib`, because they need the part of Windows that shows windows.
+
+If Lemma or the computer stops while a program is running, its result is lost. Lemma says that and never runs it again
+by itself. Looking at an old conversation runs nothing.
 
 ### Native Persist
 
@@ -202,6 +258,14 @@ error, and so does each source, as `lemma: source: ADDRESS "TITLE"`:
 lemma run --web live "Who proved that every odd number above 5 is a sum of three primes, and where?"
 ```
 
+It runs [programs](#programs) only with `--compute`. Nobody is there to ask, so that allows all that the model writes for
+this one question. If parts that it needs are missing, Lemma says so and asks nothing. If they turn out to be changed, the
+model is told that nothing can run:
+
+```powershell
+lemma run --compute "How many domino tilings does a 4 by 8 board have?"
+```
+
 `--auth api-key` means your OpenAI key unless you also name Anthropic. If what you say fits both your plan and your key,
 and neither was your last choice, Lemma sends nothing and asks you to say which one.
 
@@ -297,6 +361,10 @@ however sure the model is.
 - To use a ChatGPT plan, you sign in on OpenAI's page in your browser. Lemma receives your email address, an account
   number and tokens that it may use on your behalf. It never sees your password. OpenAI receives the name Lemma CLI and
   a random number that stands for this computer.
+- [Programs](#programs) of the model run on your computer. What they print goes to the provider, like everything else that
+  the model reads. A program can see in which folder it runs, and usually your Windows user name is a part of that. The
+  files of a program are in `compute` in Lemma's folder as long as a question goes on. The code and what the model has
+  read of the output stay in the conversation.
 - Accounts and keys stay in `%LOCALAPPDATA%\Lemma`, encrypted by Windows so that only your user account can read them.
 - Conversations are in the same folder, in `cli\conversations.db`. They contain your messages, the answers and what the
   model needs to go on, such as its encrypted reasoning. They contain no key, token or email address, unless you type
@@ -330,7 +398,8 @@ key of its own, from OpenAI or, with `--provider anthropic`, from Anthropic. It 
 that you saved for yourself, and it cannot see your conversations. `lemma key set --profile NAME --provider openai`
 saves one, and `status` and `remove` in the place of `set` look for it and delete it. [The protocol](docs/protocol.md)
 can start, stop and follow runs, save conversations for hosts that ask for that, let a model read and change what is
-open in a host that offers it, and let it search for questions that contain nothing private. It may still change.
+open in a host that offers it, and let it search for questions that contain nothing private. A model that answers a host
+cannot run programs through Lemma. It may still change.
 
 ## Development
 
@@ -343,7 +412,17 @@ cargo run --features demo -- --demo
 The tests contact nobody. The demo is a scripted model for trying Lemma without an account. A build without default
 features leaves out ChatGPT plans and works with API keys only.
 
+What isolates programs is a package of its own in `exec`, so that `lemma.exe` contains nothing of it. Tests that really run
+programs need a folder that `exec\package.ps1` has made:
+
+```powershell
+cargo test --locked -p lemma-exec
+$env:LEMMA_PACK = "C:\SOME\NEW\FOLDER"; cargo test --locked --test connections
+```
+
 ## License
 
 [Apache-2.0](LICENSE). The components in the Windows executable are listed in
-[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), those of `lemma-exec.exe` in
+[exec/THIRD-PARTY-NOTICES.txt](exec/THIRD-PARTY-NOTICES.txt) and those of its Python in
+[exec/PYTHON-NOTICES.txt](exec/PYTHON-NOTICES.txt).

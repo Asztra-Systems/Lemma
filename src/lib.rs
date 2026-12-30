@@ -7,6 +7,7 @@ pub mod chat;
 #[cfg(feature = "chatgpt")]
 pub mod chatgpt;
 pub mod cli;
+pub mod compute;
 pub mod connect;
 pub mod context;
 #[cfg(feature = "demo")]

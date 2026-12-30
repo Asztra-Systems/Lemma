@@ -1803,7 +1803,10 @@ fn offered(body: &str, tools: &[Tool]) -> Result<Tool, Refusal> {
     // There are a handful of tools, so what an earlier version called them may stay in memory, once.
     static EARLIER: Mutex<Vec<Tool>> = Mutex::new(Vec::new());
     let mut earlier = lock(&EARLIER);
-    let known = [REPORT, NOTE, RECALL].into_iter().chain(tools.iter().copied()).chain(workspace::known());
+    let known = [REPORT, NOTE, RECALL, crate::compute::PYTHON]
+        .into_iter()
+        .chain(tools.iter().copied())
+        .chain(workspace::known());
     let is_same = |tool: &Tool| (tool.name, tool.about, tool.schema) == (&*name, &*about, &*schema);
     if let Some(tool) = known.chain(earlier.iter().copied()).find(is_same) {
         return Ok(tool);

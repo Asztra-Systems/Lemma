@@ -14,6 +14,7 @@ use crate::provider::{Traits, Vendor};
 use crate::store::More;
 use crate::vault;
 use crate::web::Web;
+use crate::workspace::Permission;
 
 /// The content of `cli/settings.json`. Every build keeps what only another one can use.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,17 @@ pub struct Settings {
     /// How far a model may look around in public, as [`Web::word`] calls it. Missing as long as nobody has said so.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "word")]
     pub web: Option<String>,
+    /// What a model may do by itself in the terminal, see [`Settings::permission`]. Missing as long as nobody has said so.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "allowed")]
+    pub permission: Option<String>,
+}
+
+/// The words for what a model may do by itself, from the most to the least.
+pub const PERMISSIONS: [(&str, Permission); 3] =
+    [("auto", Permission::Auto), ("ask", Permission::Ask), ("read-only", Permission::ReadOnly)];
+
+pub fn permission_word(permission: Permission) -> &'static str {
+    PERMISSIONS.iter().find(|(_, one)| *one == permission).map_or("read-only", |(word, _)| word)
 }
 
 /// Whatever is no word at all is one that nobody knows.
@@ -40,6 +52,11 @@ fn word<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D:
         Value::String(word) => Some(word),
         _ => Some(Web::Off.word().into()),
     })
+}
+
+/// The same, and nothing is no word that anybody has chosen either.
+fn allowed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(Some(word(deserializer)?.unwrap_or_default()))
 }
 
 /// What Persist may use for one question.
@@ -127,6 +144,12 @@ impl Settings {
         self.web.as_deref().map_or(Web::Live, |word| Web::named(word).unwrap_or_default())
     }
 
+    /// What a model may do by itself in the terminal. A word that nobody knows allows nothing.
+    pub fn permission(&self) -> Permission {
+        let known = |word: &str| PERMISSIONS.iter().find(|(known, _)| *known == word).map(|(_, one)| *one);
+        self.permission.as_deref().map_or(Permission::Auto, |word| known(word).unwrap_or(Permission::ReadOnly))
+    }
+
     /// What was chosen for this way to pay.
     pub fn choice(&mut self, auth: Auth) -> &mut Option<Choice> {
         match auth {
@@ -182,9 +205,13 @@ impl Choice {
 }
 
 /// Settings that are missing count as no choice at all. Those that nobody can read count as that as well, but they can have
-/// said that the web is off.
+/// said that the web is off or that nothing may run.
 pub fn load(home: &Path) -> Settings {
-    let unreadable = || Settings { web: Some(Web::Off.word().into()), ..Settings::default() };
+    let unreadable = || Settings {
+        web: Some(Web::Off.word().into()),
+        permission: Some(permission_word(Permission::ReadOnly).into()),
+        ..Settings::default()
+    };
     match vault::read(&path(home)) {
         Ok(content) => serde_json::from_slice(&content).unwrap_or_else(|_| unreadable()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Settings::default(),
@@ -249,6 +276,27 @@ mod tests {
         assert_eq!((old.context, old.output, old.efforts.len()), (known.context, known.output, 1));
         let own = saved(serde_json::json!({"context": 50_000, "output": 8_000})).traits(Vendor::Anthropic);
         assert_eq!((own.context, own.output), (Some(50_000), Some(8_000)));
+    }
+
+    #[test]
+    fn only_a_known_word_allows_something() {
+        let of = |text: &str| serde_json::from_str::<Settings>(text).unwrap().permission();
+        assert_eq!(of("{}"), Permission::Auto);
+        for (word, permission) in PERMISSIONS {
+            assert_eq!(of(&format!(r#"{{"permission":"{word}"}}"#)), permission);
+            assert_eq!(permission_word(permission), word);
+        }
+        for text in
+            [r#"{"permission":"Auto"}"#, r#"{"permission":""}"#, r#"{"permission":1}"#, r#"{"permission":null}"#]
+        {
+            assert_eq!(of(text), Permission::ReadOnly, "{text}");
+        }
+        let home = std::env::temp_dir().join(format!("lemma-settings-{}-permission", std::process::id()));
+        assert_eq!(load(&home).permission(), Permission::Auto);
+        fs::create_dir_all(home.join("cli")).unwrap();
+        fs::write(path(&home), "{").unwrap();
+        assert_eq!(load(&home).permission(), Permission::ReadOnly, "nobody can tell what this has said");
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -334,8 +382,9 @@ mod tests {
         let file = home.join("cli/settings.json");
         for broken in ["", "{", "[7]", r#"{"api_key":{"model":7}}"#] {
             fs::write(&file, broken).unwrap();
-            // It can have said that the web is off.
-            let unreadable = Settings { web: Some("off".into()), ..Settings::default() };
+            // It can have said that the web is off, and that nothing may run.
+            let (web, permission) = (Some("off".into()), Some("read-only".into()));
+            let unreadable = Settings { web, permission, ..Settings::default() };
             assert_eq!(load(&home), unreadable, "{broken}");
         }
         update(&home, |settings| settings.auth = Some("api_key".into())).unwrap();

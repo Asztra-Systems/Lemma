@@ -8,7 +8,10 @@ license = "Apache-2.0"
 repository = "https://github.com/Asztra-Systems/Lemma"
 readme = "README.md"
 publish = false
-include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/tests/**/*.rs", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/docs/report.md", "/THIRD-PARTY-NOTICES.txt"]
+include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/src/**/*.py", "/tests/**/*.rs", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/docs/report.md", "/THIRD-PARTY-NOTICES.txt"]
+
+[workspace]
+members = ["exec"]
 
 [features]
 default = ["chatgpt"]
@@ -32,6 +35,8 @@ ureq = { version = "3", default-features = false, features = ["platform-verifier
 zeroize = { version = "1", features = ["serde"] }
 
 [target.'cfg(windows)'.dependencies]
+# Never with a feature: what builds the sandbox is a program of its own.
+lemma-exec = { path = "exec" }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -72,6 +77,7 @@ vt100 = "0.18"
 windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }

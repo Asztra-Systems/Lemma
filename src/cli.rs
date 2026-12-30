@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::anthropic::is_workspace;
 use crate::attempt::AttemptFile;
 use crate::chat;
+use crate::compute::{self, Compute};
 #[cfg(feature = "demo")]
 use crate::connect::Pick;
 use crate::connect::{self, Auth, Connection, Services, Wish};
@@ -25,6 +26,7 @@ use crate::settings::{self, Preset, duration};
 use crate::stdio::{self, Host};
 use crate::store::{self, Store};
 use crate::web::Web;
+use crate::workspace::Permission;
 
 #[cfg(feature = "chatgpt")]
 const PAYERS: &str = "  --auth chatgpt|api-key      Choose who pays, among what is already set up\n";
@@ -96,6 +98,8 @@ struct Options {
     attempt: Option<PathBuf>,
     /// How far the model may look around in public. Only for whoever says so, because a prompt can be anything.
     web: Web,
+    /// The model may run programs. Only for whoever says so, for the same reason and because nobody is there to ask.
+    compute: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -195,6 +199,8 @@ Options for run:
   --effort LEVEL              Let it think low, medium, high, xhigh or max
   --web live|cached|off       Let the model search the public web, or only what
                               its provider keeps of it. Off unless you say so
+  --compute                   Let the model run Python programs, isolated from
+                              the network and your files. Off unless you say so
   --time 15m                  End the run after this long (s, m, h, up to 24h)
   --max-requests N            End the run after N model requests
   --max-cost 0.50             Send nothing that could cost more dollars in all.
@@ -250,6 +256,13 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
             return 2;
         }
     };
+    let compute = match options.compute.then(|| computing(&connection, services.as_deref())).transpose() {
+        Ok(compute) => compute,
+        Err(why) => {
+            note(why);
+            return 2;
+        }
+    };
     if options.demo {
         note("demo, replies are scripted and no model is connected");
     }
@@ -285,12 +298,28 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
         let answers = connection.answers(options.mode).join(" · ");
         note(&screen::Look::Plain.own(&format!("{answers} · {}", auth.billing()[0])));
     }
-    let once = Once { prompt, mode: options.mode, limits, counts: options.demo, report, web: options.web, attempt };
+    let (web, mode) = (options.web, options.mode);
+    let once = Once { prompt, mode, limits, counts: options.demo, report, web, attempt, compute };
     let status = once::run(once, connection);
     if let Some(services) = services {
         settle(&services);
     }
     status
+}
+
+/// What the model needs to run programs. Nobody gets less than they have asked for without knowing.
+fn computing(connection: &Connection, services: Option<&Services>) -> Result<Compute, &'static str> {
+    let Some((services, install)) = services.and_then(|services| Some((services, services.compute.clone()?))) else {
+        return Err("This Lemma cannot run programs, so nothing was sent.");
+    };
+    if !connection.traits.tools {
+        return Err("Nobody has said that this model can use tools, so it could not run programs. Nothing was sent.");
+    }
+    let compute = Compute::new(install, &services.home, Permission::Auto);
+    match compute.trouble() {
+        Some(code) => Err(compute::unavailable(code)),
+        None => Ok(compute),
+    }
 }
 
 /// Shares the services and sees to it that a closing window does not cut off a renewal.
@@ -652,6 +681,7 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
             _ if attached.is_some() => return Err(unexpected(&argument)),
             "--" => literal = true,
             "--usage" => options.usage = true,
+            "--compute" => options.compute = true,
             "--demo" => options.demo = has_demo()?,
             "--persist" | "--native-persist" => {
                 let mode = if name == "--persist" { Mode::Persist } else { Mode::Native };

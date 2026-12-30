@@ -3,3 +3,6 @@
 # just the same.
 [env]
 LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE"
+# Without this the SDK in the helper reports every execution to Microsoft in a release build. The helper does not build without
+# it.
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }

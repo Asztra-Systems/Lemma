@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::attempt::AttemptFile;
+use crate::compute::{self, Compute, Kit};
 use crate::connect::{Auth, Connection};
 use crate::engine::{self, Control, Conversation, Event, Job, Limits, Mode, Tools, Work};
 use crate::os;
@@ -25,6 +26,8 @@ pub struct Once {
     pub web: Web,
     /// Gets the last work that is no answer. An empty file, or missing if nobody has asked for one.
     pub attempt: Option<AttemptFile>,
+    /// Lets the model run programs. Only for whoever says so, because nobody is there to ask.
+    pub compute: Option<Compute>,
 }
 
 pub fn run(mut once: Once, mut connection: Connection) -> i32 {
@@ -39,11 +42,10 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
     let mut answer = Answer { held: (once.mode != Mode::Usual).then(String::new), ..Answer::default() };
     let mut attempt =
         once.attempt.map(|file| Attempt { file, said: String::new(), last: String::new(), is_kept: true });
-    let job =
-        Job { provider: &mut *connection.provider, checker: connection.checker, control: &control, journal: None };
+    let kit = Kit { own: connection.checker.map(|own| own as _), compute: once.compute.as_ref() };
+    let job = Job { provider: &mut *connection.provider, checker: Some(&kit), control: &control, journal: None };
     let mut conversation = Conversation::default();
-    let tools = connection.checker.map(Tools::tools).unwrap_or_default();
-    let work = Work::begin_as(&mut conversation, once.prompt, tools, once.mode, &*job.provider);
+    let work = Work::begin_as(&mut conversation, once.prompt, kit.tools(), once.mode, &*job.provider);
     let outcome = engine::go_on(&mut conversation, work, job, &mut |event| {
         if let Some(report) = &mut once.report {
             report.take(&event);
@@ -195,7 +197,7 @@ impl Answer {
             // Nothing can add to the only question there is.
             Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } | Event::Drafted(_) | Event::Settled(..) => {}
             Event::Rolled(_) => note(screen::ROLLED),
-            Event::Hosted(_) => {}
+            Event::Hosted(event) => compute::line(event).iter().for_each(|line| note(line)),
             Event::Web(act) => act.words().iter().for_each(|words| note(words)),
             Event::Withheld => note(screen::WITHHELD),
             Event::Attempt(number) => {

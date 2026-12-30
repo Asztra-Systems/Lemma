@@ -119,6 +119,8 @@ pub enum Phase {
     Checking,
     /// Its provider looks around in public.
     Searching,
+    /// A program is running on this computer.
+    Computing,
 }
 
 /// What somebody may do in a panel.
@@ -830,6 +832,7 @@ impl Face {
             Phase::Answering => "Answering",
             Phase::Checking => "Checking",
             Phase::Searching => "Searching the web",
+            Phase::Computing => "Running Python",
         };
         let mut parts = vec![duration(seconds)];
         // An ordinary answer has no budget that anybody would have to watch.

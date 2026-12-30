@@ -38,6 +38,7 @@ fn services(scratch: &Scratch) -> (Services, Arc<Open>) {
         anthropic: "http://127.0.0.1:1".into(),
         native: false,
         executes: false,
+        compute: None,
     };
     (services, vault)
 }

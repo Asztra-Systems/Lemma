@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 use crate::cancel::Cancel;
 #[cfg(feature = "chatgpt")]
 use crate::chatgpt::{ChatGpt, Plan};
+use crate::compute::Install;
 use crate::engine::{Failure, Limits, Mode, Provider, Tool, Tools};
 use crate::http::Client;
 use crate::price::{self, Tariff};
@@ -54,6 +55,8 @@ pub struct Services {
     pub native: bool,
     /// Whether a host may run what a model has written.
     pub executes: bool,
+    /// What the command line needs to run programs by itself. Missing in a build without it. No host gets this.
+    pub compute: Option<Arc<Install>>,
 }
 
 impl Services {
@@ -77,8 +80,9 @@ impl Services {
             // Such a response can go on for a day, and OpenAI does not say how often it reads everything again. So nobody
             // can promise an amount that it keeps to. This stays off until somebody can.
             native: false,
-            // This takes an isolation that does not exist yet.
+            // No host can let a model run programs.
             executes: false,
+            compute: Install::own().map(Arc::new),
         })
     }
 

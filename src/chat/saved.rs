@@ -4,10 +4,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use super::programs::computes;
 use super::{Chat, Leave, Running, Transcript, allowed, menu_during, who};
 use crate::cancel::lock;
+use crate::compute::Kit;
 use crate::connect::{self, Auth, Payer};
-use crate::engine::{Draft, Event, Failure, Limits, Mode, Work};
+use crate::engine::{Draft, Event, Failure, Limits, Mode, Tools, Work};
 use crate::history::{self, Part};
 use crate::record::{Message, Recorder};
 use crate::report::{self, Plan, Report};
@@ -100,7 +102,8 @@ impl Chat {
 
     /// Reads the conversation as it was saved, after whoever had it before is gone.
     fn load(&mut self, store: &mut Store) -> Result<(), Failure> {
-        let tools = self.connection.as_ref().map(|connection| connection.tools()).unwrap_or_default();
+        let tools = self.connection.as_ref().map(|connection| self.kit(connection, Mode::Usual).tools());
+        let tools = tools.unwrap_or_default();
         let Some(open) = &mut self.open else { return Ok(()) };
         store.recover(&open.saved, &open.held).map_err(refused)?;
         self.conversation = store.history(&open.saved, tools).map_err(refused)?;
@@ -406,7 +409,7 @@ impl Chat {
         }
         let connection = self.connection.as_ref().expect("somebody pays");
         let mood = self.conversation.mood;
-        let tool = connection.tools();
+        let tool = self.kit(connection, mode).tools();
         let work = Work::begin_as(&mut self.conversation, message.text.clone(), tool, mode, &*connection.provider);
         self.conversation.mood.sealed |= !web.is_on();
         let persist = mode == Mode::Persist;
@@ -514,8 +517,39 @@ impl Chat {
     }
 
     /// Works until the question is finished or has to wait, with these to follow it. Returns whether there is an answer,
-    /// and what is to follow by then.
-    fn work(&mut self, begun: Begun, queued: Vec<Message>) -> Result<(bool, Vec<Message>), Leave> {
+    /// and what is to follow by then. If only a decision about a program is missing, this asks for it and goes on.
+    fn work(&mut self, mut begun: Begun, mut queued: Vec<Message>) -> Result<(bool, Vec<Message>), Leave> {
+        loop {
+            let (is_answered, is_asked, left) = self.work_on(begun, queued)?;
+            queued = left;
+            if !is_asked {
+                return Ok((is_answered, queued));
+            }
+            // If nothing waits any more, somebody has changed what is allowed meanwhile, and that decides.
+            let waiting = self.compute.as_ref().and_then(|compute| compute.take_waiting());
+            if let Some(waiting) = waiting
+                && !self.ask_about(waiting)?
+            {
+                self.note("The program was not started. /resume shows it again, and /stop ends this question.");
+                return Ok((false, queued));
+            }
+            // Like any other question that is paused, it goes on from what is saved.
+            let run = self.paused().and_then(|run| run.ok_or_else(|| refused("unknown_run")));
+            begun = match run.and_then(|run| self.reopen(&run, &More::default())) {
+                Ok(begun) => begun,
+                Err(failure) => {
+                    if let Some(compute) = &self.compute {
+                        compute.forget();
+                    }
+                    self.explain(&failure, Place::Conversation);
+                    return Ok((false, queued));
+                }
+            };
+        }
+    }
+
+    /// Returns whether there is an answer, whether only a decision about a program is missing, and what is to follow.
+    fn work_on(&mut self, begun: Begun, queued: Vec<Message>) -> Result<(bool, bool, Vec<Message>), Leave> {
         let Begun { owned, work, mode, limits, amendments, earlier } = begun;
         let persist = mode == Mode::Persist;
         let (web, why_not) = self.reach(mode, &limits);
@@ -528,7 +562,7 @@ impl Chat {
         control.set_web(web);
         self.paper.aside("\n");
         let number = self.paper.live.map_or(0, |live| {
-            live.set_menu(menu_during(connection.traits.tools, mode == Mode::Native, has_web));
+            live.set_menu(menu_during(connection.traits.tools, mode == Mode::Native, has_web, self.compute.is_some()));
             live.begin(control.clone(), persist || mode == Mode::Native)
         });
         let transcript = Arc::new(Mutex::new(Transcript::begin(self.paper, connection.auth, Some(control.clone()))));
@@ -539,6 +573,7 @@ impl Chat {
             can_persist: connection.traits.tools,
             is_native: mode == Mode::Native,
             home: self.services.as_ref().map(|services| services.home.clone()),
+            compute: self.compute.clone(),
             limits: allowed(&self.preset, connection),
             who: who(connection, mode),
             queued,
@@ -556,7 +591,13 @@ impl Chat {
         if report.is_some() {
             connection.provider.measure();
         }
-        let answerer = (&mut *connection.provider as _, connection.checker);
+        let compute = self.compute.clone().filter(|_| computes(connection, mode));
+        if let Some(compute) = &compute {
+            let transcript = transcript.clone();
+            compute.on_begin(Some(Arc::new(move || lock(&transcript).compute())));
+        }
+        let kit = Kit { own: connection.checker.map(|own| own as _), compute: compute.as_deref() };
+        let answerer = (&mut *connection.provider as _, Some(&kit as _));
         let mut unsent = 0;
         let show = &mut |event: Event<'_>| {
             unsent += u32::from(matches!(event, Event::Left(_)));
@@ -566,6 +607,9 @@ impl Chat {
             lock(&transcript).show(event);
         };
         let mut outcome = recorder.work(&mut self.conversation, work, answerer, &control, show);
+        if let Some(compute) = &compute {
+            compute.on_begin(None);
+        }
         let mut typed = self.keyboard.release();
         // The recorder can have been done before it heard of these.
         self.withdrawn.append(&mut typed.withdrawn);
@@ -628,6 +672,16 @@ impl Chat {
                 self.note("The report could not be written, so there is nothing more in it from here on.");
             }
         }
+        if let Some(compute) = compute.filter(|_| !outcome.is_open) {
+            // What its programs have written was for this question.
+            compute.clear();
+        }
+        // Then somebody gets to see what it is about, and this goes on right after that.
+        let is_asked = outcome.is_open && outcome.code.as_deref() == Some("approval_required");
+        if let Some(compute) = self.compute.as_ref().filter(|_| !is_asked) {
+            // A decision was for the program that was next, and nobody has to make one for a question that goes on otherwise.
+            compute.forget();
+        }
         let is_answer = is_answer(outcome.reason);
         if is_answer {
             self.cite(outcome.span());
@@ -637,7 +691,7 @@ impl Chat {
         outcome.unaddressed = unaddressed.saturating_sub(unsent);
         let ending = screen::ending(&outcome, self.vendor(), Place::Conversation);
         outcome.unaddressed = unaddressed;
-        if let Some(ending) = ending {
+        if let Some(ending) = ending.filter(|_| !is_asked) {
             let work = if outcome.requests > 1 { format!(" {}.", screen::work(&outcome)) } else { String::new() };
             let ending = format!("{ending}{work}");
             let is_problem = match outcome.reason {
@@ -662,10 +716,11 @@ impl Chat {
             if !outcome.is_open {
                 self.note("The end of this answer could not be saved.");
             }
-        } else if outcome.is_open && !matches!(outcome.code.as_deref(), Some("held" | "cost_uncounted")) {
+        } else if outcome.is_open && !is_asked && !matches!(outcome.code.as_deref(), Some("held" | "cost_uncounted")) {
             self.note(more_of(outcome.code.as_deref()).unwrap_or("Type /resume to go on with this question."));
         }
-        let is_over = outcome.is_lost || outcome.reason == Reason::Stopped || outcome.code.as_deref() == Some("held");
+        let is_over =
+            outcome.is_lost || is_asked || outcome.reason == Reason::Stopped || outcome.code.as_deref() == Some("held");
         if let Some(draft) = outcome.draft.filter(|_| !is_over) {
             self.note_draft(draft);
         }
@@ -682,7 +737,7 @@ impl Chat {
         }
         // Stop and Pause can also come after the last words of an answer.
         self.is_answered = is_answer && !outcome.is_lost && !grant.stopped && !grant.paused;
-        Ok((self.is_answered, typed.queued))
+        Ok((self.is_answered, is_asked, typed.queued))
     }
 
     /// Goes on with an unfinished question, or sends the ones that were held. Nothing else ever does. The words can say
@@ -751,7 +806,7 @@ impl Chat {
         };
         if run.is_native { connection.supports(mode, &run.limits) } else { connection.allows(&run.limits) }
             .map_err(refused)?;
-        let tool = connection.tools();
+        let tool = self.kit(connection, mode).tools();
         let reopened = store.extend(run, &open.saved, tool, connection.effort, None, more).map_err(refused)?;
         self.conversation = reopened.conversation;
         let Reopened { owned, work, limits, amendments, .. } = reopened;
@@ -807,7 +862,12 @@ impl Chat {
         };
         let mut end = end;
         match end() {
-            Ok(()) if paused > 0 => self.note("Ended. The conversation stays, and you can ask something else."),
+            Ok(()) if paused > 0 => {
+                if let Some(compute) = &self.compute {
+                    compute.clear();
+                }
+                self.note("Ended. The conversation stays, and you can ask something else.");
+            }
             Ok(()) => ended.iter().for_each(|run| self.note(&format!("Dropped: {}", run.prompt))),
             Err(failure) => self.explain(&failure, Place::Conversation),
         }

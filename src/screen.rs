@@ -740,6 +740,10 @@ fn meaning(code: &str) -> Option<Meaning> {
             None,
         ),
         // These are about saved conversations.
+        "approval_required" => (
+            "A program waits for you to say whether it may run.",
+            Some(("/resume", "to see it or /stop to end this question")),
+        ),
         "held" => ("Paused.", Some(("/resume", "to go on or /stop to end this question"))),
         "interrupted" => (
             "Lemma ended before this question was finished. Everything up to there is saved.",

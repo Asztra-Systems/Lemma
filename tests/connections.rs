@@ -33,6 +33,9 @@ mod actions;
 #[cfg(windows)]
 #[path = "connections/claude.rs"]
 mod claude;
+#[cfg(windows)]
+#[path = "connections/compute.rs"]
+mod compute;
 #[path = "connections/diagnostics.rs"]
 mod diagnostics;
 #[cfg(windows)]
@@ -136,6 +139,13 @@ fn run_tests() -> i32 {
     tests.extend(recovery::windows::TESTS.iter().chain(native::windows::TESTS).chain(web::windows::TESTS));
     #[cfg(windows)]
     tests.extend(claude::TESTS.iter().chain(panels::TESTS));
+    #[cfg(windows)]
+    tests.extend(compute::TESTS);
+    #[cfg(windows)]
+    match compute::pack() {
+        Some(_) => tests.extend(compute::REAL),
+        None => println!("{} tests need programs that really run, see compute.rs", compute::REAL.len()),
+    }
     fixture::run(&tests)
 }
 
@@ -147,6 +157,10 @@ fn services() -> io::Result<Services> {
     let vault = Arc::new(Open::at(&home, Some(home.join("../vault.log"))));
     vault.unprotected.store(std::env::var_os("LOCKED_OUT").is_some(), Ordering::SeqCst);
     Ok(Services {
+        #[cfg(windows)]
+        compute: compute::installed(&home),
+        #[cfg(not(windows))]
+        compute: None,
         #[cfg(feature = "chatgpt")]
         chatgpt: Arc::new(ChatGpt::new(
             home.clone(),

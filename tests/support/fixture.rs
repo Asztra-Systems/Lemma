@@ -12,8 +12,17 @@ use super::{PATIENCE, Scratch, isolate};
 /// Runs the named tests one after another, with the usual output and name filters.
 pub fn run(tests: &[(&str, fn())]) -> i32 {
     let filters: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
+    // With --part=1/3 this runs every third test, so that several of these programs can share the work.
+    let part = std::env::args().find_map(|argument| {
+        let (part, parts) = argument.strip_prefix("--part=")?.split_once('/')?;
+        Some((part.parse::<usize>().ok()?, parts.parse::<usize>().ok()?))
+    });
+    let (part, parts) = part.unwrap_or((1, 1));
     let chosen: Vec<_> = tests
         .iter()
+        .enumerate()
+        .filter(|(index, _)| index % parts + 1 == part)
+        .map(|(_, test)| test)
         .filter(|(name, _)| filters.is_empty() || filters.iter().any(|filter| name.contains(filter.as_str())))
         .collect();
     println!("\nrunning {} tests", chosen.len());

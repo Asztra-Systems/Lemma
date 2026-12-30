@@ -702,6 +702,8 @@ pub struct Reply {
     pub failed: bool,
     /// Something has been done about the question, and not only read.
     pub is_work: bool,
+    /// The same has come back for something else already.
+    pub is_known: bool,
 }
 
 /// Everything that a model can ask for besides what the engine itself offers.
@@ -1805,6 +1807,9 @@ pub fn go_on(
                     work.handled.retain(|call| !may_repeat(call) || has_result(conversation, &call.id));
                 }
                 // If the earlier window was not all here, nobody has seen these in it. The user can also have allowed more.
+                if let Some(note) = crate::compute::untold(conversation.active(), &served) {
+                    conversation.note(note);
+                }
                 for tool in served {
                     conversation.offer(tool);
                 }
@@ -2353,7 +2358,7 @@ fn serve(conversation: &mut Conversation, work: &mut Work, call: Call, served: R
     // Whoever tries the same again and again learns nothing, and neither does whoever tries what does not work.
     let is_same = |item: &Item, id: &str| matches!(item, Item::Result { call, output, .. } if call == id && *output == served.output);
     let is_known = |earlier: &Call| conversation.active().iter().any(|item| is_same(item, &earlier.id));
-    if !served.failed && !work.earlier(&call).any(is_known) {
+    if !served.failed && !served.is_known && !work.earlier(&call).any(is_known) {
         work.turn.learn();
         if served.is_work {
             work.turn.advance();

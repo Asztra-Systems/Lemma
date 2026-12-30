@@ -325,7 +325,13 @@ impl Hands {
             }
         };
         event["outcome"] = outcome.into();
-        Done::Served(Reply { event: event.to_string(), output, failed, is_work: spec.kind != Kind::Look })
+        Done::Served(Reply {
+            event: event.to_string(),
+            output,
+            failed,
+            is_work: spec.kind != Kind::Look,
+            is_known: false,
+        })
     }
 
     /// The name that a call with effects has for good.

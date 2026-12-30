@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::compute;
 use crate::connect::{Payer, Services};
 use crate::once::note;
 use crate::provider::Vendor;
@@ -82,6 +83,7 @@ pub fn parts(events: &[Shown], vendor: Option<Vendor>) -> Vec<Part> {
                 let (queries, url, pattern, found) = (seen.queries, seen.url, seen.pattern, seen.found);
                 Part::Note(Act { what, stage, queries, url, pattern, found }.words()?)
             }
+            "tool" => Part::Note(compute::line(&shown.body)?),
             "finished" | "paused" => {
                 let reason = store::reason(&seen.reason, seen.code.as_deref())?;
                 let (code, detail) = (seen.code.as_deref(), seen.detail.as_deref());

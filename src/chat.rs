@@ -4,6 +4,7 @@
 //! can reach a run that is waiting for its model. Ctrl+C arrives on a third one, and only that decides what it means.
 //! A terminal that can show more than lines gets a [place to write](crate::live) that stays, with a thread of its own.
 
+mod programs;
 mod public;
 mod saved;
 mod setup;
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use self::saved::HELD;
 use crate::cancel::{Cancel, lock};
+use crate::compute::{self, Compute};
 use crate::connect::{Auth, Connection, Services};
 use crate::engine::{Control, Conversation, Event, Failure, Limits, Mode};
 use crate::history;
@@ -29,6 +31,7 @@ use crate::screen::{self, Escaper, Line, Look, Place, Wrap};
 use crate::settings::{self, Choice};
 use crate::store::Store;
 use crate::web::Web;
+use crate::workspace::Permission;
 
 /// Longer lines are hard to read.
 const PROSE: usize = 97;
@@ -69,6 +72,8 @@ const HELP: &str = "\
 /research TEXT Look into something without anything else from this conversation
 /back          Go back from there
 /sources       Show what was looked up, and what became of it
+/permissions   Choose what the model may run by itself: auto, ask or read-only
+/python        Show the last program of the model and what it printed
 /now TEXT      Add this to the question that is being answered or paused
 /queue TEXT    Ask this next. During an answer, plain messages do the same
 /status        Show what is going on, who pays and what is left
@@ -115,10 +120,13 @@ pub fn run(
         here: None,
         is_turned_down: false,
         aside: None,
+        compute: None,
         log,
     };
     if let Some(services) = &chat.services {
         let settings = settings::load(&services.home);
+        let compute = |install| Arc::new(Compute::new(install, &services.home, settings.permission()));
+        chat.compute = services.compute.clone().map(compute);
         (chat.web, chat.preset) = (settings.web(), settings.persist);
     }
     let problem = match id.map(|id| chat.open(id)) {
@@ -201,6 +209,8 @@ struct Chat {
     is_turned_down: bool,
     /// The conversation that a question with one of its own has left behind.
     aside: Option<public::Aside>,
+    /// Runs programs of the model, as far as somebody allows that. Missing in a build without it.
+    compute: Option<Arc<Compute>>,
     /// Missing if nobody has asked for one.
     log: Option<Log>,
 }
@@ -302,6 +312,9 @@ impl Chat {
         offer(connection.is_some() && has_accounts, "/research", "Look into something without the rest of this");
         offer(self.aside.is_some(), "/back", "Go back to the conversation from before");
         offer(self.open.is_some() && has_accounts, "/sources", "Show what was looked up, and what became of it");
+        offer(self.compute.is_some(), "/permissions", "Choose what the model may run by itself");
+        let has_run = self.compute.as_ref().is_some_and(|compute| compute.last().is_some());
+        offer(has_run, "/python", "Show the last program and what it printed");
         offer(connection.is_some(), "/status", "Show what is going on, who pays and what is left");
         offer(connection.is_some() && self.open.is_some(), "/usage", "Show what this conversation has used");
         offer(self.open.is_some(), "/attempt", "Show the last work on a question that has no answer");
@@ -319,6 +332,7 @@ impl Chat {
             state.push(format!("up to {}", screen::either(&screen::limits(&self.limits()))));
         }
         state.extend(web.map(str::to_owned));
+        state.extend(self.permission_state().map(str::to_owned));
         if self.aside.is_some() {
             state.push("/back to the other conversation".into());
         }
@@ -352,6 +366,7 @@ impl Chat {
             });
             state.extend(limits.iter().map(String::as_str));
             state.extend(self.web_state());
+            state.extend(self.permission_state());
             state.extend(self.aside.as_ref().map(|_| "/back"));
             state.push("/help");
             let billing = connection.auth.map_or(&[][..], Auth::billing);
@@ -381,7 +396,8 @@ impl Chat {
             }
             // These have panels, and those say everything.
             let is_panel = matches!(command, Command::Account | Command::Model | Command::Effort);
-            let is_panel = is_panel || matches!(command, Command::Limits | Command::Web) && rest(&text).is_empty();
+            let is_panel = is_panel
+                || matches!(command, Command::Limits | Command::Web | Command::Permissions) && rest(&text).is_empty();
             // What it asks is shown as a question.
             let is_panel = is_panel || command == Command::Research && !rest(&text).is_empty();
             if !is_panel && command != Command::Quit {
@@ -420,6 +436,7 @@ impl Chat {
             Command::Sources,
             Command::Back,
             Command::Status,
+            Command::Permissions,
             Command::Help,
             Command::Quit,
         ];
@@ -437,6 +454,8 @@ impl Chat {
             Some(Command::Limits) => self.set_limits(rest(&line)),
             Some(Command::Web) => self.set_web(rest(&line))?,
             Some(Command::Research) => self.research(rest(&line))?,
+            Some(Command::Permissions) => self.set_permission(rest(&line))?,
+            Some(Command::Python) => self.show_program(),
             Some(Command::Sources) => self.sources(),
             Some(Command::Back) => self.back(),
             Some(Command::Queue) => match rest(&line) {
@@ -601,6 +620,7 @@ impl Chat {
         };
         let mut lines = vec![self.paper.look.own(&who(connection, self.mode)), persist + &self.why_no_dollars()];
         lines.extend(self.services.is_some().then(|| self.web_status()));
+        lines.extend(self.permission_status());
         lines.extend(self.standing());
         if self.paper.look == Look::Plain && std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
             lines.push("There are no colors here, because NO_COLOR is set.".into());
@@ -645,6 +665,10 @@ enum Command {
     Web,
     /// What follows it is a question for a conversation of its own.
     Research,
+    /// What follows it is what the model may do by itself.
+    Permissions,
+    /// The last program of the model.
+    Python,
     Sources,
     Back,
     Status,
@@ -702,6 +726,7 @@ impl Command {
             "/usage" => Self::Usage,
             "/status" => Self::Status,
             "/sources" => Self::Sources,
+            "/python" => Self::Python,
             "/back" => Self::Back,
             "/model" => Self::Model,
             "/effort" => Self::Effort,
@@ -716,6 +741,7 @@ impl Command {
                 "/resume" => Self::Resume,
                 "/web" => Self::Web,
                 "/research" => Self::Research,
+                "/permissions" => Self::Permissions,
                 _ => Self::Unknown,
             },
         })
@@ -789,6 +815,15 @@ impl Paper {
             line => format!("  {}\n", style(line)),
         };
         self.aside(&lines.map(indented).collect::<String>());
+    }
+
+    /// Shows a program or what it has printed, so that nobody takes a line of it for one of ours.
+    fn code(self, text: &str) {
+        let lines = programs::visible(text).lines().map(|line| format!("│ {line}\n")).collect::<String>();
+        if self.live.is_some() || self.watched == Watched::Nothing {
+            return self.say(&lines);
+        }
+        self.aside(&screen::escape(&lines));
     }
 
     /// How wide a line of text may be. The last column stays free, because some terminals wrap once it is filled.
@@ -904,7 +939,13 @@ impl Transcript {
                 self.paper.note(screen::ROLLED);
                 self.wait();
             }
-            Event::Hosted(_) => {}
+            Event::Hosted(event) => {
+                if let Some(line) = compute::line(event) {
+                    self.end_line();
+                    self.paper.note(&line);
+                    self.wait();
+                }
+            }
             Event::Withheld => {
                 self.end_line();
                 self.paper.note(screen::WITHHELD);
@@ -1056,7 +1097,7 @@ enum Listener {
         ask: Ask,
         is_shown: bool,
     },
-    Run(Running),
+    Run(Box<Running>),
     /// Something that only Ctrl+C can end.
     Work(Cancel),
 }
@@ -1076,6 +1117,7 @@ struct Running {
     is_native: bool,
     /// Where the settings are, if there are any.
     home: Option<PathBuf>,
+    compute: Option<Arc<Compute>>,
     /// What Persist may use if somebody turns it on now.
     limits: Limits,
     /// Who answers and who pays.
@@ -1216,7 +1258,7 @@ impl Keyboard {
             // Ctrl+C was faster than this.
             run.stop();
         }
-        state.listener = Listener::Run(run);
+        state.listener = Listener::Run(Box::new(run));
         self.shared.changed.notify_all();
     }
 
@@ -1224,7 +1266,7 @@ impl Keyboard {
         let Listener::Run(run) = std::mem::take(&mut self.shared.lock().listener) else {
             panic!("no run is being watched");
         };
-        run
+        *run
     }
 }
 
@@ -1512,9 +1554,15 @@ impl Reader {
         drop(state);
         let Some(Reply { mut text, about }) = reply else { return };
         let live = self.paper.live;
-        if let About::Web(Some(home)) = &about
-            && settings::update(home, |all| all.web = Some(Web::Off.word().into())).is_err()
-        {
+        let is_kept = match &about {
+            About::Web(Some(home)) => settings::update(home, |all| all.web = Some(Web::Off.word().into())).is_ok(),
+            About::Permission(Some(home), permission) => {
+                let word = settings::permission_word(*permission).to_owned();
+                settings::update(home, |all| all.permission = Some(word)).is_ok()
+            }
+            _ => true,
+        };
+        if !is_kept {
             text += " This could not be saved, so it counts for this window only.";
         }
         // Nobody is told that something is so before it is.
@@ -1625,6 +1673,8 @@ enum About {
     Persist,
     /// The web is off from now on, and these settings should say so.
     Web(Option<PathBuf>),
+    /// The model may do this by itself from now on, and these settings should say so.
+    Permission(Option<PathBuf>, Permission),
     /// This has to wait for the end of the question.
     Unsent(String),
     /// These words were added to the question.
@@ -1659,11 +1709,15 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             Reply::late(words.to_owned())
         });
     }
-    let about = match command {
-        Some(Command::Persist(_)) => About::Persist,
-        Some(Command::Web) if rest(&message) == Web::Off.word() => About::Web(run.home.clone()),
-        Some(Command::Research) => About::Unsent(message.clone()),
-        _ => About::Other,
+    let permission = programs::named(rest(&message)).filter(|_| run.compute.is_some());
+    let about = match (command, permission) {
+        (Some(Command::Permissions), Some(permission)) => About::Permission(run.home.clone(), permission),
+        (command, _) => match command {
+            Some(Command::Persist(_)) => About::Persist,
+            Some(Command::Web) if rest(&message) == Web::Off.word() => About::Web(run.home.clone()),
+            Some(Command::Research) => About::Unsent(message.clone()),
+            _ => About::Other,
+        },
     };
     let text = match command {
         None if message.trim().is_empty() => return None,
@@ -1715,11 +1769,25 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             "This was not sent, because it needs a conversation of its own. Send it once this answer is finished."
                 .into()
         }
+        // Nobody waits for the disk or for the model with this.
+        Some(Command::Permissions) => match (&run.compute, permission) {
+            (Some(compute), Some(permission)) => {
+                compute.allow(permission);
+                programs::allowed(permission).into()
+            }
+            (Some(_), None) => "Type /permissions auto, /permissions ask or /permissions read-only.".into(),
+            (None, _) => "This Lemma came without the parts that run programs.".into(),
+        },
+        Some(Command::Python) => "/python shows the last program once this answer is finished.".into(),
         Some(Command::Sources) => "/sources shows everything once this answer is finished.".into(),
         Some(Command::Now) => "Type /now and what you want to add.".into(),
         Some(Command::Pause) => {
             run.control.pause();
-            "Pausing. What is on its way still arrives.".into()
+            if run.compute.as_ref().is_some_and(|compute| compute.is_running()) {
+                "Pausing once the program has ended. /stop ends it now.".into()
+            } else {
+                "Pausing. What is on its way still arrives.".into()
+            }
         }
         Some(Command::Stop) => {
             run.stop();
@@ -1740,6 +1808,9 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
         Some(Command::Persist(true)) => {
             let (before, had_web) = (run.control.grant().cost, run.searches());
             run.set_persist(true);
+            if let Some(compute) = &run.compute {
+                compute.shorten(run.control.grant().deadline);
+            }
             let limits = allowance(&run.control).join(", ");
             let is_late = run.control.grant().cost != before;
             let late = if is_late { " The request on its way is not held to the amount." } else { "" };
@@ -1756,7 +1827,7 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             "Persist off. No further attempt will start.".into()
         }
         Some(_) => "While an answer is running you can use /stop, /pause, /now, /queue, /status, /limits, /persist, \
-                /persist off, /web off and /quit."
+                /persist off, /web off, /permissions and /quit."
             .into(),
     };
     Some(Reply { text, about })
@@ -1788,7 +1859,7 @@ fn moved(run: &mut Running, name: &str, how: Move) -> Option<Reply> {
 }
 
 /// The commands that can be used while there is an answer to wait for.
-fn menu_during(can_persist: bool, is_native: bool, has_web: bool) -> Vec<Entry> {
+fn menu_during(can_persist: bool, is_native: bool, has_web: bool, computes: bool) -> Vec<Entry> {
     let entry = |name, about| Entry { name, about, takes_text: matches!(name, "/now" | "/queue") };
     let mut menu = vec![
         entry("/stop", "Stop this answer, like Ctrl+C"),
@@ -1802,6 +1873,10 @@ fn menu_during(can_persist: bool, is_native: bool, has_web: bool) -> Vec<Entry> 
     }
     if has_web {
         menu.push(entry("/web off", "Let no further request look anything up"));
+    }
+    if computes {
+        menu.push(entry("/permissions ask", "Show me each program first, and stop what is running"));
+        menu.push(entry("/permissions read-only", "Run nothing, and stop what is running"));
     }
     menu.push(entry("/status", "Show what is going on, who pays and what is left"));
     menu.push(entry("/limits", "Show what is left for this question"));
@@ -1851,6 +1926,7 @@ mod tests {
             can_persist: true,
             is_native: false,
             home: None,
+            compute: None,
             limits: Limits::standard(true),
             who: String::new(),
             queued: Vec::new(),

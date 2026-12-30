@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::compute::PYTHON;
 use crate::engine::{Conversation, Item, PERSIST_ON, REPORT, Tool, Usage, allows_web};
 use crate::web::{self, Research, Source};
 use crate::workspace;
@@ -294,7 +295,7 @@ pub fn roll<E>(
     // What a host has offered once can be over by now, and here it is not a part of the history any more.
     let is_needed = |tool: &Tool| {
         ![REPORT.name, NOTE.name, RECALL.name].contains(&tool.name)
-            && (is_served(tool) || workspace::spec(tool.name).is_none())
+            && (is_served(tool) || workspace::spec(tool.name).is_none() && tool.name != PYTHON.name)
     };
     let tools: Vec<Tool> = conversation
         .active()
