@@ -684,6 +684,8 @@ fn what_could_not_be_saved_is_still_there() {
     gate.open();
     assert_eq!(count(queued), Ok(1), "{}", window.terminal.text());
     window.interrupt();
+    // Before that, the command would be about the question that is just ending.
+    window.shows("Type /resume to send it after all");
     window.send("/resume");
     window.shows("You said queued before.");
     let asked: Vec<_> = world.questions().iter().map(|question| said(question).pop().unwrap()).collect();

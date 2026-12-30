@@ -294,8 +294,8 @@ pub fn roll<E>(
     let is_served = |tool: &Tool| task.served.iter().any(|served| served.name == tool.name);
     // What a host has offered once can be over by now, and here it is not a part of the history any more.
     let is_needed = |tool: &Tool| {
-        ![REPORT.name, NOTE.name, RECALL.name].contains(&tool.name)
-            && (is_served(tool) || workspace::spec(tool.name).is_none() && tool.name != PYTHON.name)
+        ![REPORT.name, NOTE.name, RECALL.name, PYTHON.name].contains(&tool.name)
+            && (is_served(tool) || workspace::spec(tool.name).is_none())
     };
     let tools: Vec<Tool> = conversation
         .active()
@@ -919,6 +919,27 @@ mod tests {
             assert!(
                 conversation.mood.sealed && conversation.active().iter().any(|item| said(item).contains("Which one?"))
             );
+        }
+    }
+
+    /// The tool as an earlier version has described it ends with its window.
+    #[test]
+    fn a_new_window_has_the_tool_for_programs_as_it_is_now() {
+        for served in [vec![PYTHON], vec![]] {
+            let mut conversation = Conversation::default();
+            conversation.items.push(Item::Offer(Tool { about: "as it was", ..PYTHON }));
+            conversation.items.push(Item::User("Is it so?".into()));
+            let (question, served) = (conversation.last(), &*served);
+            let task =
+                Task { question, added: &[], findings: &[], persist: false, changes: false, served, is_halfway: false };
+            let room = Room { context: 40_000, output: 4_000, base: 100, tools: true };
+            roll::<()>(&mut conversation, &task, &room, false, &|_, _| Ok(Vec::new())).unwrap();
+            served.iter().for_each(|tool| conversation.offer(*tool));
+            let offers = conversation.active().iter().filter_map(|item| match item {
+                Item::Offer(tool) if tool.name == PYTHON.name => Some(tool.about),
+                _ => None,
+            });
+            assert_eq!(offers.collect::<Vec<_>>(), served.iter().map(|tool| tool.about).collect::<Vec<_>>());
         }
     }
 

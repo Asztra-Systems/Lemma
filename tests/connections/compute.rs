@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use lemma::compute::Install;
+use lemma::compute::{Index, Install};
 use lemma_exec::supervise::Helper;
 
 use support::window::Window;
@@ -24,6 +24,8 @@ pub const REAL: &[(&str, fn())] = tests![
     every_provider_and_payer_gets_the_same_results,
     files_stay_for_one_question_and_no_longer,
     every_end_has_its_own_name,
+    the_compiled_modules_of_python_work,
+    a_program_can_share_its_work_among_processes,
     nothing_outside_can_be_reached,
     somebody_decides_about_each_program,
     a_question_that_is_ended_while_it_waits_leaves_no_files,
@@ -41,8 +43,9 @@ pub const REAL: &[(&str, fn())] = tests![
 ];
 
 /// What the model does next.
-enum Next {
+pub enum Next {
     Run(String, u64),
+    With(Vec<String>, String),
     Say(String),
     Report,
 }
@@ -51,7 +54,7 @@ fn run(code: &str) -> Next {
     Next::Run(code.into(), 30)
 }
 
-fn say_so(text: impl Into<String>) -> Next {
+pub fn say_so(text: impl Into<String>) -> Next {
     Next::Say(text.into())
 }
 
@@ -87,6 +90,11 @@ fn follow(next: impl Fn(&str, &[Value]) -> Next, dialect: Dialect, body: &Value,
             let calls = Vec::leak(vec![(name, "run_python", &*Vec::leak(vec![words]))]);
             Turn { calls, tokens: (10, 5), ..Turn::default() }
         }
+        Next::With(packages, code) => {
+            let words = leak(json!({"code": code, "packages": packages, "seconds": 60}).to_string());
+            let calls = Vec::leak(vec![(name, "run_python", &*Vec::leak(vec![words]))]);
+            Turn { calls, tokens: (10, 5), ..Turn::default() }
+        }
         Next::Report => Turn {
             text: &["That is what the experiments have shown."],
             calls: &[("finish", "report", &["{\"status\":\"complete\"}"])],
@@ -96,7 +104,7 @@ fn follow(next: impl Fn(&str, &[Value]) -> Next, dialect: Dialect, body: &Value,
     dialect.play(reply, &turn);
 }
 
-fn scripted(next: impl Fn(&str, &[Value]) -> Next + Send + Sync + 'static) -> World {
+pub fn scripted(next: impl Fn(&str, &[Value]) -> Next + Send + Sync + 'static) -> World {
     let world = play(move |dialect, body, reply| follow(&next, dialect, body, reply));
     world.choose("api_key", |_| {});
     world
@@ -106,12 +114,12 @@ pub fn pack() -> Option<PathBuf> {
     std::env::var_os("LEMMA_PACK").map(PathBuf::from)
 }
 
-fn sum(path: &Path) -> [u8; 32] {
+pub fn sum(path: &Path) -> [u8; 32] {
     lemma_exec::place::sum(&mut fs::File::open(path).unwrap()).unwrap()
 }
 
 /// Has the children of this world use these parts.
-fn install(world: &World, helper: &Path, hash: [u8; 32], runtime: &Path, listing: [u8; 32]) {
+pub fn install(world: &World, helper: &Path, hash: [u8; 32], runtime: &Path, listing: [u8; 32]) {
     let parts = json!({"helper": helper, "hash": hash, "runtime": runtime, "listing": listing});
     fs::write(world.scratch.path().join("compute.json"), parts.to_string()).unwrap();
 }
@@ -122,10 +130,16 @@ pub fn installed(home: &Path) -> Option<Arc<Install>> {
     let path = |name: &str| PathBuf::from(parts[name].as_str().unwrap());
     let hash = |name: &str| serde_json::from_value(parts[name].clone()).unwrap();
     let helper = Helper { path: path("helper"), hash: hash("hash") };
-    Some(Arc::new(Install::new(helper, path("runtime"), hash("listing"))))
+    let mut install = Install::new(helper, path("runtime"), hash("listing"));
+    if let Some(url) = parts["index"].as_str() {
+        let (names, files) = (format!("{url}/simple/"), format!("{url}/files/"));
+        install.index = Index { names, files, is_local: true, free: parts["free"].as_u64().unwrap() };
+        install.known = home.join("../known.txt");
+    }
+    Some(Arc::new(install))
 }
 
-fn with_pack(world: World) -> World {
+pub fn with_pack(world: World) -> World {
     let pack = pack().unwrap();
     let (helper, runtime) = (pack.join("exec/lemma-exec.exe"), pack.join("python"));
     install(&world, &helper, sum(&helper), &runtime, sum(&runtime.join("runtime.txt")));
@@ -134,7 +148,7 @@ fn with_pack(world: World) -> World {
 
 /// Nobody works with the helper or Python any more. Windows lets nobody open a program for writing while it runs.
 #[track_caller]
-fn is_quiet() {
+pub fn is_quiet() {
     let start = Instant::now();
     for name in ["exec/lemma-exec.exe", "python/python.exe"] {
         while fs::OpenOptions::new().write(true).open(pack().unwrap().join(name)).is_err() {
@@ -144,13 +158,13 @@ fn is_quiet() {
     }
 }
 
-fn is_running() -> bool {
+pub fn is_running() -> bool {
     fs::OpenOptions::new().write(true).open(pack().unwrap().join("python/python.exe")).is_err()
 }
 
 /// Waits for this, wherever its lines break.
 #[track_caller]
-fn sees(window: &mut Window, text: &str) {
+pub fn sees(window: &mut Window, text: &str) {
     let flat = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
     window.until(text, |window| flat(window.terminal.text()).contains(text));
 }
@@ -164,16 +178,16 @@ fn left(world: &World) -> usize {
     fs::read_dir(world.home().join("compute/runs")).map(|entries| entries.count()).unwrap_or(0)
 }
 
-fn once(world: &World, more: &[&str], question: &str) -> support::Finished {
+pub fn once(world: &World, more: &[&str], question: &str) -> support::Finished {
     finish(&mut world.lemma(&[&["run", "--auth", "api-key"], more, &[question]].concat()), b"")
 }
 
-fn bodies(world: &World) -> Vec<Value> {
+pub fn bodies(world: &World) -> Vec<Value> {
     world.questions().iter().map(Received::json).collect()
 }
 
 /// The results that the last request has carried.
-fn results(world: &World) -> Vec<Value> {
+pub fn results(world: &World) -> Vec<Value> {
     told(Dialect::Responses, bodies(world).last().unwrap()).1
 }
 
@@ -469,9 +483,9 @@ fn every_end_has_its_own_name() {
             "disk",
         ),
         ("import os\nprint('y', os.listdir())\nos._exit(4)", 30, "nonzero_exit", "y []"),
-        // Three that are busy at once use what one may have in all its time before that is over.
+        // Four that are busy at once use what one may have in all its time before that is over.
         (
-            "import subprocess, sys\nprint('busy')\nfor _ in range(2): subprocess.Popen([sys.executable, '-c', 'while True: pass'])\nwhile True: pass",
+            "import subprocess, sys\nprint('busy')\nfor _ in range(3): subprocess.Popen([sys.executable, '-c', 'while True: pass'])\nwhile True: pass",
             8,
             "cpu_limit",
             "busy",
@@ -485,6 +499,17 @@ fn every_end_has_its_own_name() {
             30,
             "completed",
             "",
+        ),
+        ("print('grow')\nall = []\nwhile True: all.append(bytearray(1 << 20))", 60, "memory_limit", "grow"),
+        ("print('dict')\nall = {}\nfor n in range(10**9): all[n] = (n,)", 60, "memory_limit", "dict"),
+        ("try: x = bytearray(7 << 30)\nexcept MemoryError: print('caught')\n1 / 0", 30, "exception", "caught"),
+        ("import tkinter", 30, "exception", ""),
+        // As NumPy says it, with what it wanted.
+        (
+            "class More(MemoryError): pass\nprint('more')\nraise More((20_000, 20_000), 'float64')",
+            30,
+            "memory_limit",
+            "more",
         ),
     ];
     let world = with_pack(scripted(|_, results| match cases_of(results.len()) {
@@ -504,12 +529,156 @@ fn every_end_has_its_own_name() {
     let seen = results(&world);
     assert_eq!([&seen[4]["exit_code"], &seen[7]["exit_code"]], [3, 4]);
     assert_eq!([&seen[1]["exception"], &seen[10]["exception"]], ["ZeroDivisionError", "SyntaxError"]);
+    // Whoever has used up all memory still hears that, and nothing of how Lemma starts a program.
+    for at in [14, 15] {
+        let said = seen[at]["stderr"].as_str().unwrap();
+        assert!(said.trim_end().ends_with("MemoryError") && !said.contains("lemma_run"), "{said}");
+    }
+    let about = |at: usize| seen[at]["about"].as_str().unwrap();
+    assert!(!about(16).contains("nearly all"), "{}", seen[16]);
+    assert!(about(17).contains("not here") && !about(17).contains("`packages`"), "{}", seen[17]);
     assert_eq!([&seen[9]["truncated"], &seen[5]["truncated"]], [true, true]);
     assert_eq!(left(&world), 0);
     is_quiet();
 }
 
 static CASES: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// None of this needs a desktop, and Python as it is published fails at it where there is none.
+fn the_compiled_modules_of_python_work() {
+    const CODE: &str = r#"
+import _ctypes, ctypes, ctypes.util, json, os, platform, sys
+from ctypes import POINTER, c_double, c_int, c_int64, c_ushort, c_void_p
+assert ctypes.WinDLL('kernel32').GetCurrentProcessId() == os.getpid()
+order = ctypes.CFUNCTYPE(c_int, POINTER(c_int), POINTER(c_int))(lambda x, y: x[0] - y[0])
+numbers = (c_int * 6)(5, 1, 4, 2, 6, 3)
+ctypes.cdll.ucrtbase.qsort.restype = None
+ctypes.cdll.ucrtbase.qsort(numbers, 6, ctypes.sizeof(c_int), order)
+assert list(numbers) == [1, 2, 3, 4, 5, 6]
+class Pair(ctypes.Structure):
+    _fields_ = [('x', c_double), ('n', c_int64)]
+assert ctypes.sizeof(Pair) == 16 and Pair(1.5, 7).n == 7
+convert = ctypes.OleDLL('oleaut32').VariantChangeType
+convert.argtypes = [c_void_p, c_void_p, c_ushort, c_ushort]
+try:
+    convert(None, None, 0, 9999)
+    raise AssertionError('no error')
+except OSError as error:
+    assert error.winerror & 0xffffffff == 0x80070057, error
+# A method of COM that fails is the one place where it calls the function whose library was changed. To see that it does,
+# another function stands in for it once, in the list of what the file has imported.
+class Guid(ctypes.Structure):
+    _fields_ = [('bytes', ctypes.c_ubyte * 16)]
+def failing():
+    about = c_void_p()
+    ctypes.OleDLL('oleaut32').CreateErrorInfo(ctypes.byref(about))
+    kind = ctypes.WINFUNCTYPE(ctypes.HRESULT, POINTER(Guid), POINTER(c_void_p))
+    unknown = Guid.from_buffer_copy(bytes(range(16)))
+    query = kind(0, 'QueryInterface', ((1, 'riid'), (1, 'found')), unknown)
+    try:
+        query(about, ctypes.byref(unknown), ctypes.byref(c_void_p()))
+        raise AssertionError('no error')
+    except _ctypes.COMError as error:
+        assert error.hresult & 0xffffffff == 0x80004002, error
+failing()
+kernel = ctypes.WinDLL('kernel32')
+kernel.GetModuleHandleW.restype = kernel.GetProcAddress.restype = c_void_p
+kernel.GetProcAddress.argtypes = [c_void_p, ctypes.c_char_p]
+real = kernel.GetProcAddress(kernel.GetModuleHandleW('combase.dll'), b'ProgIDFromCLSID')
+base = kernel.GetModuleHandleW('_ctypes.pyd')
+def number(at, size=4):
+    return int.from_bytes(ctypes.string_at(base + at, size), 'little')
+at, slots = number(number(60) + 144), []
+while number(at + 12):
+    if ctypes.string_at(base + number(at + 12)) == b'api-ms-win-core-com-l1-1-0.dll':
+        slots.append(base + number(at + 16))
+    at += 20
+[slot] = slots
+assert c_void_p.from_address(slot).value == real
+calls = []
+stand_in = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, c_void_p)(lambda *_: calls.append(1) or -1)
+kernel.VirtualProtect.argtypes = [c_void_p, ctypes.c_size_t, ctypes.c_ulong, POINTER(ctypes.c_ulong)]
+before = ctypes.c_ulong()
+assert kernel.VirtualProtect(slot, 8, 4, ctypes.byref(before))
+c_void_p.from_address(slot).value = ctypes.cast(stand_in, c_void_p).value
+failing()
+c_void_p.from_address(slot).value = real
+assert calls == [1], calls
+# The desktop stays out of reach, and asking for it is an ordinary error.
+for name in ('user32', 'ole32', 'shell32'):
+    try:
+        ctypes.WinDLL(name)
+        raise AssertionError(name)
+    except OSError:
+        pass
+assert ctypes.util.find_library('kernel32').lower().endswith('kernel32.dll')
+assert platform.system() == 'Windows' and platform.platform().startswith('Windows-') and platform.machine() == 'AMD64'
+assert '_wmi' not in sys.builtin_module_names and os.environ['OPENBLAS_NUM_THREADS'] == '2'
+print('all of it')
+json.loads('{')
+"#;
+    // Whoever prints an error on its own, or a path in quotes, says no more about this computer either.
+    const PRINTS: &str = "import json, logging, os, threading, traceback\ntry: json.loads('{')\nexcept ValueError: traceback.print_exc()\nthreading.Thread(target=lambda: 1 / 0).start()\nlogging.exception('so')\nprint([os.path.abspath('kept.txt'), json.__file__])";
+    const WARNS: &str =
+        "import warnings\nwarnings.warn('careful')\nimport inspect\ndef f(): return 7\nprint(inspect.getsource(f))";
+    let world = with_pack(scripted(|_, results| match results.len() {
+        0 => run(CODE),
+        1 => run(WARNS),
+        2 => run(PRINTS),
+        _ => say_so("Done."),
+    }));
+    let done = once(&world, &["--compute"], "try them");
+    let seen = &results(&world)[0];
+    assert_eq!(
+        (&seen["stdout"], &seen["exception"]),
+        (&json!("all of it\n"), &json!("JSONDecodeError")),
+        "{seen} {}",
+        done.stderr
+    );
+    // An error inside of a library says which file that was, and not where it is.
+    let said = seen["stderr"].as_str().unwrap();
+    assert!(said.contains(r#"File "json\decoder.py""#) && !said.contains(r":\"), "{said}");
+    let seen = &results(&world)[1];
+    assert_eq!(seen["stdout"], "def f(): return 7\n\n", "{seen}");
+    assert_eq!(seen["stderr"], "program.py:2: UserWarning: careful\n  warnings.warn('careful')\n");
+    let seen = &results(&world)[2];
+    let said = seen["stderr"].as_str().unwrap();
+    assert_eq!(seen["stdout"], "['kept.txt', 'json\\\\__init__.py']\n", "{seen}");
+    for part in
+        [r#"File "program.py", line 2"#, r#"File "json\decoder.py""#, "ZeroDivisionError", r#"File "threading.py""#]
+    {
+        assert!(said.contains(part) && !said.contains(r":\"), "{said}");
+    }
+    is_quiet();
+}
+
+/// As it is usually written. Without a file that they can find, new processes would come and fail until the time is over.
+fn a_program_can_share_its_work_among_processes() {
+    const POOLS: &str = "
+import multiprocessing, os
+from concurrent.futures import ProcessPoolExecutor
+def square(x): return x * x
+def fail(x): raise ValueError(f'{x} is odd')
+if __name__ == '__main__':
+    with multiprocessing.Pool() as pool: print(pool.map(square, range(5)), os.cpu_count(), __file__)
+    with ProcessPoolExecutor(3) as pool:
+        print(list(pool.map(square, range(4))))
+        pool.submit(fail, 3).result()
+";
+    // Somebody else's file with the usual name does not get in the way.
+    const EARLIER: &str = "for name in ('program', 'run'): open(name + '.py', 'w').write('raise SystemExit(9)')";
+    let world = with_pack(scripted(|_, results| match results.len() {
+        0 => run(EARLIER),
+        1 => run(POOLS),
+        _ => say_so("Done."),
+    }));
+    let done = once(&world, &["--compute"], "share it");
+    let seen = &results(&world)[1];
+    assert_eq!(seen["stdout"], "[0, 1, 4, 9, 16] 2 program.py\n[0, 1, 4, 9]\n", "{seen}\n{}", done.stderr);
+    let said = seen["stderr"].as_str().unwrap();
+    assert!(seen["exception"] == "ValueError" && said.contains("3 is odd") && !said.contains(r":\"), "{said}");
+    is_quiet();
+}
 
 fn cases_of(index: usize) -> Option<(String, u64)> {
     CASES.lock().unwrap().get(index).cloned()

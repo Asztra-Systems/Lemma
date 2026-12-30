@@ -1,8 +1,12 @@
 //! The file that a script gets the last finished attempt in. Whoever reads it at any moment finds one whole attempt, and
 //! nothing of anybody else is ever written over.
 
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::fs;
+#[cfg(windows)]
+use std::fs::File;
+use std::io::ErrorKind;
+#[cfg(windows)]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};

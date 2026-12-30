@@ -15,6 +15,7 @@ use crate::cancel::lock;
 type Action = Box<dyn Fn() + Send>;
 
 static ON_INTERRUPT: Mutex<Option<Action>> = Mutex::new(None);
+#[cfg(any(windows, feature = "chatgpt"))]
 static ON_CLOSE: Mutex<Option<Action>> = Mutex::new(None);
 
 /// Runs `action` on Ctrl+C from now on. Without one, Ctrl+C ends the process with status 130.
@@ -950,6 +951,11 @@ mod system {
         }
 
         pub fn go_live(&self) {}
+    }
+
+    /// There is nothing to put back.
+    impl Drop for Modes {
+        fn drop(&mut self) {}
     }
 
     pub fn read_line(echo: bool) -> Typed {

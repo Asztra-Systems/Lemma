@@ -112,13 +112,18 @@ pub struct Scene {
 }
 
 /// What a request is doing, as far as anybody can tell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
     Thinking,
     Answering,
     Checking,
     /// Its provider looks around in public.
     Searching,
+    /// The packages of a program are looked for, downloaded, or unpacked. Which one, how many megabytes of it are here, and of
+    /// how many.
+    Choosing,
+    Getting(String, u64, Option<u64>),
+    Unpacking,
     /// A program is running on this computer.
     Computing,
 }
@@ -507,7 +512,7 @@ impl Live {
     }
 
     pub fn set_phase(&self, phase: Phase) {
-        self.change(|face| face.run.iter_mut().for_each(|run| run.phase = phase));
+        self.change(|face| face.run.iter_mut().for_each(|run| run.phase = phase.clone()));
     }
 
     pub fn finish(&self) {
@@ -825,13 +830,17 @@ impl Face {
         let Some(run) = &self.run else { return String::new() };
         let grant = run.control.grant();
         let seconds = now.saturating_duration_since(run.begun).as_secs();
-        let phase = match run.phase {
+        let phase = match &run.phase {
             _ if grant.stopped => "Stopping",
             _ if grant.paused => "Pausing once this step is finished",
             Phase::Thinking => "Thinking",
             Phase::Answering => "Answering",
             Phase::Checking => "Checking",
             Phase::Searching => "Searching the web",
+            Phase::Choosing => "Looking for packages",
+            Phase::Getting(what, done, None) => &format!("Downloading {what}, {done} MB"),
+            Phase::Getting(what, done, Some(all)) => &format!("Downloading {what}, {done} of {all} MB"),
+            Phase::Unpacking => "Unpacking",
             Phase::Computing => "Running Python",
         };
         let mut parts = vec![duration(seconds)];

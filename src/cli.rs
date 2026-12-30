@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::anthropic::is_workspace;
 use crate::attempt::AttemptFile;
 use crate::chat;
-use crate::compute::{self, Compute};
+use crate::compute::{self, Compute, Requirement};
 #[cfg(feature = "demo")]
 use crate::connect::Pick;
 use crate::connect::{self, Auth, Connection, Services, Wish};
@@ -23,6 +23,7 @@ use crate::provider::{EFFORTS, Vendor};
 use crate::report::{Log, Plan, Report};
 use crate::screen::{self, Place};
 use crate::settings::{self, Preset, duration};
+use crate::shelf;
 use crate::stdio::{self, Host};
 use crate::store::{self, Store};
 use crate::web::Web;
@@ -75,6 +76,7 @@ enum Command {
         vendor: Vendor,
         act: key::Act,
     },
+    Packages(shelf::Act),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -152,6 +154,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>, services: fn() -> io::Resu
         Command::Run { options, prompt } => answer(&options, prompt, services),
         Command::Serve { demo, profile, vendor } => serve(demo, profile, vendor, services),
         Command::Key { profile, vendor, act } => with(services, |services| key::run(&services, &profile, vendor, act)),
+        Command::Packages(act) => with(services, |services| shelf::run(&services, &act)),
     }
 }
 
@@ -182,6 +185,10 @@ Usage:
   lemma run [OPTIONS] -       Read the whole prompt from standard input
   lemma serve --stdio         Serve a host program over standard streams
   lemma key set|status|remove Keep the API key of a host program
+  lemma packages              Show the public Python packages that are here
+  lemma packages add NAME...  Get some now, for programs without a network
+  lemma packages remove NAME...|--all
+                              Remove these and what was chosen with them
 
 Options for a conversation:
   --report FILE               Write what each question has used to a new file,
@@ -200,7 +207,9 @@ Options for run:
   --web live|cached|off       Let the model search the public web, or only what
                               its provider keeps of it. Off unless you say so
   --compute                   Let the model run Python programs, isolated from
-                              the network and your files. Off unless you say so
+                              the network and your files. Lemma gets public
+                              packages for them from pypi.org. Off unless you
+                              say so
   --time 15m                  End the run after this long (s, m, h, up to 24h)
   --max-requests N            End the run after N model requests
   --max-cost 0.50             Send nothing that could cost more dollars in all.
@@ -242,7 +251,7 @@ pub fn quiet_panics() {
     }));
 }
 
-fn print(text: &str) -> i32 {
+pub fn print(text: &str) -> i32 {
     let mut stdout = io::stdout().lock();
     i32::from(stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush()).is_err())
 }
@@ -315,7 +324,7 @@ fn computing(connection: &Connection, services: Option<&Services>) -> Result<Com
     if !connection.traits.tools {
         return Err("Nobody has said that this model can use tools, so it could not run programs. Nothing was sent.");
     }
-    let compute = Compute::new(install, &services.home, Permission::Auto);
+    let compute = Compute::new(install, &services.home, Permission::Auto).unattended();
     match compute.trouble() {
         Some(code) => Err(compute::unavailable(code)),
         None => Ok(compute),
@@ -511,6 +520,10 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             arguments.next();
             parse_key(arguments)
         }
+        Some("packages") => {
+            arguments.next();
+            parse_packages(arguments)
+        }
         Some("history" | "resume" | "delete") => {
             let command = arguments.next().unwrap_or_default();
             let (mut demo, mut all, mut insist, mut id, mut report) = (false, false, false, None, None);
@@ -550,6 +563,23 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             Ok(Command::Chat { demo, id: None, report })
         }
     }
+}
+
+fn parse_packages(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {
+    const WHAT: &str = "`lemma packages` takes add or remove, and names such as numpy or scipy==1.18.1.";
+    let act = arguments.next();
+    let words: Vec<String> = arguments.collect();
+    if act.iter().chain(&words).any(|word| matches!(&**word, "-h" | "--help")) {
+        return Ok(Command::Help);
+    }
+    let names = Requirement::read_all(&words).filter(|names| !names.is_empty());
+    Ok(Command::Packages(match (act.as_deref(), names) {
+        (None, _) => shelf::Act::Show,
+        (Some("add"), Some(names)) => shelf::Act::Add(names),
+        (Some("remove"), None) if words == ["--all"] => shelf::Act::Remove(None),
+        (Some("remove"), Some(names)) if names.iter().all(Requirement::is_any) => shelf::Act::Remove(Some(names)),
+        _ => return Err(WHAT.into()),
+    }))
 }
 
 fn parse_key(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {

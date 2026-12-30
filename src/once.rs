@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::attempt::AttemptFile;
-use crate::compute::{self, Compute, Kit};
+use crate::compute::{self, Compute, Kit, Step};
 use crate::connect::{Auth, Connection};
 use crate::engine::{self, Control, Conversation, Event, Job, Limits, Mode, Tools, Work};
 use crate::os;
@@ -44,6 +44,12 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
         once.attempt.map(|file| Attempt { file, said: String::new(), last: String::new(), is_kept: true });
     let kit = Kit { own: connection.checker.map(|own| own as _), compute: once.compute.as_ref() };
     let job = Job { provider: &mut *connection.provider, checker: Some(&kit), control: &control, journal: None };
+    if let Some(compute) = &once.compute {
+        // That a program runs shows once it has ended. A download is something that takes its time, and it is not on this
+        // computer.
+        let tell = |step: Step| step.words().filter(|_| step != Step::Running).iter().for_each(|words| note(words));
+        compute.on_begin(Some(Arc::new(tell)));
+    }
     let mut conversation = Conversation::default();
     let work = Work::begin_as(&mut conversation, once.prompt, kit.tools(), once.mode, &*job.provider);
     let outcome = engine::go_on(&mut conversation, work, job, &mut |event| {

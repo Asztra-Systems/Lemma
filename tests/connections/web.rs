@@ -1,6 +1,7 @@
 //! What somebody asks a model to look up in public, from the command to the request and back. Everything that a search
 //! finds here is invented, and so are the addresses.
 
+#[cfg(windows)]
 use super::dialogs::{Desk, holds};
 use super::*;
 
@@ -13,8 +14,11 @@ pub const TESTS: &[(&str, fn())] = tests![
     an_answer_that_breaks_off_after_a_search_is_not_asked_for_again,
     a_search_that_nobody_can_limit_or_do_is_refused_before_anything_is_sent,
     an_answer_and_a_report_on_what_was_read_need_one_request_and_nothing_else_is_taken_for_one,
+    #[cfg(windows)]
     what_was_written_down_about_a_page_is_there_in_the_next_window,
+    #[cfg(windows)]
     an_answer_from_notes_shows_no_mark_that_leads_nowhere,
+    #[cfg(windows)]
     the_last_request_of_a_search_brings_words_and_not_only_a_report,
     a_host_that_has_not_asked_for_it_never_gets_a_search,
     a_host_says_for_every_question_whether_it_may_search,
@@ -342,6 +346,7 @@ fn an_answer_and_a_report_on_what_was_read_need_one_request_and_nothing_else_is_
     }
 }
 
+#[cfg(windows)]
 fn an_answer_from_notes_shows_no_mark_that_leads_nowhere() {
     let world = World::searching(reporter);
     let mut arguments = vec!["run", "--auth", "api-key", "--max-cost", "off", "--web", "live", "--persist"];
@@ -371,6 +376,7 @@ fn an_answer_from_notes_shows_no_mark_that_leads_nowhere() {
 }
 
 /// A limit that is used up by reading and reporting would leave nothing that a person could use.
+#[cfg(windows)]
 fn the_last_request_of_a_search_brings_words_and_not_only_a_report() {
     let world = World::searching(reporter);
     let run = |requests: &str| {
@@ -403,6 +409,7 @@ fn the_last_request_of_a_search_brings_words_and_not_only_a_report() {
     desk.leave();
 }
 
+#[cfg(windows)]
 fn what_was_written_down_about_a_page_is_there_in_the_next_window() {
     let world = World::searching(reporter);
     let mut desk = Desk::at(&world);

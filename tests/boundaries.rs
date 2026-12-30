@@ -30,6 +30,7 @@ fn main() {
         Some("redirect") => redirect(),
         Some(role) => panic!("{role}"),
         None => {
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut tests = tests![
                 stop_before_admission_prevents_the_next_attempt,
                 a_deadline_before_admission_prevents_the_next_attempt,
@@ -128,6 +129,7 @@ fn connection(late_by: Arc<Mutex<Duration>>) -> Connection {
 }
 
 /// The conversation that a child should open.
+#[cfg(windows)]
 fn id() -> Option<String> {
     std::env::args().nth(3)
 }

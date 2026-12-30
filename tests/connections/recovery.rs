@@ -49,6 +49,7 @@ fn find_wrong(reply: &mut Reply) {
 }
 
 /// The provider names a part of the history that it cannot use.
+#[cfg(windows)]
 fn find_fault(reply: &mut Reply) {
     reply.stream();
     reply.event(&json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}}));
@@ -70,6 +71,7 @@ fn decline(reply: &mut Reply) {
 }
 
 /// The same, as an error.
+#[cfg(windows)]
 fn point_to_a_policy(reply: &mut Reply) {
     reply.stream();
     reply.event(&json!({"type": "error", "error": {"type": "invalid_request_error", "code": "cyber_policy"}}));

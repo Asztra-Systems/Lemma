@@ -127,6 +127,16 @@ impl Reply<'_> {
         self.hang_up();
     }
 
+    /// Announces so many bytes and sends these. [`Self::more`] sends the rest.
+    pub fn file(&mut self, all: usize, bytes: &[u8]) {
+        self.write(format!("HTTP/1.1 200 Scripted\r\ncontent-length: {all}\r\n\r\n").as_bytes());
+        self.write(bytes);
+    }
+
+    pub fn more(&mut self, bytes: &[u8]) {
+        self.write(bytes);
+    }
+
     pub fn json(&mut self, status: u16, body: &Value) {
         self.full(status, &[("content-type", "application/json")], &body.to_string());
     }

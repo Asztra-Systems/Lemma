@@ -1,4 +1,7 @@
 # What ends up in a package is the same on every computer.
 exec/*.txt text eol=lf
-src/compute/run.py text eol=lf
+src/compute/*.py text eol=lf
 src/store/*.sql text eol=lf
+exec/*.py text eol=lf
+/LICENSE text eol=lf
+/THIRD-PARTY-NOTICES.txt text eol=lf

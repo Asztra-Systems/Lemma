@@ -4,6 +4,8 @@
 pub mod dialect;
 pub mod fibers;
 pub mod fixture;
+#[cfg(windows)]
+pub mod index;
 #[cfg(feature = "chatgpt")]
 pub mod issuer;
 pub mod project;

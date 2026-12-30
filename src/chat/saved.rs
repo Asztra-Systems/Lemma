@@ -594,7 +594,7 @@ impl Chat {
         let compute = self.compute.clone().filter(|_| computes(connection, mode));
         if let Some(compute) = &compute {
             let transcript = transcript.clone();
-            compute.on_begin(Some(Arc::new(move || lock(&transcript).compute())));
+            compute.on_begin(Some(Arc::new(move |step| lock(&transcript).compute(&step))));
         }
         let kit = Kit { own: connection.checker.map(|own| own as _), compute: compute.as_deref() };
         let answerer = (&mut *connection.provider as _, Some(&kit as _));

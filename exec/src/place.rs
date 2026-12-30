@@ -74,8 +74,8 @@ pub fn real(directory: &Path) -> io::Result<PathBuf> {
     whole(&options.access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(directory)?)
 }
 
-/// SHA-256 of what is left of a file.
-pub fn sum(file: &mut File) -> io::Result<[u8; 32]> {
+/// SHA-256 of what is left of a file, or of whatever else somebody can read.
+pub fn sum(file: &mut impl Read) -> io::Result<[u8; 32]> {
     struct Hash(BCRYPT_HASH_HANDLE);
     impl Drop for Hash {
         fn drop(&mut self) {
@@ -115,6 +115,14 @@ impl Lock {
         fs::create_dir_all(locks)?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        options.open(locks.join(name)).map(Self)
+    }
+
+    /// One of several at once. Together they keep out whoever wants it alone.
+    pub fn shared(locks: &Path, name: &str) -> io::Result<Self> {
+        fs::create_dir_all(locks)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).access_mode(FILE_GENERIC_READ).share_mode(FILE_SHARE_READ);
         options.open(locks.join(name)).map(Self)
     }
 }

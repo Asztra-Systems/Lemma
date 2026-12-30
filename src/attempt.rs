@@ -195,6 +195,7 @@ fn shared(options: &mut OpenOptions) -> &mut OpenOptions {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     fn folder() -> PathBuf {
         let folder = std::env::temp_dir().join(format!("lemma-attempt-{}", vault::opaque().unwrap()));
         fs::create_dir(&folder).unwrap();

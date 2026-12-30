@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -293,12 +293,8 @@ impl Job {
         unsafe { DeleteProcThreadAttributeList(list) };
         started?;
         drop(unsafe { OwnedHandle::from_raw_handle(made.hThread) });
-        let process = Process(unsafe { OwnedHandle::from_raw_handle(made.hProcess) });
-        #[cfg(not(test))]
-        drop(process);
         Ok(Child {
-            #[cfg(test)]
-            process,
+            process: Process(unsafe { OwnedHandle::from_raw_handle(made.hProcess) }),
             #[cfg(test)]
             pid: made.dwProcessId,
             input: our_in.into(),
@@ -308,12 +304,49 @@ impl Job {
 }
 
 pub struct Child {
-    #[cfg(test)]
     process: Process,
     #[cfg(test)]
     pid: u32,
     pub input: File,
     pub output: File,
+}
+
+/// Asks a program that belongs to Lemma, with all rights of the user and with the network, and returns its exit code and what
+/// it has said. Nothing if `is_over` came first. It cannot start another program, whatever it reads: Windows keeps to that.
+pub fn consult(
+    program: &Path,
+    words: &[String],
+    variables: &[(&str, String)],
+    is_over: &dyn Fn() -> bool,
+) -> io::Result<Option<(i32, Vec<u8>)>> {
+    const SAID: u64 = 1 << 20;
+    let limits = Limits { wall_ms: 0, cpu_ms: 600_000, memory: 1 << 30, processes: 1, output: SAID, disk: 0, files: 0 };
+    let job = Job::new(&limits, 0, 0)?;
+    let words: Vec<String> = std::iter::once(program.to_string_lossy().into_owned()).chain(words.to_vec()).collect();
+    let Child { process, input, mut output, .. } = job.start(program, &line(&words), variables)?;
+    drop(input);
+    let (code, said) = std::thread::scope(|scope| {
+        let said = scope.spawn(move || {
+            let mut said = Vec::new();
+            let _ = (&mut output).take(SAID).read_to_end(&mut said);
+            // It must not wait for a reader.
+            let _ = io::copy(&mut output, &mut io::sink());
+            said
+        });
+        let code = loop {
+            if process.has_ended_within(Duration::from_millis(20)) {
+                break process.code().ok();
+            }
+            if is_over() {
+                break None;
+            }
+        };
+        // Its side of the pipe closes with it.
+        let _ = job.end();
+        (code, said.join().unwrap_or_default())
+    });
+    job.is_empty_within(Duration::from_secs(5));
+    Ok(code.map(|code| (code, said)))
 }
 
 pub struct Process(OwnedHandle);
@@ -458,6 +491,22 @@ mod tests {
             assert!(outer.is_empty_within(Duration::from_secs(5)));
             assert!(child.process.has_ended_within(Duration::ZERO));
         }
+    }
+
+    #[test]
+    fn whoever_is_consulted_starts_nobody_and_does_not_outstay() {
+        let program = |name: &str| format!(r"{}\System32\{name}", system());
+        let ask = |name: &str, words: &[&str], is_over: &dyn Fn() -> bool| {
+            let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+            consult(Path::new(&program(name)), &words, &[("SYSTEMROOT", system())], is_over).unwrap()
+        };
+        assert_eq!(ask("cmd.exe", &["/d", "/c", "echo hi"], &|| false), Some((0, b"hi\r\n".to_vec())));
+        let (code, said) = ask("cmd.exe", &["/d", "/c", &program("whoami.exe")], &|| false).unwrap();
+        assert!(code != 0 && !String::from_utf8_lossy(&said).contains('\\'), "{}", String::from_utf8_lossy(&said));
+        let begun = Instant::now();
+        let is_over = || begun.elapsed() > Duration::from_millis(100);
+        assert_eq!(ask("ping.exe", &["-n", "30", "127.0.0.1"], &is_over), None);
+        assert!(begun.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

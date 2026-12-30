@@ -14,10 +14,71 @@ pub use lemma_exec::{Limits, Status};
 use lemma_exec::{Outcome, Plan};
 use serde::Deserialize;
 
+use super::packages::Index;
+
 /// Starts every program, see there.
 const RUN: &str = include_str!("run.py");
 /// The names, sizes and hashes of all files of the runtime.
 const LISTING: &str = "runtime.txt";
+/// The names that Lemma looks up at the index without a question.
+const KNOWN: &str = "known-packages.txt";
+/// A program can import what lies beside it, so these have names that nobody else uses. `run.py` knows the second one.
+const RUNNER: &str = "lemma_run.py";
+const PROGRAM: &str = "lemma_program.py";
+
+/// What is in a folder: each file with its SHA-256 and its size.
+pub type Files = BTreeMap<String, ([u8; 32], u64)>;
+
+/// So many files are read at the same time. After a while a scanner for viruses looks at each of them again before anybody can
+/// read it, which takes much longer than reading it.
+const READERS: usize = 4;
+
+/// Everything below a folder but `besides`. A link belongs to no folder that Lemma has made. With many files this takes a
+/// while, so somebody can end it.
+pub fn list(root: &Path, besides: &str, is_over: &(dyn Fn() -> bool + Sync)) -> io::Result<Files> {
+    let odd = || io::Error::from(io::ErrorKind::InvalidData);
+    let (mut found, mut left) = (Vec::new(), vec![root.to_owned()]);
+    while let Some(folder) = left.pop() {
+        for entry in fs::read_dir(folder)? {
+            let path = entry?.path();
+            let about = fs::symlink_metadata(&path)?;
+            if about.is_dir() {
+                left.push(path);
+                continue;
+            }
+            let name = path.strip_prefix(root).ok().and_then(Path::to_str).ok_or_else(odd)?.replace('\\', "/");
+            if !about.is_file() || name.contains('\n') {
+                return Err(odd());
+            }
+            if name != besides {
+                found.push((name, path, about.len()));
+            }
+        }
+    }
+    let read = |(name, path, size): &(String, PathBuf, u64)| match is_over() {
+        true => Err(io::ErrorKind::Interrupted.into()),
+        false => Ok((name.clone(), (sum(&mut fs::File::open(path)?)?, *size))),
+    };
+    std::thread::scope(|scope| {
+        let part = |first| found.iter().skip(first).step_by(READERS).map(read).collect::<io::Result<Vec<_>>>();
+        let readers: Vec<_> = (0..READERS.min(found.len())).map(|first| scope.spawn(move || part(first))).collect();
+        let parts = readers.into_iter().map(|reader| reader.join().unwrap_or_else(|_| Err(odd())));
+        Ok(parts.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().collect())
+    })
+}
+
+pub fn read_list(text: &str) -> Option<Files> {
+    let line = |line: &str| {
+        let mut parts = line.splitn(3, ' ');
+        let (hash, size) = (digest(parts.next()?)?, parts.next()?.parse::<u64>().ok()?);
+        Some((parts.next()?.to_owned(), (hash, size)))
+    };
+    text.lines().map(line).collect()
+}
+
+pub fn write_list(files: &Files) -> String {
+    files.iter().map(|(name, (hash, size))| format!("{} {size} {name}\n", hex(hash))).collect()
+}
 
 /// The helper and the Python that were built and tested together with this Lemma.
 #[derive(Debug)]
@@ -26,11 +87,19 @@ pub struct Install {
     pub runtime: PathBuf,
     /// SHA-256 of the [`LISTING`] in there.
     pub listing: [u8; 32],
+    /// Where packages come from.
+    pub index: Index,
+    /// Which of them are so widely used that their names tell nobody anything, one in each line.
+    pub known: PathBuf,
     /// Whether all of the runtime is what it should be. That takes a moment, so it happens before the first program.
     is_whole: OnceLock<Result<(), &'static str>>,
 }
 
-fn digest(text: &str) -> Option<[u8; 32]> {
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn digest(text: &str) -> Option<[u8; 32]> {
     let mut hash = [0; 32];
     if text.len() != 64 || !text.is_ascii() {
         return None;
@@ -43,7 +112,8 @@ fn digest(text: &str) -> Option<[u8; 32]> {
 
 impl Install {
     pub fn new(helper: Helper, runtime: PathBuf, listing: [u8; 32]) -> Self {
-        Self { helper, runtime, listing, is_whole: OnceLock::new() }
+        let known = runtime.join(KNOWN);
+        Self { helper, runtime, listing, index: Index::public(), known, is_whole: OnceLock::new() }
     }
 
     /// What `exec/package.ps1` has put beside this executable. The hashes are a part of the executable, so nobody can replace
@@ -58,7 +128,7 @@ impl Install {
         Some(Self::new(helper, beside.join("python"), listing))
     }
 
-    /// The part that is not even there. What is there gets checked before it is used.
+    /// What anybody can see at once. What is there gets checked before it is used.
     pub fn missing(&self) -> Option<&'static str> {
         if lemma_exec::is_elevated() {
             return Some("elevated");
@@ -66,47 +136,42 @@ impl Install {
         if !self.helper.path.is_file() {
             return Some("helper_missing");
         }
+        // Python would look there for where its modules are, whatever it is started with.
+        if self.runtime.parent().is_some_and(|above| above.join("pyvenv.cfg").exists()) {
+            return Some("runtime_misled");
+        }
         (!self.runtime.join(LISTING).is_file()).then_some("runtime_missing")
     }
 
-    fn check(&self) -> Result<(), &'static str> {
-        *self.is_whole.get_or_init(|| self.compare())
+    /// Whether it is all what it should be.
+    pub fn whole(&self) -> Result<(), &'static str> {
+        if let Some(why) = self.missing() {
+            return Err(why);
+        }
+        if let Some(known) = self.is_whole.get() {
+            return *known;
+        }
+        match self.compare() {
+            // Somebody has one of the files to themselves, such as a program that runs just now. That says nothing about it.
+            Err("runtime_busy") => Err("runtime_busy"),
+            found => *self.is_whole.get_or_init(|| found),
+        }
     }
 
     /// Whether the runtime has exactly the files that it was delivered with. Python imports whatever is there.
     fn compare(&self) -> Result<(), &'static str> {
-        let modified = |_| "runtime_modified";
-        let mut listing = Checked::open(&self.runtime.join(LISTING), &self.listing).map_err(modified)?;
-        let text = listing.text().map_err(modified)?;
-        let line = |line: &str| {
-            let mut parts = line.splitn(3, ' ');
-            let (hash, size) = (digest(parts.next()?)?, parts.next()?.parse::<u64>().ok()?);
-            Some((parts.next()?.to_owned(), (hash, size)))
+        let modified = |error: io::Error| match error.raw_os_error() {
+            Some(32 | 33) => "runtime_busy",
+            _ => "runtime_modified",
         };
-        let mut files: BTreeMap<_, _> = text.lines().map(line).collect::<Option<_>>().ok_or("runtime_modified")?;
-        let mut left = vec![self.runtime.clone()];
-        while let Some(directory) = left.pop() {
-            for entry in fs::read_dir(directory).map_err(modified)? {
-                let path = entry.map_err(modified)?.path();
-                let found = fs::symlink_metadata(&path).map_err(modified)?;
-                if found.is_dir() {
-                    left.push(path);
-                    continue;
-                }
-                let name = path.strip_prefix(&self.runtime).ok().and_then(Path::to_str).unwrap_or_default();
-                if name == LISTING {
-                    continue;
-                }
-                let (hash, size) = files.remove(&name.replace('\\', "/")).ok_or("runtime_modified")?;
-                let is_same = found.is_file()
-                    && found.len() == size
-                    && fs::File::open(&path).and_then(|mut file| sum(&mut file)).is_ok_and(|sum| sum == hash);
-                if !is_same {
-                    return Err("runtime_modified");
-                }
-            }
+        let mut listing = Checked::open(&self.runtime.join(LISTING), &self.listing).map_err(modified)?;
+        let listed = read_list(&listing.text().map_err(modified)?).ok_or("runtime_modified")?;
+        let found = list(&self.runtime, LISTING, &|| false).map_err(modified)?;
+        match found == listed {
+            true => Ok(()),
+            false if found.iter().all(|(name, file)| listed.get(name) == Some(file)) => Err("runtime_missing"),
+            false => Err("runtime_modified"),
         }
-        if files.is_empty() { Ok(()) } else { Err("runtime_missing") }
     }
 }
 
@@ -202,6 +267,8 @@ pub struct Raised {
     pub name: String,
     /// Python asked for memory and got none. It has other errors with the same name.
     pub is_memory: bool,
+    /// What it wanted to import belongs to Python and is not in this one.
+    pub is_own: bool,
 }
 
 impl Ran {
@@ -212,20 +279,7 @@ impl Ran {
 
     /// Why nothing else can run either.
     pub fn trouble(&self) -> Option<&'static str> {
-        let lasts = |why: &&str| {
-            matches!(
-                *why,
-                "elevated"
-                    | "helper_missing"
-                    | "helper_modified"
-                    | "helper_incompatible"
-                    | "runtime_missing"
-                    | "runtime_modified"
-                    | "sandbox_unavailable"
-                    | "policy_unsupported"
-            )
-        };
-        if self.is_clean { self.why.filter(lasts) } else { Some("cleanup") }
+        if self.is_clean { self.why.filter(|why| super::lasts(why)) } else { Some("cleanup") }
     }
 }
 
@@ -234,10 +288,11 @@ pub fn run(
     place: &mut Place,
     operation: u32,
     code: &str,
+    packages: &[PathBuf],
     limits: Limits,
     desk: Desk,
 ) -> io::Result<Ran> {
-    if let Err(why) = install.missing().map_or_else(|| install.check(), Err) {
+    if let Err(why) = install.whole() {
         return Ok(Ran {
             status: Status::Refused,
             code: None,
@@ -261,21 +316,29 @@ pub fn run(
         remove(directory);
         fs::create_dir(directory)?;
     }
-    for (name, text) in [("run.py", RUN), ("program.py", code)] {
+    let text = |path: &Path| path.to_str().map(str::to_owned).ok_or(io::ErrorKind::InvalidInput);
+    let packages = packages.iter().map(|path| text(path)).collect::<Result<Vec<_>, _>>()?;
+    for (name, text) in [(RUNNER, RUN), (PROGRAM, code), ("packages.txt", &packages.join("\n"))] {
         fs::File::create_new(input.join(name))?.write_all(text.as_bytes())?;
     }
-    let text = |path: &Path| path.to_str().map(str::to_owned).ok_or(io::ErrorKind::InvalidInput);
     let runtime = real(&install.runtime)?;
     let work = text(&place.directory.join("work"))?;
+    let library = text(&runtime.join("Lib"))?;
     let record = end.join("end.json");
     // Nothing of the user's: no variables, no packages, no startup files, nothing written beside the program.
-    let words = ["-I", "-B", "-u", "-X", "utf8", "-X", "int_max_str_digits=0"].map(str::to_owned);
-    let files = [text(&input.join("run.py"))?, text(&input.join("program.py"))?, text(&record)?];
+    // It may use twice its time on processors, so more of them than two would only end it earlier.
+    let words = ["-I", "-B", "-u", "-X", "utf8", "-X", "int_max_str_digits=0", "-X", "cpu_count=2"].map(str::to_owned);
+    let files = [&input.join(RUNNER), &input.join(PROGRAM), &record, &input.join("packages.txt")];
+    let files = files.into_iter().map(|path| text(path)).collect::<Result<Vec<_>, _>>()?;
+    // The model is told which file it was, and not where that is on this computer.
+    let folders = [text(&input)?, library, text(&runtime)?, work.clone()].into_iter().chain(packages.iter().cloned());
+    let hidden = [(files[1].clone(), "program.py")].into_iter().chain(folders.map(|folder| (folder + "\\", "")));
+    let hidden: Vec<_> = hidden.collect();
     let plan = Plan {
         id: format!("{}-{operation}", place.run),
         program: text(&runtime.join("python.exe"))?,
         arguments: words.into_iter().chain(files).collect(),
-        readable: vec![text(&runtime)?, text(&input)?],
+        readable: [vec![text(&runtime)?, text(&input)?], packages].concat(),
         writable: vec![work.clone(), text(&end)?],
         directory: work,
         limits,
@@ -293,7 +356,20 @@ pub fn run(
     // Otherwise the next program would be ended for this as well, before it could tidy up.
     let is_full = outcome.status == Status::DiskLimit && place.empty().is_err();
     let Outcome { status, code, why, is_clean, stdout, stderr, peak_memory, time, .. } = outcome;
+    let [stdout, stderr] = [stdout, stderr].map(|said| without(said, &hidden));
     Ok(Ran { status, code, why, exception, stdout, stderr, peak_memory, time, is_full, is_clean })
+}
+
+/// What was said with these paths replaced, also where they stand in quotes with two of each backslash.
+fn without(said: Vec<u8>, paths: &[(String, &str)]) -> Vec<u8> {
+    if !said.windows(2).any(|two| two == b":\\") {
+        return said;
+    }
+    let said = String::from_utf8_lossy(&said).into_owned();
+    let hide = |said: String, (path, name): &(String, &str)| {
+        said.replace(path, name).replace(&path.replace('\\', "\\\\"), name)
+    };
+    paths.iter().fold(said, hide).into_bytes()
 }
 
 #[cfg(test)]
@@ -301,6 +377,57 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
     use super::*;
+
+    /// The files of some packages take many seconds.
+    #[test]
+    fn whoever_stops_does_not_wait_until_every_file_was_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let root = std::env::temp_dir().join(format!("lemma-list-{}", std::process::id()));
+        fs::create_dir_all(root.join("more")).unwrap();
+        let names: Vec<_> = (0..40).map(|at| format!("{}{at}", if at % 3 == 0 { "more/" } else { "" })).collect();
+        names.iter().for_each(|name| fs::write(root.join(name), name).unwrap());
+        for most in [0, 7, 40] {
+            let asked = AtomicUsize::new(0);
+            match list(&root, "1", &|| asked.fetch_add(1, SeqCst) >= most) {
+                Ok(files) => {
+                    let right = names.iter().filter(|name| *name != "1").map(|name| {
+                        let hash = sum(&mut name.as_bytes()).unwrap();
+                        (name.clone(), (hash, name.len() as u64))
+                    });
+                    assert!(most == 40 && files == right.collect());
+                }
+                Err(error) => {
+                    assert!(most < 40 && error.kind() == io::ErrorKind::Interrupted);
+                    assert!(asked.load(SeqCst) <= most + READERS, "{asked:?}");
+                }
+            }
+        }
+        remove(&root);
+    }
+
+    #[test]
+    fn a_file_that_somebody_has_to_themselves_is_not_a_changed_one() {
+        let root = std::env::temp_dir().join(format!("lemma-busy-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for (name, text) in [("python.exe", "1"), ("helper.exe", "2")] {
+            fs::write(root.join(name), text).unwrap();
+        }
+        let runtime = root.join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("a.py"), "a").unwrap();
+        let text = write_list(&list(&runtime, LISTING, &|| false).unwrap());
+        fs::write(runtime.join(LISTING), &text).unwrap();
+        let helper = Helper { path: root.join("helper.exe"), hash: [0; 32] };
+        let install = Install::new(helper, runtime.clone(), sum(&mut text.as_bytes()).unwrap());
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(runtime.join("a.py")).unwrap();
+        assert_eq!(install.whole(), Err("runtime_busy"));
+        drop(held);
+        assert_eq!(install.whole(), Ok(()));
+        // What was seen once stays so for this Lemma.
+        fs::write(runtime.join("b.py"), "b").unwrap();
+        assert_eq!(install.whole(), Ok(()));
+        remove(&root);
+    }
 
     #[test]
     fn a_folder_that_cannot_be_emptied_is_tried_again() {

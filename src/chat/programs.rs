@@ -1,7 +1,7 @@
 //! Programs of the model: what it may run by itself, the decision about one, and what the last one has done.
 
 use super::{Chat, Leave, Transcript};
-use crate::compute::{self, Compute, Kit, MEMORY, Waiting};
+use crate::compute::{self, Compute, DOWNLOAD, Kit, MEMORY, Step, Waiting};
 use crate::connect::Connection;
 use crate::engine::Mode;
 use crate::live::Phase;
@@ -20,7 +20,8 @@ pub(super) fn computes(connection: &Connection, mode: Mode) -> bool {
 pub(super) fn allowed(permission: Permission) -> &'static str {
     match permission {
         Permission::Auto => {
-            "Auto: the model runs programs when it needs them. They are isolated from the network and from your files."
+            "Auto: the model runs programs when it needs them. They are isolated from the network and from your files. \
+                Lemma gets widely used packages for them from pypi.org, and asks you before it looks for any other one."
         }
         Permission::Ask => "Ask: you see each program before it runs, and nothing runs without your yes.",
         Permission::ReadOnly => "Read-only: the model runs nothing.",
@@ -62,7 +63,9 @@ impl Chat {
 
     fn choose_permission(&mut self, compute: &Compute) -> Result<Option<Permission>, Leave> {
         let title = "What may the model do by itself?\n\nIt can write Python programs to work something out. They run on this \
-            computer, without network, in a folder of their own, and they see none of your files.";
+            computer, without network, in a folder of their own, and they see none of your files. If they need public \
+            packages such as NumPy, Lemma downloads those from pypi.org. In any case it asks before it looks for one that few \
+            people use.";
         let names =
             ["Auto · run programs when they help", "Ask · show you each program first", "Read-only · run nothing"];
         let current = PERMISSIONS.iter().position(|(_, one)| *one == compute.permission()).unwrap_or(2);
@@ -110,9 +113,30 @@ impl Chat {
         self.paper.aside("\n");
         self.paper.code(&waiting.code);
         self.paper.aside("\n");
+        let names = waiting.packages.join(", ");
+        let packages = match (waiting.packages.is_empty(), waiting.downloads) {
+            (true, _) => String::new(),
+            (_, false) => format!(
+                " It uses {names} from PyPI, which is on this computer already. Lemma only downloads it again if somebody has \
+                    changed it here."
+            ),
+            _ => format!(
+                " It uses {names} from PyPI, and not all of that is on this computer. If you say yes, Lemma downloads what is \
+                    missing from pypi.org first, at most {} MB. Packages run in the same isolation.",
+                DOWNLOAD >> 20
+            ),
+        };
+        let packages = match &*waiting.unfamiliar {
+            [] => packages,
+            names => format!(
+                "{packages}\n\nFew people use {}. Looking for that tells pypi.org the name, and the model has chosen it. Say yes only \
+                    if the name gives away nothing private.",
+                names.join(", ")
+            ),
+        };
         let title = format!(
             "Run this program?\n\nIt has {} lines, shown above. It gets up to {} seconds and {} GiB of memory. It has no \
-                network, it sees none of your files, and it can only write to a folder of its own for this question.",
+                network, it sees none of your files, and it can only write to a folder of its own for this question.{packages}",
             waiting.code.lines().count(),
             waiting.seconds,
             MEMORY >> 30,
@@ -161,13 +185,21 @@ pub(super) fn visible(text: &str) -> String {
 }
 
 impl Transcript {
-    /// Says that a program of the model is running now.
-    pub(super) fn compute(&mut self) {
+    /// Says that a program of the model is running now, or what has to happen before that.
+    pub(super) fn compute(&mut self, step: &Step) {
         self.end_line();
-        match self.paper.live {
-            Some(live) => live.set_phase(Phase::Computing),
-            None => self.paper.note("Running Python. Ctrl+C stops."),
-        }
+        let Some(live) = self.paper.live else {
+            return step.words().iter().for_each(|words| self.paper.note(words));
+        };
+        live.set_phase(match step {
+            Step::Choosing => Phase::Choosing,
+            Step::Getting { name, version, done, all } => {
+                let all = all.map(|all| all.div_ceil(1_000_000));
+                Phase::Getting(format!("{name} {version}"), done / 1_000_000, all)
+            }
+            Step::Unpacking => Phase::Unpacking,
+            Step::Running => Phase::Computing,
+        });
     }
 }
 

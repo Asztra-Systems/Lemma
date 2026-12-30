@@ -41,6 +41,7 @@ pub struct Client {
     /// An agent can only be shut down as a whole, so each request in flight has one to itself.
     idle: Arc<Mutex<Vec<Agent>>>,
     https_only: bool,
+    is_direct: bool,
 }
 
 /// A POST if it has a body, otherwise a GET.
@@ -115,6 +116,8 @@ pub struct Response {
     pub id: Option<String>,
     /// Seconds to wait before asking again.
     pub retry_after: Option<u64>,
+    /// The size of the content, if the server says so.
+    pub length: Option<u64>,
     /// The server says itself where the response ends. Otherwise that is wherever the connection does.
     is_framed: bool,
     exchange: Exchange,
@@ -127,6 +130,7 @@ enum Part {
         id: Option<String>,
         has_name: bool,
         retry_after: Option<u64>,
+        length: Option<u64>,
         is_framed: bool,
         at: Instant,
     },
@@ -140,7 +144,12 @@ type Step = Result<Option<Part>, Trouble>;
 impl Client {
     /// Only a test double may do without HTTPS.
     pub fn new(https_only: bool) -> Self {
-        Self { idle: Arc::default(), https_only }
+        Self { idle: Arc::default(), https_only, is_direct: false }
+    }
+
+    /// Goes to no proxy, whatever the environment says. An address there can come with a password.
+    pub fn direct(https_only: bool) -> Self {
+        Self { is_direct: true, ..Self::new(https_only) }
     }
 
     pub fn send(&self, request: Request<'_>, deadline: Option<Instant>, cancel: &Cancel) -> Result<Response, Trouble> {
@@ -168,13 +177,17 @@ impl Client {
         let content = request.body.map(|(_, content)| content);
         let sent = content.as_ref().map_or(0, |content| content.len() as u64);
 
-        let agent = lock(&self.idle).pop().unwrap_or_else(|| settings(self.https_only).build().into());
+        let fresh = || match settings(self.https_only) {
+            settings if self.is_direct => settings.proxy(None),
+            settings => settings,
+        };
+        let agent = lock(&self.idle).pop().unwrap_or_else(|| fresh().build().into());
         let (tell, steps) = sync_channel(1);
         let mut exchange = Exchange::new(agent.clone(), steps, tell.clone(), self.idle.clone(), cancel);
         let work = move || End::of(tell, |tell| carry_out(&agent, head, content, left, tell));
         std::thread::Builder::new().spawn(work).map_err(|_| Trouble::Unreachable)?;
         match exchange.next()? {
-            Some(Part::Head { status, id, has_name, retry_after, is_framed, at }) => {
+            Some(Part::Head { status, id, has_name, retry_after, length, is_framed, at }) => {
                 let head = at.duration_since(begun);
                 let named = if id.is_some() { "known" } else { "withheld" };
                 let (begun_at, named) = (Some(begun), has_name.then_some(named));
@@ -187,7 +200,7 @@ impl Client {
                     status: Some(status),
                     ..Course::default()
                 };
-                Ok(Response { status, course, begun, id, retry_after, is_framed, exchange })
+                Ok(Response { status, course, begun, id, retry_after, length, is_framed, exchange })
             }
             _ => Err(Trouble::Broken),
         }
@@ -219,10 +232,11 @@ fn carry_out(
     let id = NAMES.into_iter().filter_map(|name| text(&head.headers, name)).find(|id| is_request_id(id));
     let id = id.map(str::to_owned);
     let has_name = NAMES.iter().any(|name| head.headers.contains_key(*name));
+    let length = text(&head.headers, "content-length").and_then(|length| length.parse().ok());
     let is_framed =
         [header::CONTENT_LENGTH, header::TRANSFER_ENCODING].iter().any(|name| head.headers.contains_key(name));
     let (status, at) = (head.status.as_u16(), Instant::now());
-    let mut part = Part::Head { status, id, has_name, retry_after, is_framed, at };
+    let mut part = Part::Head { status, id, has_name, retry_after, length, is_framed, at };
     let (mut body, mut buffer) = (body.into_reader(), vec![0; CHUNK_BYTES]);
     // This fails once nobody wants the rest any more.
     while tell.send(Ok(Some(part))).is_ok() {

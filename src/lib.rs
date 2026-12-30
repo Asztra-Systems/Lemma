@@ -26,6 +26,7 @@ pub mod record;
 pub mod report;
 pub mod screen;
 pub mod settings;
+pub mod shelf;
 pub mod sse;
 pub mod stdio;
 pub mod store;

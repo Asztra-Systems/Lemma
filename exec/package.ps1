@@ -20,8 +20,46 @@ $known = '2f672c11688b2da2978d8cdad544ae6b8260e015a913f0890b57855da0d7a69d'
 $unused = 'include', 'libs', 'Scripts', 'tcl', 'pythonw.exe', 'Lib\ensurepip', 'Lib\idlelib', 'Lib\site-packages', 'Lib\test',
     'Lib\tkinter', 'Lib\turtledemo', 'Lib\turtle.py', 'Lib\venv', 'DLLs\_test*.pyd', 'DLLs\_ctypes_test.pyd', 'DLLs\xxlimited*.pyd', 'DLLs\winsound.pyd',
     'DLLs\_tkinter.pyd', 'DLLs\tcl*.dll', 'DLLs\libtommath.dll', 'DLLs\zlib1.dll'
+# It asks Windows Management about this computer. In the sandbox that ends the whole program instead of failing, and Python has
+# another way for whoever only wants to know the version of Windows.
+$unused += 'DLLs\_wmi.pyd'
+# ctypes needs one function of ole32.dll, for the text of an error of COM. ole32.dll shows windows, so it does not load in the
+# sandbox, and nor would ctypes. It has no such function itself: it passes the call on to the library named here, which is there.
+$ctypes = @{
+    Before = '7722a32353b74d4475f9100136d4fec2496ba9e42924320057b9ac5f73d5fbae'; After = '1ef9fd282fcf9919ad639a84903a6a5015b6292485ce4f136521a2beb1208f28'
+    From = 'ole32.dll'; To = 'api-ms-win-core-com-l1-1-0.dll'
+}
 
 function Get-Sum([string] $path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() }
+# Has a program take the functions that it wants from one library from another one. Only this name in it changes: the new one goes
+# to the unused end of its read-only data.
+function Set-Library([string] $path, [string] $from, [string] $to) {
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $number = { param($at) [BitConverter]::ToUInt32($bytes, $at) }
+    $write = { param($at, $value) [BitConverter]::GetBytes([uint32] $value).CopyTo($bytes, $at) }
+    $header = & $number 60
+    $sections = $header + 24 + [BitConverter]::ToUInt16($bytes, $header + 20)
+    # Its name and size, where it is in memory, and where in the file.
+    $data = (0..([BitConverter]::ToUInt16($bytes, $header + 6) - 1)) | ForEach-Object { $sections + 40 * $_ } |
+        Where-Object { [Text.Encoding]::ASCII.GetString($bytes, $_, 8).TrimEnd([char] 0) -eq '.rdata' }
+    $size, $memory, $room, $file = 8, 12, 16, 20 | ForEach-Object { & $number ($data + $_) }
+    $end = [int] [Math]::Ceiling($size / 8) * 8
+    $name = [Text.Encoding]::ASCII.GetBytes("$to`0")
+    if ($end + $name.Length -gt $room) { throw 'There is no room for the name.' }
+    if ($bytes[($file + $size)..($file + $room - 1)] -ne 0) { throw 'Something is where the name would go.' }
+    $found = 0
+    for ($at = (& $number ($header + 144)) - $memory + $file; & $number ($at + 12); $at += 20) {
+        $text = (& $number ($at + 12)) - $memory + $file
+        if ([Text.Encoding]::ASCII.GetString($bytes, $text, $from.Length + 1) -eq "$from`0") {
+            $name.CopyTo($bytes, $file + $end)
+            & $write ($at + 12) ($memory + $end)
+            & $write ($data + 8) ($end + $name.Length)
+            $found++
+        }
+    }
+    if ($found -ne 1) { throw "It takes functions from $from $found times, not once." }
+    [IO.File]::WriteAllBytes($path, $bytes)
+}
 function Invoke-Cargo([string[]] $words) {
     & cargo @words
     if ($LASTEXITCODE -ne 0) { throw 'Cargo has failed.' }
@@ -59,11 +97,30 @@ try {
     & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $out
     if ($LASTEXITCODE -ne 0) { throw 'The archive could not be read.' }
     $runtime = Join-Path $out 'python'
+    # It chooses the versions of the packages that a program wants, see src\compute\packages.rs.
+    Move-Item (Join-Path $runtime 'Lib\ensurepip\_bundled\pip-*-py3-none-any.whl') (Join-Path $runtime 'pip.whl')
     foreach ($part in $unused) {
         $path = Join-Path $runtime $part
         if (Test-Path -Path $path) { Remove-Item -Recurse -Force -Path $path }
     }
     Get-ChildItem -Recurse -Force -Directory -Filter __pycache__ $runtime | Remove-Item -Recurse -Force
+    $changed = Join-Path $runtime 'DLLs\_ctypes.pyd'
+    if ((Get-Sum $changed) -ne $ctypes.Before) { throw 'This is not the _ctypes.pyd that this change is for.' }
+    Set-Library $changed $ctypes.From $ctypes.To
+    if ((Get-Sum $changed) -ne $ctypes.After) { throw 'The change of _ctypes.pyd did not come out as it should.' }
+    Copy-Item -LiteralPath 'exec\sitecustomize.py' (Join-Path $runtime 'Lib')
+    # One library under four names, see exec\windowless.rs. It has no path and no time in it.
+    $windowless = (New-Item -ItemType Directory (Join-Path $runtime 'windowless')).FullName
+    $built = Join-Path $windowless 'user32.dll'
+    $words = '--edition=2024', '--crate-type=cdylib', '--crate-name=windowless', "--target=$triple", '-Cpanic=abort',
+        '-Copt-level=s', '-Cstrip=symbols', '-Clink-arg=/NOENTRY', '-Clink-arg=/NODEFAULTLIB', '-Clink-arg=/Brepro',
+        '-Clink-arg=/DEBUG:NONE', '-o', $built, 'exec\windowless.rs'
+    & rustc @words
+    if ($LASTEXITCODE -ne 0) { throw 'The library without windows could not be built.' }
+    Get-ChildItem -File -LiteralPath $windowless | Where-Object Name -ne 'user32.dll' | Remove-Item -Force
+    'gdi32', 'shell32', 'ole32' | ForEach-Object { Copy-Item -LiteralPath $built (Join-Path $windowless "$_.dll") }
+    # Their names tell nobody anything, so Lemma looks them up without a question.
+    Copy-Item -LiteralPath 'exec\known-packages.txt' $runtime
     # The archive has only a part of the terms of what is inside Python.
     Copy-Item -LiteralPath 'exec\PYTHON-NOTICES.txt' (Join-Path $runtime 'THIRD-PARTY-NOTICES.txt')
     # In the same order wherever this runs.

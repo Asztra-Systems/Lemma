@@ -1,8 +1,12 @@
 //! There is no isolation for programs on this system yet, so nothing runs.
+#![allow(dead_code)]
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use super::{Halt, Requirement, Step, Trouble};
 
 pub enum Install {}
 
@@ -74,9 +78,14 @@ pub struct Ran {
 pub struct Raised {
     pub name: String,
     pub is_memory: bool,
+    pub is_own: bool,
 }
 
 impl Ran {
+    pub fn is_short(&self) -> bool {
+        false
+    }
+
     pub fn trouble(&self) -> Option<&'static str> {
         self.why
     }
@@ -100,6 +109,58 @@ impl Place {
 
 pub fn sweep_all(_: &Path) {}
 
-pub fn run(_: &Install, place: &mut Place, _: u32, _: &str, _: Limits, _: Desk) -> io::Result<Ran> {
+pub fn run(_: &Install, place: &mut Place, _: u32, _: &str, _: &[PathBuf], _: Limits, _: Desk) -> io::Result<Ran> {
     match *place {}
+}
+
+/// Nothing could use a package.
+pub const DOWNLOAD: u64 = 0;
+
+pub struct Wheel {
+    pub name: String,
+    pub version: String,
+}
+
+pub struct Ready {
+    pub wheels: Vec<Wheel>,
+    pub folders: Vec<PathBuf>,
+    pub got: (usize, u64),
+}
+
+pub struct Kept {
+    pub name: String,
+    pub version: String,
+    pub bytes: u64,
+}
+
+pub struct Shelf(Arc<Install>);
+
+impl Shelf {
+    pub fn new(install: Arc<Install>, _: &Path) -> Self {
+        Self(install)
+    }
+
+    pub fn has(&self, _: &[Requirement]) -> bool {
+        match *self.0 {}
+    }
+
+    pub fn unfamiliar(&self, _: &[Requirement]) -> Vec<String> {
+        match *self.0 {}
+    }
+
+    pub fn prepare(&self, _: &[Requirement], _: &Halt, _: &dyn Fn(Step)) -> Result<Ready, Trouble> {
+        match *self.0 {}
+    }
+
+    pub fn kept(&self) -> Vec<Kept> {
+        match *self.0 {}
+    }
+
+    pub fn folder(&self) -> &Path {
+        match *self.0 {}
+    }
+
+    pub fn remove(&self, _: Option<&[Requirement]>) -> io::Result<Option<bool>> {
+        match *self.0 {}
+    }
 }

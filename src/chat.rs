@@ -1703,6 +1703,7 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
     };
     if let (Some(words), Some(recorder)) = (words.filter(|words| !words.trim().is_empty()), &run.recorder) {
         return Some(if recorder.amend(&run.control, words, None) {
+            run.compute.iter().for_each(|compute| _ = compute.make_way());
             let text = "Added to this question. The next request contains it.".into();
             Reply { text, about: About::Addition(words.to_owned()) }
         } else {
@@ -1783,10 +1784,10 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
         Some(Command::Now) => "Type /now and what you want to add.".into(),
         Some(Command::Pause) => {
             run.control.pause();
-            if run.compute.as_ref().is_some_and(|compute| compute.is_running()) {
-                "Pausing once the program has ended. /stop ends it now.".into()
-            } else {
-                "Pausing. What is on its way still arrives.".into()
+            match run.compute.as_ref().and_then(|compute| compute.make_way()) {
+                Some(true) => "Pausing once the program has ended. /stop ends it now.".into(),
+                Some(false) => "Pausing. What the program needs is looked for again once this goes on.".into(),
+                None => "Pausing. What is on its way still arrives.".into(),
             }
         }
         Some(Command::Stop) => {
@@ -1844,6 +1845,7 @@ fn moved(run: &mut Running, name: &str, how: Move) -> Option<Reply> {
             let text = "This answer is finished already, so the message stays in the queue.".into();
             return Some(Reply { text, about: About::Remark });
         }
+        run.compute.iter().for_each(|compute| _ = compute.make_way());
         let text = "Added to this question. The next request contains it.".into();
         let message = run.queued.remove(index);
         run.promoted.push(message.clone());

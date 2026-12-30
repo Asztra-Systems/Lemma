@@ -1,9 +1,25 @@
 Third-party notices for the Python that comes with Lemma
 
-This is CPython 3.14.11 as Astral has built it for Windows (python-build-standalone 20261215), without its tests, its
-installer and everything that shows windows. Lemma has changed no file of it. LICENSE.txt has the terms of CPython
-itself, of bzip2 and of Zstandard. vcruntime140.dll and vcruntime140_1.dll are Distributable Code of Microsoft. LICENSE.txt says
-what that means for whoever passes them on, and Microsoft's own terms count. What else is inside:
+This is CPython 3.14.11 as Astral has built it for Windows (python-build-standalone 20261215), without some of its files:
+the tests, the installer, what is there for building extensions (include and libs), venv, Scripts, IDLE, Tk, turtle and
+winsound, compiled copies of its modules (.pyc), and DLLs\_wmi.pyd, which loads ole32.dll the first time that it is
+used and ends the program where there is no desktop.
+
+Lemma has changed one file of it. DLLs\_ctypes.pyd takes the function ProgIDFromCLSID from
+api-ms-win-core-com-l1-1-0.dll and not from ole32.dll, which only passes such calls on to it and does not load without
+a desktop. That is the name of one library in the list of what the file imports. No code was changed.
+exec/package.ps1 in the source of Lemma does it, and has the hash of the file before and after.
+
+Lib\sitecustomize.py, windowless, runtime.txt and known-packages.txt are not part of Python. Lemma has added them, under its
+own terms. The four files in windowless are one library of Lemma, built from exec/windowless.rs. They have names of libraries
+of Windows and nothing of what is in those. Every function in them fails, so that packages load that could also show windows.
+known-packages.txt has the names of the 15,000 packages that were downloaded most from PyPI in the month before
+2026-12-01, as counted by https://hugovk.github.io/top-pypi-packages/.
+
+LICENSE.txt has the terms of CPython itself, of bzip2 and of Zstandard. vcruntime140.dll and vcruntime140_1.dll are
+Distributable Code of Microsoft. LICENSE.txt says what that means for whoever passes them on, and Microsoft's own terms
+count. pip.whl is pip 26.3.1 as the Python Packaging Authority has published it, under the MIT License, moved here
+from Lib\ensurepip\_bundled. Its terms and those of everything in it are in pip-26.3.1.dist-info/licenses in that file, which is a ZIP archive. What else is inside:
 
   python314.dll                         HACL*, mimalloc, zlib-ng and the software that CPython lists below
   DLLs\libcrypto-3-x64.dll, libssl-3-x64.dll    OpenSSL 3, Apache License 2.0

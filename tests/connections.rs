@@ -53,6 +53,9 @@ mod hosts;
 #[path = "connections/native.rs"]
 mod native;
 #[cfg(windows)]
+#[path = "connections/packages.rs"]
+mod packages;
+#[cfg(windows)]
 #[path = "connections/panels.rs"]
 mod panels;
 #[cfg(windows)]
@@ -143,8 +146,16 @@ fn run_tests() -> i32 {
     tests.extend(compute::TESTS);
     #[cfg(windows)]
     match compute::pack() {
-        Some(_) => tests.extend(compute::REAL),
-        None => println!("{} tests need programs that really run, see compute.rs", compute::REAL.len()),
+        Some(_) => tests.extend(compute::REAL.iter().chain(packages::REAL)),
+        None => {
+            let count = compute::REAL.len() + packages::REAL.len();
+            println!("{count} tests need programs that really run, see compute.rs");
+        }
+    }
+    #[cfg(windows)]
+    match packages::real_packages().and(compute::pack()) {
+        Some(_) => tests.extend(packages::SCIENCE),
+        None => println!("{} tests need the real packages, see packages.rs", packages::SCIENCE.len()),
     }
     fixture::run(&tests)
 }

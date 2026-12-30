@@ -2,7 +2,8 @@
 //!
 //! There are two processes. Lemma decides on a [`Plan`], holds a job around everything ([`supervise`]) and believes only what
 //! it can see. The helper `lemma-exec` is the only one with Microsoft's MXC SDK, and it builds the sandbox (`contain`). Lemma
-//! can end the work and count what is left without asking the helper. Nothing in here can run a program without a sandbox.
+//! can end the work and count what is left without asking the helper. Nothing in here can run a program without a sandbox,
+//! except for [`consult`], which is only for a part of Lemma itself.
 #![cfg(windows)]
 
 #[cfg(feature = "mxc")]
@@ -14,7 +15,7 @@ pub mod place;
 pub mod supervise;
 mod wire;
 
-pub use job::is_elevated;
+pub use job::{consult, is_elevated, system};
 
 use std::time::Duration;
 
@@ -164,7 +165,7 @@ impl Plan {
             && self.id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
             && [&self.readable, &self.writable]
                 .iter()
-                .all(|list| list.len() <= 16 && list.iter().all(is_place))
+                .all(|list| list.len() <= 64 && list.iter().all(is_place))
             && is_place(&self.program)
             // Windows would give anything else to a shell of its choice.
             && self.program.to_ascii_lowercase().ends_with(".exe")
@@ -184,7 +185,7 @@ impl Plan {
             && (1..=64).contains(&limits.processes)
             && (1..=(16 << 20)).contains(&limits.output)
             && (1..=(4 << 30)).contains(&limits.disk)
-            && (1..=5_000).contains(&limits.files)
+            && (1..=50_000).contains(&limits.files)
     }
 }
 

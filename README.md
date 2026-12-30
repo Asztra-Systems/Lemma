@@ -9,7 +9,7 @@ Conversations are saved on your computer. You can close the window at any time a
 
 This is an early version. The model can search the web, if its provider offers that, and says where it has looked. If you
 build Lemma [together with its Python](#with-python), the model can also run small programs, isolated from your files and
-from the network. It cannot read or change your files.
+from the network, with public packages such as NumPy, SciPy and SymPy. It cannot read or change your files.
 
 ## Install
 
@@ -20,8 +20,8 @@ cargo build --release --locked
 target\release\lemma
 ```
 
-For a program that also starts on computers without the Visual C++ runtime, set
-`$env:RUSTFLAGS = "-C target-feature=+crt-static"` first.
+For a program that also starts on computers without the Visual C++ runtime, set `$env:RUSTFLAGS = "-C
+target-feature=+crt-static"` first.
 
 ### With Python
 
@@ -37,9 +37,11 @@ C:\SOME\NEW\FOLDER\lemma
 
 The script compares the archive with a known SHA-256. `lemma.exe` contains the SHA-256 of the other two parts and starts
 nothing else, so pass the folder on as a whole and replace it as a whole. Without its other parts, `lemma.exe` works as
-before and only runs no programs. It takes a Windows 11 that can isolate programs as strictly as Lemma asks for. On any
-other, Lemma says so and never runs a program without that. It also runs none while it has the rights of an
-administrator.
+before and only runs no programs. Do not start the Python in there yourself: it would leave files behind, and Lemma does
+not use a Python that has files which it does not know. Then make the folder again. It takes a Windows 11 that can
+isolate programs as strictly as Lemma asks for. On any other, Lemma says so and never runs a program without that. It
+also runs none while it has the rights of an administrator. It neither needs nor touches any other Python on your
+computer.
 
 ## Use
 
@@ -134,7 +136,7 @@ counterexamples or test a formula, read what they print, and go on from there. `
 
 | Mode | What it means |
 | --- | --- |
-| `auto` | The model runs programs when they help. This is what counts until you choose something else |
+| `auto` | The model runs programs when they help. This is what counts until you choose something else. Lemma still asks before it looks for a [package](#packages) that few people use |
 | `ask` | You see each program before it runs. A yes is for this one program and this one time. Enter alone is a no |
 | `read-only` | The model runs nothing |
 
@@ -142,25 +144,75 @@ The choice counts at once, also during an answer, and in every window that you o
 keeps its own. `ask` and `read-only` also stop a program that is running. A model cannot change the choice, and Persist
 does not widen it. A script runs programs only with `lemma run --compute`, whatever you have chosen here.
 
-A program sees Python's standard library, itself, a folder of its own and what Windows shows to every isolated program. It
-does not see your files, the folder in which you have started Lemma, your keys or your conversations. It has no network,
-no windows and no input. Its folder is kept while the model works on the same question and is deleted after that. If you
-leave with `/quit` in between, it is deleted as well, and Lemma tells the model. If the window was closed or Lemma has
-crashed, it stays until that question goes on and ends, or until a program runs for another one.
+A program sees Python's standard library, the [packages](#packages) that it has asked for, itself, a folder of its own
+and what Windows shows to every isolated program. It does not see your files, the folder in which you have started
+Lemma, your conversations or the keys and accounts that you have given to Lemma. It has no network, no windows and no
+input.
+
+What Windows shows to every isolated program is more than you may expect: the names of the computer and of your user
+account, addresses of its network adapters, the fonts that are installed, whether a folder exists, and much of the
+registry. That includes the **environment variables that are saved for your account** in the settings of Windows or with
+`setx`. Lemma passes none of them on, but a program can look them up there, and what it prints goes to the provider. So
+do not keep a key in a saved variable on a computer where models may run programs, or use `ask` or `read-only`.
+
+Its folder is kept while the model works on the same question and is deleted after that. If you leave with `/quit` in
+between, it is deleted as well, and Lemma tells the model. If the window was closed or Lemma has crashed, it stays until
+that question goes on and ends, or until a program runs for another one.
 
 | | |
 | --- | --- |
 | Kept by Windows | 1 GiB of memory for the program and everything that it starts, 4 processes at once |
+| Set by Lemma, and a program can ask for something else | 2 threads for numerical libraries, because each of theirs takes memory |
 | Watched by Lemma, which ends the program shortly after | the time that the model has asked for, at most 5 minutes and never more than the question has left, twice that in processor time, 256 MiB or 2,000 files in its folder, 4 MiB of printed text. It also ends one that writes more than about 2 GiB in all, or that leaves less than 1 GiB free on the disk |
 | Not limited | how fast it reads and writes, how much of the processor it uses in its time, and memory that it only shares |
 
 The model reads at most 24 KiB of what a program prints and as much of its error messages, and is told if something was
 left out. Whatever a program finds is evidence for the cases that it has tried. It is no proof, and Lemma does not call an
-answer supported because of it. `ctypes`, `ssl`, `tkinter` and `winsound` do not work in there, and neither do `pbkdf2_hmac`
-and `scrypt` of `hashlib`, because they need the part of Windows that shows windows.
+answer supported because of it. `ssl`, `tkinter` and `winsound` do not work in there, and neither do `pbkdf2_hmac` and
+`scrypt` of `hashlib`, because they need the part of Windows that shows windows. `ctypes` works, except with libraries that
+need that part too.
 
 If Lemma or the computer stops while a program is running, its result is lost. Lemma says that and never runs it again
 by itself. Looking at an old conversation runs nothing.
+
+#### Packages
+
+A program can name public Python packages that it needs, such as `numpy` or `scipy==1.18.1`. The first time, Lemma gets them
+from [PyPI](https://pypi.org), with everything that they need themselves, and says what it is downloading. After that they
+are on your computer, also for other conversations and without a network. Nothing is installed anywhere else.
+
+- In `auto`, and with `lemma run --compute`, this happens by itself for the 15,000 packages that are downloaded most,
+  and for those that you have allowed before. In `ask`, you see the names before anything is looked up. In `read-only`,
+  nothing is looked up or downloaded.
+- PyPI learns the names of the packages, your address on the internet, that Lemma asks for them, the kind of your
+  processor, and the versions of Windows, Python, `pip` and OpenSSL. Nothing else of your conversation gets there. But a
+  name is a word of the model, and it could have something private in it. So Lemma asks you before it looks for any name
+  that is not on its list, also in `auto` and also if the name stands in your question. `lemma run` cannot ask, so there
+  such a program does not run. `lemma packages add` allows a name.
+- Only Lemma has a network for this, never a program. It takes names and versions, no addresses, folders or options, and
+  only packages that PyPI has ready-built for this Python. What would have to be built here first is turned down, because
+  building runs code of the package. Your own settings for `pip`, other indexes and proxies do not count.
+- Each file has to be at files.pythonhosted.org and have the SHA-256 that PyPI names for it. It is unpacked in the same
+  isolation in which programs run, so nothing of a package ever runs outside of that. A program can read the packages
+  that it has named and what these need, and cannot change them. The first time that a Lemma uses a package, it looks at
+  every file of it, and gets the package again if one was changed.
+- Whoever has published a package decides what is in it. Lemma does not judge that. What it does when a program uses it
+  stays within the limits above.
+- Once Lemma has versions for some names, the same names go on to mean these. A program that names other packages as well
+  can get newer ones. The model reads which versions a program had. Remove a package to get a newer one, or let the program
+  name a version.
+- One download has at most 300 MiB. More than 5 GiB is not kept: what nobody has used for the longest time goes first.
+
+`lemma packages` shows what is here and how much room it takes. `lemma packages add numpy scipy` gets something before it is
+needed, for example for a journey. `lemma packages remove numpy` deletes it and what was chosen together with it, and
+`lemma packages remove --all` deletes everything.
+
+NumPy, SciPy, SymPy, mpmath and Matplotlib are part of Lemma's tests. Others that only compute have worked when they
+were tried once, such as pandas, scikit-learn, NetworkX and Z3. Matplotlib and Pillow draw to files: PNG, JPEG, SVG and
+PDF. They can also show windows, but not in there: whatever has to do with a screen or the clipboard fails, because
+Lemma has libraries for them in which every such function does (`exec/windowless.rs`). For now a figure goes with the
+folder of its question, so it is of use to a program that reads it again and to nobody else. Other packages that need
+the part of Windows that shows windows do not work, among them PyTorch and JAX. The model is told so when it tries.
 
 ### Native Persist
 
@@ -199,10 +251,10 @@ something new instead, and Ctrl+Enter or `/now` adds to the question.
 
 You cannot go on after `/stop`, after the model has declined, or with another account or key. The same holds if the
 provider has turned a request down because of its policies, because the request was invalid, or for a reason that Lemma
-does not know. Sending it again, or in another form, would only be a way around that. What was finished before stays, and
-you can ask something else. The conversation still contains the question, so ask in a new one if it was about a policy, or if the next question fails in the same way.
-There is one exception: if the provider can no longer read the history, `/resume` goes on with a record of the
-conversation instead.
+does not know. Sending it again, or in another form, would only be a way around that. What was finished before stays,
+and you can ask something else. The conversation still contains the question, so ask in a new one if it was about a
+policy, or if the next question fails in the same way. There is one exception: if the provider can no longer read the
+history, `/resume` goes on with a record of the conversation instead.
 
 ## Go on later
 
@@ -258,9 +310,9 @@ error, and so does each source, as `lemma: source: ADDRESS "TITLE"`:
 lemma run --web live "Who proved that every odd number above 5 is a sum of three primes, and where?"
 ```
 
-It runs [programs](#programs) only with `--compute`. Nobody is there to ask, so that allows all that the model writes for
-this one question. If parts that it needs are missing, Lemma says so and asks nothing. If they turn out to be changed, the
-model is told that nothing can run:
+It runs [programs](#programs) only with `--compute`. Nobody is there to ask, so that allows all that the model writes
+for this one question, and the packages that it needs for that. If parts that it needs are missing, Lemma says so and
+asks nothing. If they turn out to be changed, the model is told that nothing can run:
 
 ```powershell
 lemma run --compute "How many domino tilings does a 4 by 8 board have?"
@@ -342,11 +394,11 @@ tools.
 
 Lemma itself is free. It always shows who pays below the place where you write, and never changes that on its own, also
 not when a limit is reached or another window saves another key. Nothing is sent twice. You can limit a run by time and
-by number of requests, and with an API key in dollars. Before each request Lemma works out the most that it could cost, and sends it
-only if that still fits. A limit that you set during a request holds from the next one on. This uses the list prices of
-2026-12-26 without taxes or discounts. It leaves room for the 10% that Anthropic adds if a workspace keeps its data in
-the United States. For a model whose price it does not know, and once these prices are half a year old, Lemma refuses a
-limit in dollars. A plan has no price for each request, so it has no such limit either.
+by number of requests, and with an API key in dollars. Before each request Lemma works out the most that it could cost,
+and sends it only if that still fits. A limit that you set during a request holds from the next one on. This uses the
+list prices of 2026-12-26 without taxes or discounts. It leaves room for the 10% that Anthropic adds if a workspace
+keeps its data in the United States. For a model whose price it does not know, and once these prices are half a year
+old, Lemma refuses a limit in dollars. A plan has no price for each request, so it has no such limit either.
 
 "Supported" means that a check has accepted the evidence. A proof that only the model vouches for stays "Not verified",
 however sure the model is.
@@ -365,6 +417,8 @@ however sure the model is.
   the model reads. A program can see in which folder it runs, and usually your Windows user name is a part of that. The
   files of a program are in `compute` in Lemma's folder as long as a question goes on. The code and what the model has
   read of the output stay in the conversation.
+- When a program needs a [package](#packages) that is not on your computer, Lemma asks pypi.org for it and downloads it from
+  files.pythonhosted.org. Packages are in `packages` in Lemma's folder.
 - Accounts and keys stay in `%LOCALAPPDATA%\Lemma`, encrypted by Windows so that only your user account can read them.
 - Conversations are in the same folder, in `cli\conversations.db`. They contain your messages, the answers and what the
   model needs to go on, such as its encrypted reasoning. They contain no key, token or email address, unless you type
@@ -419,6 +473,9 @@ programs need a folder that `exec\package.ps1` has made:
 cargo test --locked -p lemma-exec
 $env:LEMMA_PACK = "C:\SOME\NEW\FOLDER"; cargo test --locked --test connections
 ```
+
+If `LEMMA_PYPI` names another folder, for packages, the same command also runs the tests with NumPy, SciPy, SymPy, mpmath
+and Matplotlib. They are the only ones that need the internet: the first time they download about 80 MB from PyPI.
 
 ## License
 

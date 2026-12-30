@@ -8,7 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/Asztra-Systems/Lemma"
 readme = "README.md"
 publish = false
-include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/src/**/*.py", "/tests/**/*.rs", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/docs/report.md", "/THIRD-PARTY-NOTICES.txt"]
+include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/src/**/*.py", "/tests/**/*.rs", "/tests/**/*.py", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/docs/report.md", "/THIRD-PARTY-NOTICES.txt"]
 
 [workspace]
 members = ["exec"]
