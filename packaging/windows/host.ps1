@@ -64,4 +64,4 @@ $manifest = [ordered]@{
     files = @($files)
 }
 [IO.File]::WriteAllText((Join-Path $out 'manifest.json'), ($manifest | ConvertTo-Json -Depth 5) + "`n")
-'{0} {1} files, {2:n0} bytes, lemma.exe {3}' -f $manifest.variant, $files.Count, ($files | Measure-Object { $_.bytes } -Sum).Sum, (& $sum 'lemma.exe')
+'{0} {1} files, {2:n0} bytes, lemma.exe {3}' -f $manifest.variant, $files.Count, ($files | ForEach-Object { $_.bytes } | Measure-Object -Sum).Sum, (& $sum 'lemma.exe')
