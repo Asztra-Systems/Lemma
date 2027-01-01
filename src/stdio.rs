@@ -755,6 +755,7 @@ impl Session {
             unaddressed: 0,
             is_overrun: false,
             is_unresolved: false,
+            helped: 0,
             cost: None,
             requests: control.requests(),
             checks: 0,

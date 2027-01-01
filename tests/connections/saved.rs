@@ -52,6 +52,11 @@ fn resume(world: &World, id: &str) -> Desk {
     Desk::with(world, &["resume", id], &[])
 }
 
+/// Makes a new file as version 5 of it was.
+pub const LIKE_5: &str = "DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper; DROP TRIGGER unsearched; \
+    ALTER TABLE dispatch DROP COLUMN web; ALTER TABLE dispatch DROP COLUMN looked; \
+    ALTER TABLE conversation DROP COLUMN sealed; PRAGMA user_version = 5";
+
 pub fn database(world: &World) -> Connection {
     Connection::open(world.home().join("cli/conversations.db")).unwrap()
 }
@@ -735,9 +740,7 @@ fn whoever_updates_hears_where_everything_is_kept_as_it_was() {
     let [id] = ids(&world).try_into().unwrap();
     // What version 5 of the file had.
     let go_back = || {
-        let steps =
-            "DROP TRIGGER unsearched; ALTER TABLE dispatch DROP COLUMN web; ALTER TABLE dispatch DROP COLUMN looked;
-            ALTER TABLE conversation DROP COLUMN sealed; PRAGMA user_version = 5";
+        let steps = LIKE_5;
         database(&world).execute_batch(steps).unwrap();
     };
     let said = "How they were before is kept in";

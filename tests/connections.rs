@@ -60,8 +60,17 @@ mod executable;
 mod experiments;
 #[path = "connections/failures.rs"]
 mod failures;
+#[cfg(windows)]
+#[path = "connections/helped.rs"]
+mod helped;
+#[cfg(windows)]
+#[path = "connections/helpers.rs"]
+mod helpers;
 #[path = "connections/hosts.rs"]
 mod hosts;
+#[cfg(windows)]
+#[path = "connections/isolated.rs"]
+mod isolated;
 #[cfg(windows)]
 #[path = "connections/lean.rs"]
 mod lean;
@@ -88,6 +97,9 @@ mod recovery;
 mod replay;
 #[path = "connections/research.rs"]
 mod research;
+#[cfg(windows)]
+#[path = "connections/reviews.rs"]
+mod reviews;
 #[path = "connections/ring.rs"]
 mod ring;
 #[cfg(feature = "chatgpt")]
@@ -177,7 +189,9 @@ fn run_tests() -> i32 {
     #[cfg(windows)]
     tests.extend(recovery::windows::TESTS.iter().chain(native::windows::TESTS).chain(web::windows::TESTS));
     #[cfg(windows)]
-    tests.extend(claude::TESTS.iter().chain(panels::TESTS));
+    tests.extend(
+        claude::TESTS.iter().chain(panels::TESTS).chain(helpers::TESTS).chain(isolated::TESTS).chain(reviews::TESTS),
+    );
     #[cfg(windows)]
     tests.extend(compute::TESTS);
     #[cfg(windows)]
@@ -194,8 +208,8 @@ fn run_tests() -> i32 {
     }
     #[cfg(windows)]
     match compute::pack().filter(|pack| pack.join("sat").exists()) {
-        Some(_) => tests.extend(sat::REAL),
-        None => println!("{} tests need a package with the solver, see sat.rs", sat::REAL.len()),
+        Some(_) => tests.extend(sat::REAL.iter().chain(helped::REAL)),
+        None => println!("{} tests need a package with the solver, see sat.rs", sat::REAL.len() + helped::REAL.len()),
     }
     #[cfg(windows)]
     match packages::real_packages().and(compute::pack()) {

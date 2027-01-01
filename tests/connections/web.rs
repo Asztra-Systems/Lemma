@@ -1274,9 +1274,7 @@ pub mod windows {
         window.shows("You said still private.");
         window.leave();
         // The file as an earlier version has left it does not say what was private, so all of it is.
-        let steps =
-            "DROP TRIGGER unsearched; ALTER TABLE dispatch DROP COLUMN web; ALTER TABLE dispatch DROP COLUMN looked;
-            ALTER TABLE conversation DROP COLUMN sealed; PRAGMA user_version = 5";
+        let steps = super::saved::LIKE_5;
         let folder = world.home().join("cli");
         for way in ["again", "older", "restored"] {
             match way {

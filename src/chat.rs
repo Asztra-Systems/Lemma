@@ -4,6 +4,7 @@
 //! can reach a run that is waiting for its model. Ctrl+C arrives on a third one, and only that decides what it means.
 //! A terminal that can show more than lines gets a [place to write](crate::live) that stays, with a thread of its own.
 
+mod helpers;
 mod programs;
 mod public;
 mod saved;
@@ -20,6 +21,7 @@ use crate::cancel::{Cancel, lock};
 use crate::compute::{self, Compute};
 use crate::connect::{Auth, Connection, Services};
 use crate::engine::{Control, Conversation, Event, Failure, Limits, Mode};
+use crate::helper::{Consent, Delegation, Team};
 use crate::history;
 use crate::live::{Act, Entry, Expects, GONE, Live, Move, Phase, Scene};
 use crate::once;
@@ -76,8 +78,10 @@ const HELP: &str = "\
 /lean          Show what there is of Lean, or let the model use it: /lean on or off
 /python        Show the last program of the model and what it printed
 /artifacts     Show the files that programs have left
-/evidence      Show what was checked, and what was not
-/verify ID     Check a file or what was said about it again
+/evidence      Show what was checked, what somebody has objected to, and what became of it
+/verify        Have somebody else look for errors in the last answer, or check a file again: /verify ID
+/delegation    Choose whether the model can have a helper: off, ask or auto
+/agents        Show who has helped, and what came of it
 /now TEXT      Add this to the question that is being answered or paused
 /queue TEXT    Ask this next. During an answer, plain messages do the same
 /status        Show what is going on, who pays and what is left
@@ -125,6 +129,7 @@ pub fn run(
         is_turned_down: false,
         aside: None,
         compute: None,
+        consent: Arc::default(),
         log,
     };
     if let Some(services) = &chat.services {
@@ -132,6 +137,8 @@ pub fn run(
         let compute = |install| Arc::new(Compute::new(install, &services.home, settings.permission()));
         chat.compute = services.compute.clone().map(compute);
         chat.compute.iter().for_each(|compute| compute.use_lean(settings.lean()));
+        // This is what counted before, and nobody has said it since a question was paused.
+        chat.consent = Arc::new(Consent::new(settings.delegation()));
         (chat.web, chat.preset) = (settings.web(), settings.persist);
     }
     let problem = match id.map(|id| chat.open(id)) {
@@ -220,6 +227,8 @@ struct Chat {
     aside: Option<public::Aside>,
     /// Runs programs of the model, as far as somebody allows that. Missing in a build without it.
     compute: Option<Arc<Compute>>,
+    /// How far the model may have others help it, and what somebody has decided about one of them.
+    consent: Arc<Consent>,
     /// Missing if nobody has asked for one.
     log: Option<Log>,
 }
@@ -323,11 +332,13 @@ impl Chat {
         offer(self.open.is_some() && has_accounts, "/sources", "Show what was looked up, and what became of it");
         offer(self.compute.is_some(), "/permissions", "Choose what the model may run by itself");
         offer(self.compute.is_some(), "/lean", "Choose whether the model can have proofs checked");
+        offer(has_tools && has_accounts, "/delegation", "Choose whether the model can have a helper");
         let has_run = self.compute.as_ref().is_some_and(|compute| compute.last().is_some());
         offer(has_run, "/python", "Show the last program and what it printed");
         let has_records = self.has_records();
         offer(has_records, "/artifacts", "Show the files that programs have left");
         offer(has_records, "/evidence", "Show what was checked, and what was not");
+        offer(self.has_helped(), "/agents", "Show who has helped, and what came of it");
         offer(connection.is_some(), "/status", "Show what is going on, who pays and what is left");
         offer(connection.is_some() && self.open.is_some(), "/usage", "Show what this conversation has used");
         offer(self.open.is_some(), "/attempt", "Show the last work on a question that has no answer");
@@ -347,6 +358,7 @@ impl Chat {
         state.extend(web.map(str::to_owned));
         state.extend(self.permission_state().map(str::to_owned));
         state.extend(self.lean_state().map(str::to_owned));
+        state.extend(self.delegation_state().map(str::to_owned));
         if self.aside.is_some() {
             state.push("/back to the other conversation".into());
         }
@@ -382,6 +394,7 @@ impl Chat {
             state.extend(self.web_state());
             state.extend(self.permission_state());
             state.extend(self.lean_state());
+            state.extend(self.delegation_state());
             state.extend(self.aside.as_ref().map(|_| "/back"));
             state.push("/help");
             let billing = connection.auth.map_or(&[][..], Auth::billing);
@@ -412,7 +425,8 @@ impl Chat {
             // These have panels, and those say everything.
             let is_panel = matches!(command, Command::Account | Command::Model | Command::Effort);
             let is_panel = is_panel
-                || matches!(command, Command::Limits | Command::Web | Command::Permissions) && rest(&text).is_empty();
+                || matches!(command, Command::Limits | Command::Web | Command::Permissions | Command::Delegation)
+                    && rest(&text).is_empty();
             // What it asks is shown as a question.
             let is_panel = is_panel || command == Command::Research && !rest(&text).is_empty();
             if !is_panel && command != Command::Quit {
@@ -453,6 +467,8 @@ impl Chat {
             Command::Status,
             Command::Permissions,
             Command::Lean,
+            Command::Delegation,
+            Command::Agents,
             Command::Artifacts,
             Command::Evidence,
             Command::Verify,
@@ -475,7 +491,10 @@ impl Chat {
             Some(Command::Research) => self.research(rest(&line))?,
             Some(Command::Permissions) => self.set_permission(rest(&line))?,
             Some(Command::Lean) => self.set_lean(rest(&line)),
+            Some(Command::Delegation) => self.set_delegation(rest(&line))?,
+            Some(Command::Agents) => self.show_agents(rest(&line)),
             Some(Command::Python) => self.show_program(),
+            Some(Command::Verify) if rest(&line).is_empty() => self.review()?,
             Some(command @ (Command::Artifacts | Command::Evidence | Command::Verify)) => {
                 self.show_records(command, rest(&line));
             }
@@ -600,6 +619,17 @@ impl Chat {
         self.connection.as_ref().map_or_else(|| self.preset.limits(), |connection| allowed(&self.preset, connection))
     }
 
+    /// What a question like this may use. Whoever lets others help it has said how much that may be, as for Persist.
+    fn limits_of(&self, mode: Mode) -> Limits {
+        let has_helpers = self.connection.as_ref().is_some_and(|connection| self.has_helpers(connection, mode));
+        match mode {
+            Mode::Usual if !has_helpers => Limits::standard(false),
+            Mode::Usual | Mode::Persist => self.limits(),
+            // It has every limit that there is, or it does not begin.
+            Mode::Native => self.preset.limits(),
+        }
+    }
+
     /// Says so if somebody expects a limit in dollars and there can be none here.
     fn why_no_dollars(&self) -> String {
         let connection = self.connection.as_ref().filter(|_| self.services.is_some());
@@ -623,8 +653,8 @@ impl Chat {
                 self.note("This could not be saved, so it counts for this window only.");
             }
         }
-        let text =
-            format!("Persist may use up to {} for one question.", screen::either(&screen::limits(&self.limits())));
+        let who = if self.consent.is_on() { "Persist, and a question with helpers," } else { "Persist" };
+        let text = format!("{who} may use up to {} for one question.", screen::either(&screen::limits(&self.limits())));
         let help = "Change this with, for example, /limits 30m 40 $5. $off drops the limit in dollars, and default \
             brings everything back.";
         self.note(&format!("{text}{}", self.why_no_dollars()));
@@ -644,6 +674,7 @@ impl Chat {
         let mut lines = vec![self.paper.look.own(&who(connection, self.mode)), persist + &self.why_no_dollars()];
         lines.extend(self.services.is_some().then(|| self.web_status()));
         lines.extend(self.permission_status());
+        lines.extend(self.delegation_status());
         lines.extend(self.standing());
         if self.paper.look == Look::Plain && std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
             lines.push("There are no colors here, because NO_COLOR is set.".into());
@@ -692,13 +723,17 @@ enum Command {
     Permissions,
     /// What follows it is whether the model can use Lean.
     Lean,
+    /// What follows it is how far the model may have others help it.
+    Delegation,
+    /// Who has helped. What follows it is one of them.
+    Agents,
     /// The last program of the model.
     Python,
     /// What programs have left. What follows it is one of these.
     Artifacts,
     /// What was checked.
     Evidence,
-    /// What follows it is what shall be checked again.
+    /// What follows it is what shall be checked again. Otherwise somebody looks for errors in the last answer.
     Verify,
     Sources,
     Back,
@@ -775,6 +810,8 @@ impl Command {
                 "/research" => Self::Research,
                 "/permissions" => Self::Permissions,
                 "/lean" => Self::Lean,
+                "/delegation" => Self::Delegation,
+                "/agents" => Self::Agents,
                 "/artifacts" => Self::Artifacts,
                 "/verify" => Self::Verify,
                 _ => Self::Unknown,
@@ -1153,6 +1190,9 @@ struct Running {
     /// Where the settings are, if there are any.
     home: Option<PathBuf>,
     compute: Option<Arc<Compute>>,
+    /// Whoever helps, if anybody can.
+    team: Option<Arc<Team>>,
+    consent: Arc<Consent>,
     /// What Persist may use if somebody turns it on now.
     limits: Limits,
     /// Who answers and who pays.
@@ -1595,6 +1635,9 @@ impl Reader {
                 let word = settings::permission_word(*permission).to_owned();
                 settings::update(home, |all| all.permission = Some(word)).is_ok()
             }
+            About::Delegation(Some(home), delegation) => {
+                settings::update(home, |all| all.delegation = Some(delegation.word().into())).is_ok()
+            }
             _ => true,
         };
         if !is_kept {
@@ -1710,6 +1753,8 @@ enum About {
     Web(Option<PathBuf>),
     /// The model may do this by itself from now on, and these settings should say so.
     Permission(Option<PathBuf>, Permission),
+    /// The model may have others help it like this from now on, and these settings should say so.
+    Delegation(Option<PathBuf>, Delegation),
     /// This has to wait for the end of the question.
     Unsent(String),
     /// These words were added to the question.
@@ -1746,8 +1791,12 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
         });
     }
     let permission = programs::named(rest(&message)).filter(|_| run.compute.is_some());
+    let delegation = Delegation::named(rest(&message));
     let about = match (command, permission) {
         (Some(Command::Permissions), Some(permission)) => About::Permission(run.home.clone(), permission),
+        (Some(Command::Delegation), _) if delegation.is_some() => {
+            About::Delegation(run.home.clone(), delegation.unwrap_or_default())
+        }
         (command, _) => match command {
             Some(Command::Persist(_)) => About::Persist,
             Some(Command::Web) if rest(&message) == Web::Off.word() => About::Web(run.home.clone()),
@@ -1814,6 +1863,41 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             (Some(_), None) => "Type /permissions auto, /permissions ask or /permissions read-only.".into(),
             (None, _) => "This Lemma came without the parts that run programs.".into(),
         },
+        Some(Command::Delegation) => match delegation {
+            None => helpers::WHICH.into(),
+            // Nothing that is said there counts for anything else.
+            Some(_) if run.home.is_none() => helpers::NOT_IN_DEMO.into(),
+            Some(delegation) => {
+                run.consent.allow(delegation);
+                let ended = run.team.as_ref().filter(|_| delegation == Delegation::Off).and_then(|team| team.stop());
+                let ended = ended.map(|who| format!(" {who} is stopped.")).unwrap_or_default();
+                let later = match () {
+                    () if run.team.is_some() || delegation == Delegation::Off => String::new(),
+                    () if !run.can_persist => format!(" {}", helpers::NO_TOOLS),
+                    () => {
+                        let limits = screen::either(&screen::limits(&run.limits));
+                        let has_web = run.limits.cost.is_some() && run.searches();
+                        let web = match has_web {
+                            true => format!(" Web off for it. {}", screen::no_web("web_uncapped")),
+                            false => String::new(),
+                        };
+                        format!(" From the next question on, for up to {limits}.{web}")
+                    }
+                };
+                format!("{}{ended}{later}", helpers::allowed(delegation))
+            }
+        },
+        Some(Command::Agents) => match (&run.team, rest(&message)) {
+            (Some(team), "stop") => match team.stop() {
+                Some(who) => format!("Stopping {who}. The question goes on."),
+                None => "Nobody is helping right now.".into(),
+            },
+            (Some(team), "") => helpers::now(team),
+            (Some(team), _) => {
+                format!("{}\nWhat is on record can be read once this answer is finished.", helpers::now(team))
+            }
+            (None, _) => "Nobody helps with this question.".into(),
+        },
         Some(Command::Python) => "/python shows the last program once this answer is finished.".into(),
         Some(Command::Artifacts | Command::Evidence | Command::Verify) => {
             "What is kept and what was checked can be seen once this answer is finished.".into()
@@ -1866,7 +1950,7 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             "Persist off. No further attempt will start.".into()
         }
         Some(_) => "While an answer is running you can use /stop, /pause, /now, /queue, /status, /limits, /persist, \
-                /persist off, /web off, /permissions and /quit."
+                /persist off, /web off, /permissions, /delegation, /agents and /quit."
             .into(),
     };
     Some(Reply { text, about })
@@ -1899,7 +1983,7 @@ fn moved(run: &mut Running, name: &str, how: Move) -> Option<Reply> {
 }
 
 /// The commands that can be used while there is an answer to wait for.
-fn menu_during(can_persist: bool, is_native: bool, has_web: bool, computes: bool) -> Vec<Entry> {
+fn menu_during(can_persist: bool, is_native: bool, has_web: bool, computes: bool, has_team: bool) -> Vec<Entry> {
     let entry = |name, about| Entry { name, about, takes_text: matches!(name, "/now" | "/queue") };
     let mut menu = vec![
         entry("/stop", "Stop this answer, like Ctrl+C"),
@@ -1917,6 +2001,11 @@ fn menu_during(can_persist: bool, is_native: bool, has_web: bool, computes: bool
     if computes {
         menu.push(entry("/permissions ask", "Show me each program first, and stop what is running"));
         menu.push(entry("/permissions read-only", "Run nothing, and stop what is running"));
+    }
+    if has_team {
+        menu.push(entry("/agents", "Show who helps, and what they are doing"));
+        menu.push(entry("/agents stop", "Stop whoever helps, and go on without them"));
+        menu.push(entry("/delegation off", "Let nobody help, and stop whoever does"));
     }
     menu.push(entry("/status", "Show what is going on, who pays and what is left"));
     menu.push(entry("/limits", "Show what is left for this question"));
@@ -1967,6 +2056,8 @@ mod tests {
             is_native: false,
             home: None,
             compute: None,
+            team: None,
+            consent: Arc::default(),
             limits: Limits::standard(true),
             who: String::new(),
             queued: Vec::new(),

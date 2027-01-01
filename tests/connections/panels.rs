@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::dialogs::input;
+use super::experiments::play;
 use super::*;
 use support::terminal::{Terminal, key};
 use support::window::{DELETE, DOWN, UP, Window, enter, escape, send_now};
@@ -47,6 +48,7 @@ pub const TESTS: &[(&str, fn())] = tests![
     a_key_for_a_message_that_has_left_is_for_nothing_else,
     what_was_taken_back_leaves_nothing,
     a_store_that_is_busy_sends_nothing_twice,
+    another_attempt_says_what_the_others_have_cost,
 ];
 
 pub const SIZE: (u16, u16) = (100, 30);
@@ -1006,5 +1008,23 @@ fn a_store_that_is_busy_sends_nothing_twice() {
     window.shows("You said two.");
     let asked: Vec<_> = world.questions().iter().map(|question| said(question).pop().unwrap()).collect();
     assert_eq!(asked, ["hold", "one", "two"]);
+    window.leave();
+}
+
+/// What is set aside for the request that comes next is not spent.
+fn another_attempt_says_what_the_others_have_cost() {
+    let world = play(|dialect, _, reply| {
+        dialect.play(reply, &Turn { text: &["Still at it."], tokens: (100, 10), ..Turn::default() });
+    });
+    world.choose("api_key", |_| {});
+    let mut window = at(&world);
+    window.send("/persist");
+    window.until("Persist", |window| window.below().contains("Persist on"));
+    window.send("Is 101 prime?");
+    window.until("another attempt", |window| {
+        let text = window.terminal.text().split_whitespace().collect::<Vec<_>>().join(" ");
+        text.contains("attempt 2 · request 2 of 24 · 14 minutes left · $0.0004 of $2.00")
+    });
+    window.until("the end", |window| window.below().contains("commands"));
     window.leave();
 }

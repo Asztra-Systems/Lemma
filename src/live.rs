@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::cancel::lock;
 use crate::engine::Control;
+use crate::helper::{self, Sight};
 use crate::http::has_key;
 use crate::os::{self, Held, Input, Key, Modes, Ready, Typed, Wake};
 use crate::record::Message;
@@ -151,6 +152,8 @@ struct Run {
     begun: Instant,
     phase: Phase,
     is_persistent: bool,
+    /// Somebody who helps, what they are doing, and since when.
+    helper: Option<(String, Instant)>,
 }
 
 /// Something to decide before the conversation goes on.
@@ -514,13 +517,21 @@ impl Live {
         self.change(|face| {
             (face.begun, face.is_idle) = (face.begun + 1, false);
             let (number, begun) = (face.begun, Instant::now());
-            face.run = Some(Run { control, begun, phase: Phase::Thinking, is_persistent });
+            face.run = Some(Run { control, begun, phase: Phase::Thinking, is_persistent, helper: None });
             number
         })
     }
 
     pub fn set_phase(&self, phase: Phase) {
         self.change(|face| face.run.iter_mut().for_each(|run| run.phase = phase.clone()));
+    }
+
+    pub fn set_helper(&self, sight: Option<&Sight>) {
+        let helper = sight.map(|sight| {
+            let who = format!("{} {}", helper::title(sight.role), sight.number);
+            (screen::escape(&format!("{who} · {}", sight.doing)), sight.since)
+        });
+        self.change(|face| face.run.iter_mut().for_each(|run| run.helper = helper.clone()));
     }
 
     pub fn finish(&self) {
@@ -778,6 +789,7 @@ impl Face {
             rows.push(String::new());
         }
         rows.push(activity);
+        rows.extend(self.helping(now));
         let shown = self.shown_queue();
         for message in &self.queue[shown.clone()] {
             let is_selected = self.selected.as_ref() == Some(&message.submission);
@@ -872,6 +884,13 @@ impl Face {
         // Only somebody who looks for it notices this.
         let face = self.look.face(seconds % 5 == 4);
         format!("{face} {}{}", fit(phase, self.room().saturating_sub(4), self.look), self.look.dim(&about))
+    }
+
+    /// Who helps with that and what they are doing, on a line of its own.
+    fn helping(&self, now: Instant) -> Option<String> {
+        let (helper, since) = self.run.as_ref()?.helper.as_ref()?;
+        let line = format!("{helper} · {}", duration(now.saturating_duration_since(*since).as_secs()));
+        Some(format!("  {}", self.look.dim(&fit(&self.look.own(&line), self.room().saturating_sub(4), self.look))))
     }
 
     /// The quiet lines at the bottom.

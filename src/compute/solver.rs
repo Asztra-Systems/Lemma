@@ -59,6 +59,11 @@ impl Wanted {
         if is_readable { Ok(wanted) } else { Err(UNREADABLE) }
     }
 
+    /// The kept file with the formula, if it is not written out here.
+    pub fn file(&self) -> Option<&str> {
+        Some(&*self.formula).filter(|formula| !formula.is_empty())
+    }
+
     /// How much it may leave for good: a proof, and the formula as Lemma writes it. How long that will be is not known before
     /// somebody has read the file.
     pub fn leaves(&self) -> u64 {
@@ -522,6 +527,7 @@ impl Compute {
         )];
         notes.extend(self.unasked());
         Waiting {
+            who: None,
             about,
             language: CADICAL,
             code: format!("{}\n\n{what}", wanted.meaning.trim()),

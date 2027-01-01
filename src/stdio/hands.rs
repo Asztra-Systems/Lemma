@@ -267,6 +267,8 @@ impl Hands {
         let mut until = None;
         let exchange = loop {
             let is_gone = state.is_gone;
+            // If this time ends right after it was looked up, the request is found below, or this wait is over at once.
+            let alone = alone();
             self.keep_back(&state, control);
             let Some(request) = state.request.as_mut().filter(|request| request.has_left()) else {
                 break Exchange::Never;
@@ -288,7 +290,7 @@ impl Hands {
                     until = Some(Instant::now() + if has_effects { GRACE } else { Duration::ZERO });
                     continue;
                 }
-                None => left.unwrap_or(LONG).min(alone().unwrap_or(LONG)),
+                None => left.unwrap_or(LONG).min(alone.unwrap_or(LONG)),
                 Some(until) => until.saturating_duration_since(Instant::now()),
             };
             if wait.is_zero() {
@@ -648,6 +650,25 @@ mod tests {
         assert!(matches!(hands.carry_out(&ask(&call), &control), Done::Never));
         outbox.close();
         assert_eq!(outbox.next(), None);
+    }
+
+    /// Whenever that time ends, also between two looks at the clock.
+    #[test]
+    fn nobody_waits_for_what_can_never_leave() {
+        for moment in 1..40 {
+            let (looks, start) = (AtomicU64::new(0), Instant::now());
+            let clock = Arc::new(move || start + Duration::from_millis(looks.fetch_add(1, Ordering::SeqCst)));
+            let control = Control::with_clock(false, Limits::standard(false), clock);
+            control.leave_alone(true);
+            control.consent(Some(start + Duration::from_millis(moment)));
+            let (hands, _outbox) = hands(Permission::Auto);
+            let (over, is_over) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let call = edit();
+                over.send(matches!(hands.carry_out(&ask(&call), &control), Done::Never)).ok();
+            });
+            assert_eq!(is_over.recv_timeout(Duration::from_secs(20)), Ok(true), "{moment}");
+        }
     }
 
     /// What has become of a change matters, whatever holds for the next one.

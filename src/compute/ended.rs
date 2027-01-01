@@ -306,8 +306,8 @@ impl Compute {
         let words = words(&serde_json::from_value(event.clone()).unwrap_or_default());
         let printed = [stdout, stderr].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
         let output = Value::Object(told).to_string();
+        lock(&self.common).last = Some(Shown { code: code.to_owned(), words, printed });
         let mut state = lock(&self.state);
-        state.last = Some(Shown { code: code.to_owned(), words, printed });
         // An error can be what somebody was looking for, such as a case that refutes a claim, and so can what was printed before
         // the time was over. The same again after a change to the program is nothing new.
         let is_known = end.outcome != "completed" && state.last_end.as_ref() == Some(&last_end);

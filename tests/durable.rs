@@ -208,8 +208,8 @@ fn whoever_dies_during_an_update_loses_nothing() {
         drop(world.desk(&[]));
         let folder = world.scratch.path().join("home/demo-host");
         let db = world.database();
-        let steps =
-            "DROP TRIGGER unsearched; ALTER TABLE dispatch DROP COLUMN web; ALTER TABLE dispatch DROP COLUMN looked;
+        let steps = "DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper; DROP TRIGGER unsearched;
+            ALTER TABLE dispatch DROP COLUMN web; ALTER TABLE dispatch DROP COLUMN looked;
             ALTER TABLE conversation DROP COLUMN sealed; PRAGMA user_version = 5; PRAGMA wal_autocheckpoint = 0;
             INSERT INTO conversation (key, id, payer, provider, model, label, title, created, updated, items)
                 VALUES (7, 'c1', 'p', 'demo', 'm', 'M', '∀ε>0 数学', 1, 1, 3000);
@@ -242,10 +242,10 @@ fn whoever_dies_during_an_update_loses_nothing() {
         seen.insert((now, kept.len()));
         // It is one or the other, and never without a whole copy of what it was. Only its last name can be missing.
         let has_copy = kept.len() == 1 || folder.join("conversations.ready").exists();
-        assert!(now == 5 && kept.is_empty() || now == 6 && has_copy, "{now} {kept:?}");
+        assert!(now == 5 && kept.is_empty() || now == 7 && has_copy, "{now} {kept:?}");
         assert_eq!(sums(&db), before);
         assert!(child(&world.scratch, "update").status().unwrap().success());
-        assert_eq!((version(&db), sums(&db)), (6, before.clone()));
+        assert_eq!((version(&db), sums(&db)), (7, before.clone()));
         let has_rest = ["part", "ready"].iter().any(|end| folder.join(format!("conversations.{end}")).exists());
         assert!(copies().len() == 1 && !has_rest);
         for copy in copies() {

@@ -93,14 +93,19 @@ Otherwise Lemma keeps it and asks you.
 | `/python` | Show the last program of the model and what it printed |
 | `/lean`, `/lean on`, `/lean off` | See what there is of [Lean](#proofs-in-lean), and choose whether the model can have proofs checked with it |
 | `/research TEXT`, `/back` | Ask something in a new conversation that knows nothing of this one, and return |
-| `/limits` | See or change what Persist may use for one question |
+| `/delegation off`, `ask`, `auto` | Choose whether the model may have [a helper](#helpers) |
+| `/agents` | Show who helps now or has helped, and what came of it. `/agents stop` stops whoever works |
+| `/verify` | Have a helper look for errors in the last answer, this once |
+| `/limits` | See or change what Persist, or a question with helpers, may use |
 | `/status`, `/usage` | Show what is going on and what is left, or what this conversation has used |
 | `/model`, `/effort` | Choose the model and how much it thinks |
 | `/login` or `/account`, `/logout` | See or change who pays, sign out or delete the key |
 | `/help`, `/quit` | List the commands, leave |
 
 With Persist, a question gets up to 15 minutes and 24 requests, and with an API key up to $2.00. `/limits 30m 40 $5`
-changes that for your next questions. Then Persist turns itself off, and what you ask next gets one answer again.
+changes that for your next questions. With the last of these requests, the model is told to answer with what it has by
+then, and `/resume 10` lets it go on all the same. Persist turns itself off after the question, and what you ask next
+gets one answer again.
 
 The model can keep notes while it works. If three replies in a row only keep notes or call tools without getting any
 further, it has to go on without tools. If two such replies do not help either, the question ends there.
@@ -489,6 +494,48 @@ comparison, and 5 minutes for each checker and each text that the checkers get. 
 so that anybody who has Lean can check it without Lemma. There are no projects with several files, no other packages and
 no editor. The cache of Mathlib sees which modules you get, and your address on the internet.
 
+### Helpers
+
+The model can have somebody help it while it works on your question. That is **off** until you turn it on with
+`/delegation`. With `ask` you decide about each helper before it begins, with `auto` the model does. It has nothing to
+do with Persist: each of the two works with and without the other.
+
+A helper is the same model with the same payer, in a fresh conversation. There are three kinds:
+
+| | What it gets | What it is for |
+| --- | --- | --- |
+| Explorer | A task in the model's own words, and the kept files that the model names | A search for counterexamples, another approach, a computation |
+| Independent solver | Your question alone, word for word, with what you have added to it. Nothing that the model has thought, written, looked up or computed, and no files but those that you have brought | A second solution that owes nothing to the first |
+| Reviewer | Your question, and what you had asked before if it needs that, the answer exactly as it stands, and what checks have found about what it cites | Looking for errors |
+
+The model has to write its own answer down before it reads what a solver has found, so both are fixed before either
+knows the other. A reviewer looks at an answer once, and once more after the model has changed it. After that the model
+finishes and says what is still open. Lemma says so as well below the answer, as long as an objection is not settled.
+
+**Two that agree prove nothing.** They are the same model and can make the same mistake. A reviewer that finds nothing
+wrong can have missed it, and one that objects can be mistaken. So none of that ever counts as a check, and `/evidence`
+keeps the kinds apart: what a checker has accepted, what a model has looked at, what is disputed, and what nobody has
+come to a result about. If a helper has had something checked, it stands there as asked for by that helper, and the model
+has to have it checked itself before its answer can cite it.
+
+One helper works at a time, and a helper has no helpers. All of them share what your question may use. With helpers
+on, every question has the limits of `/limits`, with or without Persist: up to 15 minutes, 24 requests and, with an
+API key, $2.00, unless you have changed them. A limit in dollars keeps the [web](#the-web) off. The last request is
+kept for the model that answers you, and so is a third of the time that was left when a helper began. A helper may do
+what you allow the model to do and no more. With `ask` for programs, you see its programs as well. If you take
+something back, that counts at once.
+
+You can go on writing meanwhile. `/stop` and `/pause` are for everybody who works on the question. If you add
+something to it, a helper that works on the question as it was begins nothing more, and what it has found is marked as
+being about that. When the answer is there, whoever still works is stopped, and nothing begins again by itself, also
+not after a crash. `/agents` shows each helper with its task, what it is doing, its requests and its objections, and
+`/agents solver-1` shows its whole report once the answer is there. None of these commands sends anything.
+
+`/verify` has a reviewer look at the last answer without turning anything on. It is a new question with the usual
+limits, and Lemma asks you first.
+
+Helpers cost what they use. For most questions one model is enough.
+
 ### Native Persist
 
 OpenAI has an experimental mode of its own for GPT-6.3 Astra, in which the model works on one question for up to 24
@@ -591,6 +638,15 @@ asks nothing. If they turn out to be changed, the model is told that nothing can
 
 ```powershell
 lemma run --compute "How many domino tilings does a 4 by 8 board have?"
+```
+
+`--delegation` lets the model have [helpers](#helpers) for this one question. The question then has the limits of
+`/limits` unless you set others. Nothing of it is kept, and your own choice stays as it is. The answer comes in one
+piece at the end, and what the model has written before that goes to standard error. If a limit ends the question before
+there is an answer, everything goes to standard output:
+
+```powershell
+lemma run --delegation --max-requests 6 "Is every group of order 45 abelian?"
 ```
 
 `--auth api-key` means your OpenAI key unless you also name Anthropic. If what you say fits both your plan and your key,

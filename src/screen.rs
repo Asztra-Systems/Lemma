@@ -327,6 +327,9 @@ pub fn ended(
 pub fn work(outcome: &Outcome) -> String {
     let work = [(outcome.requests, "request"), (outcome.checks, "check"), (outcome.attempts, "attempt")];
     let mut parts = work.map(|(number, what)| count(number.into(), what)).to_vec();
+    if outcome.helped > 0 {
+        parts[0] += &format!(" ({} by helpers)", outcome.helped);
+    }
     parts.extend(outcome.cost.filter(|cost| *cost > 0).map(|cost| dollars(cost, true)));
     parts.join(", ")
 }
@@ -1137,6 +1140,7 @@ mod tests {
             unaddressed: 0,
             is_overrun: false,
             is_unresolved: false,
+            helped: 0,
             cost: None,
             requests: 1,
             checks: 0,

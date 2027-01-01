@@ -1,5 +1,7 @@
 //! Saved conversations: what a run leaves behind, and what another process can make of that.
 
+#[path = "store/helpers.rs"]
+mod helpers;
 mod support;
 
 use std::collections::VecDeque;
@@ -457,6 +459,7 @@ fn a_no_outlasts_what_was_known_before_it() {
             settled: None,
             sends: None,
             ends: None,
+            told: &[],
         };
         store.keep(&owned, &change, &[]).unwrap();
         assert_eq!(store.is_sealed(&saved).unwrap(), is_sealed);
@@ -480,6 +483,7 @@ fn an_end_never_moves_away() {
             settled: None,
             sends: None,
             ends: None,
+            told: &[],
         };
         store.keep(&owned, &change, &[]).unwrap();
         assert_eq!(store_run(&world, &run).deadline, owned.deadline.map(|deadline| deadline + kept));
@@ -756,6 +760,7 @@ fn a_limit_that_comes_after_a_request_without_a_price_cannot_be_kept() {
         settled: None,
         sends: Some(sends),
         ends: None,
+        told: &[],
     };
     assert_eq!(store.keep(&again.owned, &change, &[]), Err("cost_uncounted"));
     let outcome = world.work(store, again.owned, again.conversation, again.work, true, again.amendments, i64::MAX);
@@ -798,6 +803,7 @@ fn a_run_that_is_stopped_is_never_kept_as_paused() {
             settled: None,
             sends: None,
             ends: Some(ends),
+            told: &[],
         };
         store.keep(&owned, &change, &[]).map(drop)
     };
@@ -846,6 +852,7 @@ fn a_request_is_settled_once() {
             settled,
             sends,
             ends: None,
+            told: &[],
         };
         store.keep(&owned, &change, &[])
     };
@@ -1081,6 +1088,7 @@ fn only_one_of_two_gets_the_last_of_the_money() {
                         settled: None,
                         sends: Some(engine::Dispatch { number, worst: Some(100), ..sends }),
                         ends: None,
+                        told: &[],
                     };
                     store.keep(&owned, &change, &[])
                 })
@@ -1193,7 +1201,7 @@ fn an_earlier_version_of_the_file_is_brought_up_to_date() {
         world.ask(Some(&saved), "after", false);
         assert!(world.script.seen[0].iter().any(|item| item.contains("before")));
         let version: i64 = world.look().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         // Nobody knows what is in there, so nothing that searches gets to see it.
         let sealed: bool = world.look().query_row("SELECT sealed FROM conversation", [], |row| row.get(0)).unwrap();
         assert!(sealed);
@@ -1232,7 +1240,8 @@ fn everything(db: &Connection) -> Vec<String> {
 /// Takes back what the steps from 4 on have added. What is left is exactly what version 3 had written.
 fn go_back_to_version_3(db: &Connection) {
     db.execute_batch(
-        "ALTER TABLE conversation DROP COLUMN window; ALTER TABLE conversation DROP COLUMN tokens;
+        "DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper;
+        ALTER TABLE conversation DROP COLUMN window; ALTER TABLE conversation DROP COLUMN tokens;
         ALTER TABLE conversation DROP COLUMN counted; ALTER TABLE conversation DROP COLUMN notes;
         ALTER TABLE conversation DROP COLUMN open; ALTER TABLE dispatch DROP COLUMN prices;
         ALTER TABLE conversation DROP COLUMN traits; DROP TABLE failure;
@@ -1270,7 +1279,7 @@ fn what_version_3_has_saved_goes_on_unchanged() {
 
     // One that was at work before goes on with the same statements as ever. What it was paid for must not get lost.
     let mut store = world.open();
-    assert_eq!((number(version), number(added), everything(&old)), (6, 1, before));
+    assert_eq!((number(version), number(added), everything(&old)), (7, 1, before));
     let key: i64 = old.query_row("SELECT key FROM conversation", [], |row| row.get(0)).unwrap();
     old.execute_batch("BEGIN").unwrap();
     old.execute("INSERT INTO item VALUES (?1, ?2, ?3, ?4, ?5)", params![key, 999, "result", "c9", "late"]).unwrap();
@@ -1294,6 +1303,75 @@ fn what_version_3_has_saved_goes_on_unchanged() {
     let efforts: String = old.query_row(sql, [], |row| row.get(0)).unwrap();
     assert_eq!(efforts, "-,-,high");
     assert_eq!(world.open().find(&saved.id).unwrap().effort.as_deref(), Some("high"));
+}
+
+/// Nobody could help with anything there, and nobody does now.
+#[test]
+fn what_version_6_has_saved_goes_on_and_can_have_help() {
+    let unsent = Failure { fate: Fate::Unsent, ..Failure::new(Reason::Paused, "unreachable") };
+    let lost = Failure::new(Reason::Interrupted, "connection_lost");
+    let replies = vec![say("Hello."), Err(lost), ask_for("c1", "good"), Err(unsent), settle("Done, see ev-good.")];
+    let mut world = World::new(replies);
+    let (saved, _, _) = world.ask(None, "hello", false);
+    world.ask(Some(&saved), "lost", false);
+    let (_, open, _) = world.ask(Some(&saved), "check it", true);
+    let (all, own) = (world.spent(&saved, None), world.spent(&saved, Some(&open)));
+    let old = world.look();
+    old.execute_batch(
+        "DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper; UPDATE conversation SET sealed = 1;
+        PRAGMA user_version = 6",
+    )
+    .unwrap();
+    // That is what version 6 has made of a new file.
+    let shape = |db: &Connection| {
+        let mut list = db.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").unwrap();
+        let rows = list.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        rows.collect::<Result<Vec<(String, Option<String>)>, _>>().unwrap()
+    };
+    let new = Connection::open_in_memory().unwrap();
+    for step in [
+        include_str!("../src/store/1.sql"),
+        include_str!("../src/store/2.sql"),
+        include_str!("../src/store/3.sql"),
+        include_str!("../src/store/4.sql"),
+        include_str!("../src/store/5.sql"),
+        include_str!("../src/store/6.sql"),
+    ] {
+        new.execute_batch(step).unwrap();
+    }
+    assert_eq!(shape(&old), shape(&new));
+    let before = everything(&old);
+
+    let mut store = world.open();
+    let kept = store.kept().unwrap().to_owned();
+    assert!(kept.ends_with("conversations.v6.db"), "{kept:?}");
+    for (db, now) in [(&old, 7), (&Connection::open(kept).unwrap(), 6)] {
+        assert_eq!((version(db), everything(db)), (now, before.clone()));
+        let sound = "SELECT (SELECT integrity_check FROM pragma_integrity_check) = 'ok' AND NOT EXISTS \
+            (SELECT 1 FROM pragma_foreign_key_check) AND (SELECT min(sealed) FROM conversation) = 1";
+        assert!(db.query_row(sound, [], |row| row.get::<_, bool>(0)).unwrap());
+    }
+    assert_eq!((store.spent(&saved, None).unwrap(), store.spent(&saved, Some(&open)).unwrap()), (all, own));
+    assert!(store.helped(&saved).unwrap().is_empty() && store.helpers(open.key).unwrap().is_empty());
+    let run = store.run(&open.id).unwrap();
+    let again = store.extend(&run, &saved, Some(world.checker.tool()), None, None, &More::default()).unwrap();
+    let hire = store::helpers::Hire {
+        role: store::helpers::Role::Explorer,
+        task: "Look.",
+        prompt: "Look.",
+        grants: "{}",
+        revision: 0,
+        candidate: None,
+        after: None,
+    };
+    let mut history = Conversation::default();
+    let work = Work::begin(&mut history, "Look.".into(), None, false);
+    let (helper, _) = store.employ(&again.owned, &hire, &history, &work).unwrap();
+    assert!(store.is_sealed(&helper.conversation).unwrap(), "what was private is not any more");
+    let outcome = world.work(store, again.owned, again.conversation, again.work, true, Vec::new(), i64::MAX);
+    // The check has run, and it does not run again.
+    assert_eq!((outcome.requests, outcome.checks), (3, 1));
+    assert_eq!(world.open().helpers(open.key).unwrap()[0].run.reason.as_deref(), Some("stopped"));
 }
 
 /// A home with a file as version 3 has left it, and what is in there. Another process still has it open, so a part of it is
@@ -1337,7 +1415,7 @@ fn whoever_brings_a_file_up_to_date_keeps_it_as_it_was() {
     assert_eq!(fs::read_to_string(folder.join("conversations.v3.db")).unwrap(), "mine");
     let copy = Connection::open(&kept).unwrap();
     assert_eq!((version(&copy), everything(&copy)), (3, before.clone()));
-    assert_eq!((version(&old), everything(&old)), (6, before.clone()));
+    assert_eq!((version(&old), everything(&old)), (7, before.clone()));
     let check: String = copy.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
     assert_eq!(check, "ok");
     drop((copy, store));
@@ -1384,7 +1462,7 @@ fn without_a_copy_nothing_is_brought_up_to_date() {
     old.execute_batch("ROLLBACK").unwrap();
     assert_eq!((version(&old), copies(&world)), (3, Vec::new()));
     world.open();
-    assert_eq!((version(&old), everything(&old), copies(&world)), (6, before, vec!["conversations.v3.db".into()]));
+    assert_eq!((version(&old), everything(&old), copies(&world)), (7, before, vec!["conversations.v3.db".into()]));
 }
 
 #[test]
@@ -1401,7 +1479,7 @@ fn a_copy_gets_its_name_only_once_the_file_is_up_to_date() {
     assert_eq!(world.open().kept(), None);
     // What nobody has finished is no copy, and it never keeps anybody from their conversations.
     fs::write(&part, "half").unwrap();
-    assert_eq!((world.open().kept(), copies(&world).len(), version(&old), part.exists()), (None, 1, 6, false));
+    assert_eq!((world.open().kept(), copies(&world).len(), version(&old), part.exists()), (None, 1, 7, false));
     fs::create_dir(&part).unwrap();
     assert_eq!(world.open().kept(), None);
     fs::remove_dir(&part).unwrap();
@@ -1421,7 +1499,7 @@ fn a_copy_gets_its_name_only_once_the_file_is_up_to_date() {
 
     // A later version has been here, and its copy waits. This is none of our business.
     fs::rename(&kept, &ready).unwrap();
-    old.execute_batch("PRAGMA user_version = 7").unwrap();
+    old.execute_batch("PRAGMA user_version = 8").unwrap();
     assert_eq!((world.try_open().err(), ready.exists(), kept.exists()), (Some("history_newer"), true, false));
 
     // Next to a file that is still as it was, a copy says nothing new.
@@ -1456,7 +1534,7 @@ fn whoever_waits_for_a_later_version_leaves_its_copy_alone() {
         let waits = scope.spawn(|| world.try_open().map(|store| store.kept().map(PathBuf::from)));
         std::thread::sleep(Duration::from_millis(300));
         assert!(!waits.is_finished());
-        old.execute_batch("PRAGMA user_version = 7").unwrap();
+        old.execute_batch("PRAGMA user_version = 8").unwrap();
         drop(busy);
         waits.join().unwrap()
     });
@@ -1477,7 +1555,7 @@ fn many_that_find_the_same_old_file_keep_one_copy() {
             all.into_iter().map(|one| u32::from(one.join().unwrap())).sum::<u32>()
         });
         assert_eq!((kept, copies(&world).len()), (1, 1));
-        assert_eq!((version(&old), everything(&old)), (6, before));
+        assert_eq!((version(&old), everything(&old)), (7, before));
     }
     // A new file has nothing that anybody could want back.
     let world = World::new(Vec::new());

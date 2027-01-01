@@ -174,6 +174,8 @@ struct Pending {
     is_over: bool,
     /// Whatever could not be saved has gone back to whoever wanted it.
     is_settled: bool,
+    /// Runs of helpers whose result is in what is kept next.
+    told: Vec<i64>,
 }
 
 #[derive(Default)]
@@ -238,6 +240,10 @@ impl Pending {
 }
 
 impl Recorder {
+    pub fn owned(&self) -> Owned {
+        self.owned
+    }
+
     /// Keeps what this owner does. The clock says how much time passes, and the store knows when that began.
     pub fn new(store: Arc<Mutex<Store>>, owned: Owned, held: &Arc<Held>, clock: Clock, bell: Arc<Bell>) -> Self {
         let (begun, pending, changed) = (clock(), Mutex::default(), Condvar::new());
@@ -495,6 +501,11 @@ impl Recorder {
         self.flush()
     }
 
+    /// Says that what is kept next has the result of this helper in it. Then nobody tells it a second time.
+    pub fn told(&self, helper: i64) {
+        lock(&self.pending).told.push(helper);
+    }
+
     /// Whether this command has been carried out and only has to be kept. This is certain only for whoever has the store.
     pub fn is_pending(&self, command: &str) -> bool {
         lock(&self.pending).news.receipts.iter().any(|receipt| receipt.id == command)
@@ -511,11 +522,14 @@ impl Recorder {
 
     fn write(&self, entry: &Entry<'_>) -> Result<(), Refusal> {
         let mut store = lock(&self.store);
-        let mut news = lock(&self.pending).take();
+        let mut pending = lock(&self.pending);
+        let (mut news, told) = (pending.take(), std::mem::take(&mut pending.told));
+        drop(pending);
         self.changed.notify_all();
         if news.has_more() {
             if let Err(refusal) = self.publish(&mut store, &news) {
                 self.put_back(news);
+                lock(&self.pending).told = told;
                 return Err(refusal);
             }
             news = News::default();
@@ -538,6 +552,7 @@ impl Recorder {
             active: self.owned.active + now - self.owned.since,
             settled: entry.settled,
             sends: entry.sends,
+            told: &told,
             ends: entry.ends.map(|outcome| End {
                 status: if outcome.is_open { Status::Paused } else { Status::Finished },
                 reason: word(outcome.reason),
@@ -549,7 +564,10 @@ impl Recorder {
         let result = store.keep(&self.owned, &change, &news.events);
         if let Err(refusal) = result {
             news.events.truncate(shown);
-            lock(&self.pending).restore(news);
+            let mut pending = lock(&self.pending);
+            pending.restore(news);
+            pending.told = told;
+            drop(pending);
             if entry.sends.is_some() && !lock(&self.pending).news.is_stopping {
                 // Nothing leaves. If this can still be written down, nobody has to wonder about it later. A run that
                 // somebody has stopped does not wait for anything.

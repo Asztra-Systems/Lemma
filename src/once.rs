@@ -2,16 +2,20 @@
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::attempt::AttemptFile;
 use crate::compute::{self, Compute, Kit, Step};
 use crate::connect::{Auth, Connection};
-use crate::engine::{self, Control, Conversation, Event, Job, Limits, Mode, Tools, Work};
+use crate::engine::{self, Clock, Control, Conversation, Event, Job, Limits, Mode, Tools, Work};
+use crate::helper::{self, Connect, Consent, Delegation, Lead, Team};
 use crate::history;
 use crate::os;
+use crate::record::{Message, Recorder};
 use crate::report::Report;
 use crate::screen::{self, Escaper, Place};
+use crate::store::{self, Refusal, Store};
 use crate::turn::Reason;
 use crate::web::{Research, Web};
 
@@ -28,11 +32,35 @@ pub struct Once {
     /// Gets the last work that is no answer. An empty file, or missing if nobody has asked for one.
     pub attempt: Option<AttemptFile>,
     /// Lets the model run programs. Only for whoever says so, because nobody is there to ask.
-    pub compute: Option<Compute>,
+    pub compute: Option<Arc<Compute>>,
+    /// Lets the model have others help it, each with another connection like this one. Only for whoever says so.
+    pub connect: Option<Connect>,
+}
+
+/// What everybody needs who works together on one question. Nothing of it is saved.
+struct Shared {
+    recorder: Arc<Recorder>,
+    team: Team,
 }
 
 pub fn run(mut once: Once, mut connection: Connection) -> i32 {
-    let control = Arc::new(Control::new(once.mode == Mode::Persist, once.limits));
+    let mut conversation = Conversation::default();
+    let mut tools =
+        Kit { own: connection.checker.map(|own| own as _), compute: once.compute.as_deref(), team: None }.tools();
+    tools.extend(helper::TOOLS.iter().filter(|_| once.connect.is_some()));
+    let prompt = std::mem::take(&mut once.prompt);
+    let work = Work::begin_as(&mut conversation, prompt.clone(), tools, once.mode, &*connection.provider);
+    let is_persistent = once.mode == Mode::Persist;
+    let shared = once.connect.take().map(|connect| share(&once, &connection, (&prompt, &conversation, &work), connect));
+    let (control, shared) = match shared.transpose() {
+        Ok(Some((control, shared))) => (control, Some(shared)),
+        Ok(None) => (Arc::new(Control::new(is_persistent, once.limits)), None),
+        Err(code) => {
+            note(&screen::failure(code, None, connection.auth.map(Auth::vendor), Place::Shell));
+            return 1;
+        }
+    };
+    conversation.keep();
     control.set_web(once.web);
     let stopper = control.clone();
     os::on_interrupt(Some(Box::new(move || stopper.stop())));
@@ -40,11 +68,13 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
     if once.report.is_some() {
         connection.provider.measure();
     }
-    let mut answer = Answer { held: (once.mode != Mode::Usual).then(String::new), ..Answer::default() };
+    // Whoever has helpers writes an answer down before they get to see it, and that one is not the last.
+    let is_held = once.mode != Mode::Usual || shared.is_some();
+    let mut answer = Answer { held: is_held.then(String::new), ..Answer::default() };
     let mut attempt =
         once.attempt.map(|file| Attempt { file, said: String::new(), last: String::new(), is_kept: true });
-    let kit = Kit { own: connection.checker.map(|own| own as _), compute: once.compute.as_ref() };
-    let job = Job { provider: &mut *connection.provider, checker: Some(&kit), control: &control, journal: None };
+    let team = shared.as_ref().map(|shared| &shared.team as _);
+    let kit = Kit { own: connection.checker.map(|own| own as _), compute: once.compute.as_deref(), team };
     if let Some(compute) = &once.compute {
         // That a program runs shows once it has ended. A download is something that takes its time, and it is not on this
         // computer. A search can take an hour.
@@ -56,9 +86,7 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
         let tell = move |step: Step| step.words().filter(|_| !is_short(&step)).iter().for_each(|words| note(words));
         compute.on_begin(Some(Arc::new(tell)));
     }
-    let mut conversation = Conversation::default();
-    let work = Work::begin_as(&mut conversation, once.prompt, kit.tools(), once.mode, &*job.provider);
-    let outcome = engine::go_on(&mut conversation, work, job, &mut |event| {
+    let show = &mut |event: Event<'_>| {
         if let Some(report) = &mut once.report {
             report.take(&event);
         }
@@ -69,7 +97,19 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
             answer.broken = true;
             control.stop();
         }
-    });
+    };
+    let provider = &mut *connection.provider;
+    let outcome = match &shared {
+        Some(shared) => shared.recorder.work(&mut conversation, work, (provider, Some(&kit)), &control, show),
+        None => {
+            let job = Job { provider, checker: Some(&kit), control: &control, journal: None };
+            engine::go_on(&mut conversation, work, job, show)
+        }
+    };
+    if let Some(Shared { team, .. }) = &shared {
+        team.end();
+        once.report.iter_mut().for_each(|report| report.help(team.settled()));
+    }
     let is_read = answer.finish(&outcome.answer).is_ok() && !answer.broken;
     if let Some(attempt) = &mut attempt {
         // Once more, because somebody can have been there since. Without anybody who has read the answer, this is all
@@ -93,6 +133,9 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
         notes.push(format!("{}.", screen::work(&outcome)));
     }
     notes.extend(unsettled.map(str::to_owned));
+    // Nothing else keeps these, and the model need not have said a word about them.
+    let objections = shared.iter().flat_map(|shared| shared.team.objections());
+    objections.for_each(|body| note(&format!("Not settled: {}", screen::flat(&body))));
     if let Some(draft) = outcome.draft {
         let place = match &attempt {
             Some(attempt) if attempt.is_kept => "It is in the file for it.",
@@ -117,6 +160,42 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
         Reason::Stopped => 130,
         _ => 1,
     }
+}
+
+/// Lets others help with this question. They need to know what was asked and what everybody has used, so that is written down, but
+/// only in memory.
+fn share(
+    once: &Once,
+    connection: &Connection,
+    (prompt, conversation, work): (&str, &Conversation, &Work),
+    connect: Connect,
+) -> Result<(Arc<Control>, Shared), Refusal> {
+    let persist = once.mode == Mode::Persist;
+    let mut store = Store::in_memory("run", store::wall())?;
+    let (id, held) = store.fresh()?;
+    let party = connection.party.as_ref().ok_or("storage_unavailable")?;
+    let message = Message::new(prompt.to_owned()).map_err(|_| "internal")?;
+    let question = message.question(persist, once.limits);
+    let (_, _, owned) =
+        store.accept(store::Place::New(party, &id), connection.effort, &question, conversation, work)?;
+    let store = Arc::new(Mutex::new(store));
+    let clock: Clock = Arc::new(Instant::now);
+    let recorder = Arc::new(Recorder::new(store.clone(), owned, &held, clock.clone(), Arc::default()));
+    let control = Arc::new(recorder.control(persist, &once.limits, Vec::new()));
+    let lead = Lead {
+        consent: Arc::new(Consent::new(Delegation::Auto)),
+        store,
+        owned,
+        held,
+        recorder: recorder.clone(),
+        control: control.clone(),
+        clock,
+        connect,
+        compute: once.compute.clone(),
+        is_attended: false,
+        tell: Arc::new(|_| {}),
+    };
+    Ok((control, Shared { recorder, team: Team::new(lead)? }))
 }
 
 /// What these items cite, a line for each address. That comes first, because a title can be anything. Nobody but the model

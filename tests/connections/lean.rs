@@ -687,7 +687,8 @@ fn records_say_why_a_check_has_ended() {
         [] => check(SLOW),
         _ => say_so("Nothing."),
     }));
-    let done = asked(&world, &["--compute", "--lean", "--time", "8s"], "slow");
+    // Each process first compares all of Lean with its list. If others do that as well, it takes longer than a few seconds.
+    let done = asked(&world, &["--compute", "--lean", "--time", "40s"], "slow");
     assert_ne!(done.code(), 0);
     let ended = || -> String {
         let newest = "SELECT outcome FROM job ORDER BY key DESC LIMIT 1";

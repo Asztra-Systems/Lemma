@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -14,7 +14,7 @@ use serde_json::json;
 use super::cpp;
 use super::depot::Depot;
 use super::ended::{End, LOST, Printed};
-use super::evidence::Whence;
+use super::evidence::{Archive, Verdict, Whence, Which};
 use super::lab::{Adapter, Kept, Lab, adapter};
 use super::lean;
 use super::libraries::Libraries;
@@ -24,12 +24,14 @@ pub use super::sandbox::Install;
 use super::sandbox::{self, Place};
 use super::solver;
 use super::sources::Sources;
+use super::wanted::is_id;
 use super::{
-    About, CHECK_LEAN, CPP, Halt, Output, PYTHON, SOLVE, Shown, Step, UNASKED, VERIFY, Waiting, is_own, size,
-    unavailable, undecided,
+    About, Accepted, CHECK_LEAN, CPP, Halt, KeptFile, Output, PYTHON, SOLVE, Shown, Step, UNASKED, VERIFY, Waiting,
+    is_own, size, unavailable, undecided,
 };
 use crate::cancel::lock;
 use crate::engine::{Ask, Call, Checked, Control, Done, Permit, Reply, Tool, Tools};
+use crate::turn::cites;
 use crate::workspace::Permission;
 
 /// What one program may use besides its time and its memory. Windows keeps the first one, the others are watched, see
@@ -52,6 +54,8 @@ const REJECTED: &str = "Not run. The user has seen this and has said no.";
 pub(super) const WITHDRAWN: &str = "The user has taken back the permission.";
 const NO_CHECK: &str = "Not run. This takes a `checker` and the IDs of two kept files, `problem` and `witness`.";
 const NO_SOLVER: &str = "Not run. This Lemma has no solver for formulas.";
+const NOT_GIVEN: &str = "Not run. One of these files is none of yours, and nobody has given it to you. Use what your own programs \
+    have kept, or say in your answer what is missing.";
 
 /// What a model asks for, once it is read.
 enum Wish {
@@ -101,6 +105,18 @@ impl Wish {
         outputs.iter().map(Output::bytes).fold(0, u64::saturating_add)
     }
 
+    /// The kept files that it reads.
+    fn files(&self) -> Vec<&str> {
+        let ids = match self {
+            Self::Python(wanted) => &wanted.inputs,
+            Self::Cpp(wanted) => &wanted.inputs,
+            Self::Solve(wanted) => return wanted.file().into_iter().collect(),
+            Self::Lean(_) => return Vec::new(),
+            Self::Check(_, ids) => return ids.iter().map(String::as_str).collect(),
+        };
+        ids.iter().map(String::as_str).collect()
+    }
+
     /// Nothing has to come from somewhere else or be compiled before it begins.
     fn is_ready(&self) -> bool {
         match self {
@@ -140,44 +156,91 @@ struct Running {
     is_agreed: bool,
 }
 
-pub(super) struct State {
+/// What counts for everybody who works in this window.
+pub(super) struct Common {
     permission: Permission,
     /// Somebody wants the model to have Lean.
     pub(super) lean: bool,
-    waiting: Option<Waiting>,
-    /// Counts once, for exactly this.
-    decision: Option<(About, bool)>,
-    running: Option<Running>,
     /// Why nothing can run here. Nobody tries that again before Lemma starts anew.
     trouble: Option<&'static str>,
-    /// Somebody has taken the permission back while a program was running.
-    is_withdrawn: bool,
     /// How much programs have left for good since somebody was last asked about that, in bytes.
     unasked: u64,
+    pub(super) last: Option<Shown>,
+    /// What somebody has to decide about, at most one thing for each run.
+    waiting: Vec<Waiting>,
+    /// Each counts once, for exactly this.
+    decisions: Vec<(About, bool)>,
+    /// Everybody else who has a [`Compute`] of their own here.
+    desks: Vec<Weak<Mutex<State>>>,
+}
+
+/// One thing runs at a time, whoever wants it.
+#[derive(Default)]
+struct Turn {
+    is_taken: Mutex<bool>,
+    is_free: Condvar,
+}
+
+pub(super) struct Taken<'a>(&'a Turn);
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.is_taken) = false;
+        self.0.is_free.notify_all();
+    }
+}
+
+impl Turn {
+    /// Waits for as long as somebody still wants this.
+    fn take(&self, is_wanted: impl Fn() -> bool) -> Option<Taken<'_>> {
+        const LOOK: Duration = Duration::from_millis(20);
+        let mut is_taken = lock(&self.is_taken);
+        while *is_taken {
+            if !is_wanted() {
+                return None;
+            }
+            is_taken = self.is_free.wait_timeout(is_taken, LOOK).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        *is_taken = true;
+        Some(Taken(self))
+    }
+}
+
+/// What is so for one run and for nobody else.
+#[derive(Default)]
+pub(super) struct State {
+    running: Option<Running>,
+    /// Somebody has taken the permission back while a program was running.
+    is_withdrawn: bool,
     /// What a question is called that is saved nowhere, for the records of what it has done.
     once: Option<String>,
     /// The question whose first program this Lemma has seen, and whether one of them has begun.
     pub(super) seen: Option<(String, bool)>,
     begins: Option<Begins>,
-    pub(super) last: Option<Shown>,
     /// What the last program that has not completed came to: how it ended, the error and what it printed.
     pub(super) last_end: Option<String>,
 }
 
 pub struct Compute {
     pub(super) install: Arc<Install>,
-    pub(super) shelf: Shelf,
-    pub(super) depot: Depot,
-    pub(super) libraries: Libraries,
-    pub(super) sources: Sources,
-    pub(super) lab: Lab,
+    pub(super) shelf: Arc<Shelf>,
+    pub(super) depot: Arc<Depot>,
+    pub(super) libraries: Arc<Libraries>,
+    pub(super) sources: Arc<Sources>,
+    pub(super) lab: Arc<Lab>,
     /// Everything that programs work with is below this.
     root: PathBuf,
     /// Somebody is there who can decide.
     is_attended: bool,
-    pub(super) state: Mutex<State>,
+    pub(super) common: Arc<Mutex<Common>>,
+    turn: Arc<Turn>,
+    pub(super) state: Arc<Mutex<State>>,
     /// Where the programs of the current question work.
     place: Mutex<Option<Place>>,
+    /// The kept files that somebody who helps may use besides those of its own runs. Missing for whoever leads.
+    granted: Option<Vec<String>>,
+    /// What people call somebody who helps.
+    who: Option<&'static str>,
 }
 
 /// One call that is being carried out.
@@ -224,26 +287,64 @@ impl Work<'_> {
 impl Compute {
     /// Starts and reads nothing yet.
     pub fn new(install: Arc<Install>, home: &Path, permission: Permission) -> Self {
-        let state = State {
+        let common = Common {
             permission,
             lean: false,
-            waiting: None,
-            decision: None,
-            running: None,
             trouble: None,
-            is_withdrawn: false,
             unasked: 0,
-            once: None,
-            seen: None,
-            begins: None,
             last: None,
-            last_end: None,
+            waiting: Vec::new(),
+            decisions: Vec::new(),
+            desks: Vec::new(),
         };
-        let (shelf, depot) = (Shelf::new(install.clone(), home), Depot::new(install.clone(), home));
-        let (lab, libraries) = (Lab::new(install.clone(), home), Libraries::new(install.clone(), home));
-        let sources = Sources::new(install.clone(), home);
-        let (root, state) = (home.join("compute"), Mutex::new(state));
-        Self { install, shelf, depot, libraries, sources, lab, root, is_attended: true, state, place: Mutex::default() }
+        Self {
+            shelf: Arc::new(Shelf::new(install.clone(), home)),
+            depot: Arc::new(Depot::new(install.clone(), home)),
+            libraries: Arc::new(Libraries::new(install.clone(), home)),
+            sources: Arc::new(Sources::new(install.clone(), home)),
+            lab: Arc::new(Lab::new(install.clone(), home)),
+            install,
+            root: home.join("compute"),
+            is_attended: true,
+            common: Arc::new(Mutex::new(common)),
+            turn: Arc::default(),
+            state: Arc::default(),
+            place: Mutex::default(),
+            granted: None,
+            who: None,
+        }
+    }
+
+    /// For somebody who helps whoever has this one. What is allowed here is allowed there at any moment and nothing more, and one
+    /// thing runs at a time for both. It works in a folder of its own, and of what was kept it finds only these files.
+    pub fn beside(&self, who: &'static str, granted: Vec<String>) -> Arc<Self> {
+        let state = Arc::<Mutex<State>>::default();
+        let desks = &mut lock(&self.common).desks;
+        desks.retain(|desk| desk.strong_count() > 0);
+        desks.push(Arc::downgrade(&state));
+        Arc::new(Self {
+            install: self.install.clone(),
+            shelf: self.shelf.clone(),
+            depot: self.depot.clone(),
+            libraries: self.libraries.clone(),
+            sources: self.sources.clone(),
+            lab: self.lab.clone(),
+            root: self.root.clone(),
+            is_attended: self.is_attended,
+            common: self.common.clone(),
+            turn: self.turn.clone(),
+            state,
+            place: Mutex::default(),
+            granted: Some(granted),
+            who: Some(who),
+        })
+    }
+
+    /// The state of everybody here, with this one first.
+    fn desks(&self) -> Vec<Arc<Mutex<State>>> {
+        let others = lock(&self.common).desks.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
+        let others = others.into_iter().filter(|other| !Arc::ptr_eq(other, &self.state));
+        [self.state.clone()].into_iter().chain(others).collect()
     }
 
     /// For a Lemma that cannot ask anybody.
@@ -252,42 +353,49 @@ impl Compute {
     }
 
     pub fn permission(&self) -> Permission {
-        lock(&self.state).permission
+        lock(&self.common).permission
     }
 
     /// From here on this is allowed. Whatever somebody has decided before does not count any more. This also ends what is running,
     /// unless it could begin just like that now or somebody has agreed to it.
     pub fn allow(&self, permission: Permission) {
-        let mut state = lock(&self.state);
-        state.permission = permission;
-        (state.waiting, state.decision) = (None, None);
+        // Whoever begins something looks at this with their own state locked. So they see this, or are seen below.
+        {
+            let mut common = lock(&self.common);
+            common.permission = permission;
+            (common.waiting, common.decisions) = (Vec::new(), Vec::new());
+        }
         let is_over = |running: &&Running| match permission {
             Permission::Auto => false,
             Permission::Ask => running.is_program && !running.is_agreed,
             Permission::ReadOnly => true,
         };
-        if let Some(running) = state.running.as_ref().filter(is_over) {
-            running.halt.cancel.trip();
-            state.is_withdrawn = true;
+        for desk in self.desks() {
+            let mut state = lock(&desk);
+            if let Some(running) = state.running.as_ref().filter(is_over) {
+                running.halt.cancel.trip();
+                state.is_withdrawn = true;
+            }
         }
     }
 
     /// Whatever somebody has decided or was asked before does not count any more.
     pub fn forget(&self) {
-        let mut state = lock(&self.state);
-        (state.waiting, state.decision) = (None, None);
+        let mut common = lock(&self.common);
+        (common.waiting, common.decisions) = (Vec::new(), Vec::new());
     }
 
     /// What is running may go on until then at most.
     pub fn shorten(&self, deadline: Option<Instant>) {
-        if let (Some(running), Some(deadline)) = (&lock(&self.state).running, deadline) {
-            running.halt.stop_at(deadline);
+        let Some(deadline) = deadline else { return };
+        for desk in self.desks() {
+            lock(&desk).running.iter().for_each(|running| running.halt.stop_at(deadline));
         }
     }
 
     /// Why nothing can run here, whatever is allowed.
     pub fn trouble(&self) -> Option<&'static str> {
-        let trouble = lock(&self.state).trouble;
+        let trouble = lock(&self.common).trouble;
         trouble.or_else(|| self.install.missing())
     }
 
@@ -296,10 +404,16 @@ impl Compute {
         self.install.sat.as_ref().is_some_and(|sat| sat.are_there())
     }
 
+    /// Somebody else can have something running here. Only one thing runs at a time, whoever wants it.
+    pub(super) fn after_others(&self, halt: &Halt) -> Option<Taken<'_>> {
+        self.turn.take(|| !halt.is_over())
+    }
+
     /// Lets whoever changes what is allowed end this as well. Returns whether it may begin.
     pub(super) fn begins_alone(&self, halt: &Halt, is_program: bool) -> bool {
         let mut state = lock(&self.state);
-        let may = match state.permission {
+        // Whoever changes this looks at what is running after that, so one of the two sees the other.
+        let may = match self.permission() {
             Permission::Auto => true,
             Permission::Ask => !is_program,
             Permission::ReadOnly => false,
@@ -318,7 +432,7 @@ impl Compute {
     /// Nothing else runs if this is a reason for that.
     pub(super) fn heed(&self, code: &'static str) {
         if lasts(code) {
-            lock(&self.state).trouble = Some(code);
+            lock(&self.common).trouble = Some(code);
         }
     }
 
@@ -329,25 +443,31 @@ impl Compute {
         }
     }
 
-    /// The program that somebody has to decide about. It is handed out once.
+    /// A program that somebody has to decide about. It is handed out once.
     pub fn take_waiting(&self) -> Option<Waiting> {
-        lock(&self.state).waiting.take()
+        let waiting = &mut lock(&self.common).waiting;
+        (!waiting.is_empty()).then(|| waiting.remove(0))
     }
 
     /// Lets this very program run once, or not at all.
     pub fn decide(&self, waiting: Waiting, yes: bool) {
-        lock(&self.state).decision = Some((waiting.about, yes));
+        let decisions = &mut lock(&self.common).decisions;
+        decisions.retain(|(about, _)| about.run != waiting.about.run);
+        decisions.push((waiting.about, yes));
     }
 
     /// Somebody pauses or changes the question. A program goes on to its end, but nobody has to wait for what one would only
     /// need. Returns whether one has begun, or nothing if there is none.
     pub fn make_way(&self) -> Option<bool> {
-        let state = lock(&self.state);
-        let running = state.running.as_ref()?;
-        if !running.has_begun {
-            running.halt.cancel.trip();
-        }
-        Some(running.has_begun)
+        let one = |desk: Arc<Mutex<State>>| {
+            let state = lock(&desk);
+            let running = state.running.as_ref()?;
+            if !running.has_begun {
+                running.halt.cancel.trip();
+            }
+            Some(running.has_begun)
+        };
+        self.desks().into_iter().filter_map(one).reduce(|has_begun, other| has_begun || other)
     }
 
     /// From here on it goes on to its end, whoever pauses the question.
@@ -372,7 +492,7 @@ impl Compute {
     }
 
     pub fn last(&self) -> Option<Shown> {
-        lock(&self.state).last.clone()
+        lock(&self.common).last.clone()
     }
 
     /// Where in the saved conversations this belongs. A question that is saved nowhere still gets a name, so that somebody can
@@ -396,7 +516,7 @@ impl Compute {
             return;
         }
         let bytes: u64 = kept.iter().map(|one| one.bytes).sum();
-        let unasked = &mut lock(&self.state).unasked;
+        let unasked = &mut lock(&self.common).unasked;
         *unasked = unasked.saturating_add(bytes);
     }
 
@@ -418,7 +538,7 @@ impl Compute {
 
     /// What was left for good that nobody was asked about.
     pub(super) fn unasked(&self) -> Option<String> {
-        let unasked = lock(&self.state).unasked;
+        let unasked = lock(&self.common).unasked;
         (unasked > 0).then(|| {
             format!(
                 "Programs have left {} without a question before this. Lemma asks before that can become more than {} MB.",
@@ -432,6 +552,11 @@ impl Compute {
     pub fn clear(&self) {
         *lock(&self.place) = None;
         lock(&self.state).once = None;
+        if self.granted.is_some() {
+            // Nobody has to decide about something that is not wanted any more.
+            lock(&self.common).waiting.retain(|one| one.who != self.who);
+            return;
+        }
         sandbox::sweep_all(&self.root);
         self.lab.sweep();
     }
@@ -448,6 +573,36 @@ impl Compute {
         held.as_mut().map(work)
     }
 
+    pub fn kept_file(&self, id: &str) -> Option<KeptFile> {
+        let found = is_id(id).then(|| self.lab.with(|archive| archive.find(id)).ok())???;
+        let is_there = found.gone.is_none();
+        is_there.then(|| KeptFile { name: found.name, bytes: found.bytes, is_brought: found.job.is_none() })
+    }
+
+    /// The accepted checks of a conversation that somebody cites.
+    pub fn checks_cited(&self, conversation: &str, text: &str) -> Vec<Accepted> {
+        self.accepted(conversation, |one| cites(text, &one.id))
+    }
+
+    /// What programs have kept in a conversation, by ID and name, and what Lemma's own checkers have accepted there.
+    pub fn made_in(&self, conversation: &str) -> (Vec<(String, String)>, Vec<Accepted>) {
+        let kept = self.lab.with(|archive| archive.artifacts(Which::Conversation(conversation))).unwrap_or_default();
+        let kept = kept.into_iter().filter(|one| one.gone.is_none()).map(|one| (one.id, one.name)).collect();
+        (kept, self.accepted(conversation, |_| true))
+    }
+
+    fn accepted(&self, conversation: &str, is_wanted: impl Fn(&Verdict) -> bool) -> Vec<Accepted> {
+        let all = self.lab.with(|archive| {
+            let all = archive.verdicts(Which::Conversation(conversation))?;
+            let one = |one: Verdict| {
+                let files = archive.uses(one.job)?.into_iter().map(|(file, _)| file.id).collect();
+                Ok(Accepted { id: one.id, claim: one.claim, assumes: one.assumes.join(" "), files })
+            };
+            all.into_iter().filter(|one| one.verdict == "accepted" && is_wanted(one)).map(one).collect()
+        });
+        all.unwrap_or_default()
+    }
+
     /// The names that nobody but the user may say to somebody else.
     fn unfamiliar(&self, wish: &Wish) -> Vec<String> {
         match wish {
@@ -459,31 +614,53 @@ impl Compute {
         }
     }
 
-    fn permits(&self, state: &State, ask: &Ask<'_>) -> Permit {
-        if state.permission == Permission::ReadOnly {
+    /// Whether these are its own files, or files that it was given. Whoever leads can use all that is kept.
+    fn may_use(&self, ask: &Ask<'_>, files: &[&str]) -> bool {
+        let Some(granted) = &self.granted else { return true };
+        let conversation = ask.origin.as_ref().map(|origin| &*origin.conversation);
+        let is_own = |id: &str| {
+            let maker = |archive: &mut Archive| match archive.find(id)?.and_then(|one| one.job) {
+                Some(job) => archive.job(job).map(|job| job.conversation),
+                None => Ok(None),
+            };
+            conversation.is_some() && self.lab.with(maker).is_ok_and(|maker| maker.as_deref() == conversation)
+        };
+        files.iter().all(|id| granted.iter().any(|one| one == id) || is_own(id))
+    }
+
+    fn permits(&self, ask: &Ask<'_>) -> Permit {
+        let (permission, lean, trouble, unasked, decision) = {
+            let common = lock(&self.common);
+            let decision = common.decisions.iter().find(|(about, _)| *about == About::of(ask)).map(|(_, yes)| *yes);
+            (common.permission, common.lean, common.trouble, common.unasked, decision)
+        };
+        if permission == Permission::ReadOnly {
             return Permit::Refuse(READ_ONLY);
         }
-        if let Some(code) = state.trouble.or_else(|| self.install.missing()) {
+        if let Some(code) = trouble.or_else(|| self.install.missing()) {
             return Permit::Refuse(unavailable(code));
         }
         let wish = match Wish::read(ask.call) {
             Ok(wish) => wish,
             Err(why) => return Permit::Refuse(why),
         };
+        if !self.may_use(ask, &wish.files()) {
+            return Permit::Refuse(NOT_GIVEN);
+        }
         if matches!(wish, Wish::Solve(_)) && !self.has_solver() {
             return Permit::Refuse(NO_SOLVER);
         }
-        if matches!(wish, Wish::Lean(_)) && !(state.lean && self.has_lean()) {
+        if matches!(wish, Wish::Lean(_)) && !(lean && self.has_lean()) {
             return Permit::Refuse(lean::OFF);
         }
-        let is_much = wish.leaves() > 0 && state.unasked.saturating_add(wish.leaves()) > UNASKED;
-        let is_free = state.permission == Permission::Auto || !wish.is_program();
+        let is_much = wish.leaves() > 0 && unasked.saturating_add(wish.leaves()) > UNASKED;
+        let is_free = permission == Permission::Auto || !wish.is_program();
         if is_free && !is_much && self.unfamiliar(&wish).is_empty() {
             return Permit::Allow;
         }
-        match &state.decision {
-            Some((about, true)) if *about == About::of(ask) => Permit::Allow,
-            Some((about, false)) if *about == About::of(ask) => Permit::Refuse(REJECTED),
+        match decision {
+            Some(true) => Permit::Allow,
+            Some(false) => Permit::Refuse(REJECTED),
             _ if !self.is_attended && is_much => Permit::Refuse(MUCH),
             _ if !self.is_attended => Permit::Refuse(if matches!(wish, Wish::Cpp(_)) { FOREIGN } else { UNFAMILIAR }),
             _ => Permit::Wait,
@@ -561,7 +738,7 @@ impl Tools for Compute {
     }
 
     fn permit(&self, ask: &Ask<'_>) -> Permit {
-        self.permits(&lock(&self.state), ask)
+        self.permits(ask)
     }
 
     fn knows(&self, name: &str) -> bool {
@@ -577,18 +754,22 @@ impl Tools for Compute {
     fn carry_out(&self, ask: &Ask<'_>, control: &Control) -> Done {
         let Ok(wish) = Wish::read(ask.call) else { return Done::Never };
         let mut work = Work { ask, control, halt: Halt::default(), is_check: wish.is_check(), is_agreed: false };
+        let Some(_turn) = self.turn.take(|| work.is_wanted()) else { return Done::Never };
         {
             // Whoever changes what is allowed comes before this, or finds something to stop.
             let mut state = lock(&self.state);
             // The same for whoever has changed something about the question.
-            if !work.is_wanted() || self.permits(&state, ask) != Permit::Allow {
+            if !work.is_wanted() || self.permits(ask) != Permit::Allow {
                 return Done::Never;
             }
             if !wish.is_check() {
-                work.is_agreed = state.decision.take() == Some((About::of(ask), true));
+                let mut common = lock(&self.common);
+                let about = About::of(ask);
+                let decision = common.decisions.iter().position(|(one, _)| one.run == about.run);
+                work.is_agreed = decision.map(|at| common.decisions.remove(at)) == Some((about, true));
                 if work.is_agreed {
                     // Somebody has just seen how much there will be.
-                    state.unasked = 0;
+                    common.unasked = 0;
                 }
                 if ask.operation == 1 {
                     // Whatever comes next about this question, there was nothing before it.
@@ -643,7 +824,9 @@ impl Tools for Compute {
             Wish::Lean(wanted) => self.show_lean(About::of(ask), &wanted),
             Wish::Check(..) => return None,
         };
-        lock(&self.state).waiting = Some(waiting);
+        let all = &mut lock(&self.common).waiting;
+        all.retain(|one| one.about.run != waiting.about.run);
+        all.push(Waiting { who: self.who, ..waiting });
         None
     }
 }
@@ -655,7 +838,7 @@ mod tests {
     use lemma_exec::supervise::Helper;
 
     use super::*;
-    use crate::engine::Limits;
+    use crate::engine::{Limits, Origin};
     use crate::turn::Grant;
 
     /// Between the moment in which the model is allowed to do something and the one in which it begins, somebody can still
@@ -688,5 +871,33 @@ mod tests {
         fs::remove_dir_all(&home).unwrap();
         // The first one gets as far as the look at the parts, which are not the right ones.
         assert_eq!(left, [false, true, true, true]);
+    }
+
+    /// Somebody who helped wanted to run something, and is gone before anybody has decided about it. Then nobody is asked.
+    #[test]
+    fn nobody_decides_about_what_somebody_wanted_who_is_gone() {
+        let home = std::env::temp_dir().join(format!("lemma-asks-{}", crate::vault::opaque().unwrap()));
+        let install =
+            Install::new(Helper { path: home.join("helper.exe"), hash: [0; 32] }, home.join("python"), [0; 32]);
+        let compute = Compute::new(Arc::new(install), &home, Permission::Ask);
+        let helper = compute.beside("Explorer", Vec::new());
+        let call = Call {
+            id: "c1".into(),
+            name: PYTHON.name.into(),
+            arguments: json!({"code": "print(1)", "seconds": 60}).to_string(),
+        };
+        let asks = |compute: &Compute, run: &str| {
+            let origin = Origin { conversation: "c".into(), run: run.into(), payer: "p".into() };
+            let (origin, grant) = (Some(origin), Grant::new(false, 5, None));
+            let ask = Ask { call: &call, operation: 1, request: 1, origin, question: 0, revision: 0, grant };
+            assert!(compute.ask(&ask, &VecDeque::new()).is_none());
+        };
+        asks(&helper, "helps");
+        asks(&compute, "leads");
+        helper.clear();
+        assert_eq!(compute.take_waiting().map(|waiting| waiting.who), Some(None));
+        assert!(compute.take_waiting().is_none());
+        drop((helper, compute));
+        let _ = fs::remove_dir_all(&home);
     }
 }

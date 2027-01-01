@@ -51,11 +51,7 @@ impl Chat {
 
     /// The same for the next question as it stands.
     pub(super) fn next_reach(&self) -> (Web, Option<Refusal>) {
-        self.reach(self.mode, &self.next_limits())
-    }
-
-    fn next_limits(&self) -> Limits {
-        if self.mode == Mode::Usual { Limits::standard(false) } else { self.limits() }
+        self.reach(self.mode, &self.limits_of(self.mode))
     }
 
     /// What the line about the state says. Somebody who has turned it off does not have to read about it.
@@ -82,6 +78,11 @@ impl Chat {
     /// Says so if somebody expects a search and there is none for the next question.
     pub(super) fn why_no_web(&self) -> String {
         no_web(self.next_reach())
+    }
+
+    /// The same for a question with these limits.
+    pub(super) fn why_no_web_with(&self, limits: &Limits) -> String {
+        no_web(self.reach(Mode::Usual, limits))
     }
 
     /// The same for a question that waits.
@@ -135,7 +136,7 @@ impl Chat {
     /// has to say that it can be used.
     fn allow(&mut self, web: Web) -> Result<(), Leave> {
         let can = |web| {
-            self.connection.as_ref().map_or(Ok(()), |one| one.searches(web, Mode::Usual, &Limits::standard(false)))
+            self.connection.as_ref().map_or(Ok(()), |one| one.searches(web, Mode::Usual, &self.limits_of(Mode::Usual)))
         };
         if let Err(code) =
             can(web).and(if web.is_on() && self.is_turned_down { Err("web_unsupported") } else { Ok(()) })
@@ -144,7 +145,7 @@ impl Chat {
             return Ok(());
         }
         // A limit is about one question. Whatever was said under it is closed already.
-        let was_off = !self.reach(Mode::Usual, &Limits::standard(false)).0.is_on();
+        let was_off = !self.reach(Mode::Usual, &self.limits_of(Mode::Usual)).0.is_on();
         // What waits here was written while nothing of it could get into a search.
         let is_closed = self.conversation.mood.sealed || was_off && self.open.is_some();
         self.web = web;
@@ -226,7 +227,7 @@ impl Chat {
         let web = if self.wish() == Web::Cached { Web::Cached } else { Web::Live };
         let can = match &self.connection {
             Some(_) if self.is_turned_down => Err("web_unsupported"),
-            Some(connection) => connection.searches(web, self.mode, &self.next_limits()),
+            Some(connection) => connection.searches(web, self.mode, &self.limits_of(self.mode)),
             None => return Ok(()),
         };
         if let Err(code) = can {

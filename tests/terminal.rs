@@ -387,6 +387,20 @@ fn the_demo_has_nothing_to_connect() {
 }
 
 #[test]
+fn nobody_can_help_in_the_demo_whenever_somebody_asks() {
+    let scratch = Scratch::new();
+    let mut terminal = open(&scratch, 100, &[]);
+    terminal.prompt(0);
+    terminal.press("/delegation auto\r");
+    let text = terminal.prompt(1);
+    assert_eq!(text.matches("Nobody can help in the demo.").count(), 1, "{text}");
+    terminal.press("wait\r");
+    terminal.shows("Waiting until you stop me.");
+    terminal.press("/delegation auto\r");
+    terminal.until("the same words", |text| text.matches("Nobody can help in the demo.").count() == 2);
+}
+
+#[test]
 fn the_mark_has_its_colors_and_does_not_bleed() {
     let scratch = Scratch::new();
     for (theme, lavender) in [("dark", (199, 184, 247)), ("light", (139, 116, 224))] {

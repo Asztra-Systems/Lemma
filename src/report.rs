@@ -75,6 +75,8 @@ pub struct Report {
     rejected: u32,
     condensed: u32,
     settled: Vec<(Settled, Asked)>,
+    /// The requests of whoever has helped. They count, but what they have brought is not about the answer.
+    helped: Vec<Settled>,
 }
 
 impl Report {
@@ -88,8 +90,21 @@ impl Report {
     pub fn of(plan: Plan) -> Self {
         let (file, is_shown, accepted, rejected, condensed) = (None, false, 0, 0, 0);
         let (began, clock, first_text, has_text) = (wall()(), Instant::now(), None, false);
-        let settled = Vec::new();
-        Self { plan, file, is_shown, began, clock, first_text, has_text, accepted, rejected, condensed, settled }
+        let (settled, helped) = (Vec::new(), Vec::new());
+        Self {
+            plan,
+            file,
+            is_shown,
+            began,
+            clock,
+            first_text,
+            has_text,
+            accepted,
+            rejected,
+            condensed,
+            settled,
+            helped,
+        }
     }
 
     pub fn take(&mut self, event: &Event<'_>) {
@@ -107,6 +122,16 @@ impl Report {
             Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } | Event::Hosted(_) => {}
             Event::Withheld | Event::Drafted(_) | Event::Web(_) => {}
         }
+    }
+
+    /// Takes down what others have used who have helped with this.
+    pub fn help(&mut self, settled: Vec<Settled>) {
+        self.helped.extend(settled);
+    }
+
+    /// Every request that somebody pays for.
+    fn all(&self) -> impl Iterator<Item = &Settled> {
+        self.settled.iter().map(|(settled, _)| settled).chain(&self.helped)
     }
 
     /// Hands over everything once the run has ended. `is_delivered` says whether standard output has taken the answer.
@@ -139,7 +164,7 @@ impl Report {
 
     /// What the run has cost. Without any prices it is still clear what nothing costs.
     fn cost(&self, outcome: &Outcome) -> Option<i64> {
-        let each = || self.settled.iter().map(|(settled, _)| settled.cost).sum();
+        let each = || self.all().map(|settled| settled.cost).sum();
         outcome.cost.or_else(|| self.has_prices().then(each).flatten())
     }
 
@@ -211,6 +236,10 @@ impl Report {
         if *mode == Mode::Native {
             report["native"] = true.into();
         }
+        if outcome.helped > 0 {
+            // They are among the requests above, and in every sum. `each` is only about whoever answers.
+            report["helpers"] = json!({"requests": outcome.helped});
+        }
         let looked = self.looked();
         if self.plan.web.is_on() || looked.is_any() {
             // Only numbers. What was searched for is nobody's business here.
@@ -221,7 +250,7 @@ impl Report {
 
     fn looked(&self) -> Counts {
         let mut looked = Counts::default();
-        self.settled.iter().for_each(|(settled, _)| looked.add(&settled.looked));
+        self.all().for_each(|settled| looked.add(&settled.looked));
         looked
     }
 
@@ -277,7 +306,7 @@ impl Report {
         lines.push(work);
         lines.extend(self.looked().words().map(|looked| format!("Web: {looked}.")));
         let used = self.used();
-        let open = self.settled.iter().filter(|(settled, _)| settled.cost.is_none()).count() as i64;
+        let open = self.all().filter(|settled| settled.cost.is_none()).count() as i64;
         match self.cost(outcome) {
             _ if !self.has_prices() => {}
             None => lines.push("Cost: unknown.".into()),
@@ -312,7 +341,7 @@ impl Report {
 
     /// The most that one request has read. This, and not the sum of all of them, is what has to fit into a model.
     fn longest(&self) -> Option<u64> {
-        self.settled.iter().filter_map(|(settled, _)| settled.usage).map(|usage| usage.input).max()
+        self.all().filter_map(|settled| settled.usage).map(|usage| usage.input).max()
     }
 
     /// Missing if no request says anything about thoughts.
@@ -326,7 +355,7 @@ impl Report {
 
     fn used(&self) -> Used {
         let mut used = Used::default();
-        self.settled.iter().for_each(|(settled, _)| used.add(settled));
+        self.all().for_each(|settled| used.add(settled));
         used
     }
 

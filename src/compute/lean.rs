@@ -567,11 +567,11 @@ impl Bench<'_> {
 impl Compute {
     /// Lets a model use Lean from here on, or not. Nothing gets here because of that.
     pub fn use_lean(&self, is_on: bool) {
-        lock(&self.state).lean = is_on;
+        lock(&self.common).lean = is_on;
     }
 
     pub fn wants_lean(&self) -> bool {
-        lock(&self.state).lean
+        lock(&self.common).lean
     }
 
     pub fn has_lean(&self) -> bool {
@@ -724,7 +724,7 @@ impl Compute {
         let printed = [said.join("\n"), found.statement_trouble.clone(), found.why.clone(), found.reads.clone()];
         let printed = printed.into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
         let line = words(&serde_json::from_value(event.clone()).unwrap_or_default());
-        lock(&self.state).last = Some(Shown { code: wanted.code(), words: line, printed });
+        lock(&self.common).last = Some(Shown { code: wanted.code(), words: line, printed });
         let key = wanted.key(found.is_limited);
         let is_new = self.at_place(&work.run(), |place| place.tried.insert(key)).unwrap_or(true);
         let whence = self.whence(work);
@@ -768,6 +768,7 @@ impl Compute {
         // All of the steps together, and the one that needs the most.
         let (seconds, memory) = (at_most(wanted.seconds), 8 << 30);
         Waiting {
+            who: None,
             about,
             language: "Lean",
             code: wanted.code(),

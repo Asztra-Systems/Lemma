@@ -725,15 +725,15 @@ impl Compute {
         let (halt, is_program) = (Halt::default(), matches!(&kind, Ok(Some(kind)) if kind == LEAN_CHECK));
         let own = halt.clone();
         let _wake = control.cancel().on_trip(move || own.cancel.trip());
-        if matches!(kind, Ok(Some(_)))
-            && !(is_program && self.permission() == Permission::Ask)
-            && !self.begins_alone(&halt, is_program)
-        {
-            return nothing("unavailable", "evidence_read_only");
-        }
         let left = control.grant().deadline.map(|deadline| deadline.saturating_duration_since(control.now()));
         if let Some(end) = left.and_then(|left| Instant::now().checked_add(left)) {
             halt.stop_at(end);
+        }
+        let is_new = matches!(kind, Ok(Some(_)));
+        // Without a turn the time is over, and then nothing begins below.
+        let _turn = is_new.then(|| self.after_others(&halt)).flatten();
+        if is_new && !(is_program && self.permission() == Permission::Ask) && !self.begins_alone(&halt, is_program) {
+            return nothing("unavailable", "evidence_read_only");
         }
         let has_lean = self.wants_lean() && self.permission() == Permission::Auto;
         let now = self.lab.again(cited, has_lean, &halt, &|step| self.tell(step));

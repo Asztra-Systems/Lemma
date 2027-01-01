@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use super::{Shown, Step, Waiting};
+use super::{Accepted, KeptFile, Shown, Step, Waiting};
 use crate::engine::{Ask, Control, Done, Permit, Tool, Tools};
 use crate::workspace::Permission;
 
@@ -23,6 +23,22 @@ impl Compute {
 
     pub fn unattended(self) -> Self {
         self
+    }
+
+    pub fn beside(&self, _: &'static str, _: Vec<String>) -> std::sync::Arc<Self> {
+        match *self {}
+    }
+
+    pub fn kept_file(&self, _: &str) -> Option<KeptFile> {
+        match *self {}
+    }
+
+    pub fn checks_cited(&self, _: &str, _: &str) -> Vec<Accepted> {
+        match *self {}
+    }
+
+    pub fn made_in(&self, _: &str) -> (Vec<(String, String)>, Vec<Accepted>) {
+        match *self {}
     }
 
     pub fn permission(&self) -> Permission {

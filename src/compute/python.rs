@@ -216,7 +216,17 @@ impl Compute {
         notes.extend(self.files(&wanted.inputs, &wanted.outputs));
         let has_inputs = !wanted.inputs.is_empty();
         let Wanted { code, seconds, .. } = wanted;
-        Waiting { about, language: "Python", code, seconds, memory: MEMORY, has_inputs, is_own: false, notes }
+        Waiting {
+            who: None,
+            about,
+            language: "Python",
+            code,
+            seconds,
+            memory: MEMORY,
+            has_inputs,
+            is_own: false,
+            notes,
+        }
     }
 }
 

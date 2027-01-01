@@ -13,6 +13,7 @@ pub mod context;
 #[cfg(feature = "demo")]
 pub mod demo;
 pub mod engine;
+pub mod helper;
 pub mod history;
 pub mod http;
 pub mod key;
@@ -22,6 +23,7 @@ pub mod openai;
 pub mod os;
 pub mod price;
 pub mod provider;
+pub mod purse;
 pub mod record;
 pub mod records;
 pub mod report;

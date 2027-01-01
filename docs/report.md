@@ -23,7 +23,7 @@ zero.
 | `conversation`, `goes_on` | The ID of the saved conversation, and whether this goes on with a question from before. `null` and `false` for `lemma run` |
 | `auth`, `provider` | `chatgpt` or `api_key`, and whose models answered |
 | `asked` | The `model` and the `effort` of the requests. Without an effort the model decides |
-| `served` | The `models` and `efforts` that the provider says it has used. Not every provider says that |
+| `served` | The `models` and `efforts` that the provider says it has used for the model that answers. Not every provider says that |
 | `persist`, `limits` | How long the run could have gone on, as it was set at the beginning: `requests`, `seconds` and `dollars` |
 | `native` | `true` if OpenAI itself was to keep the model at the question, see [Native Persist](../README.md#native-persist). `asked.effort` is `null` then, because OpenAI manages it. Otherwise this field is missing |
 | `reason` | How it ended, as in [the table of outcomes](../README.md#scripts) |
@@ -34,7 +34,7 @@ zero.
 | `waits` | Whether `/resume` can still go on with the question. `null` for `lemma run` |
 | `is_delivered` | Standard output has taken all of it, or there was nothing to take. `null` for a conversation |
 | `is_supported` | The answer cites evidence that a check has accepted. That is about what the check has looked at, and not about the rest of the answer |
-| `ms` | Milliseconds until the `first_text` came from the provider, and in `total`. With `--persist` or `--native-persist` standard output gets nothing before the end |
+| `ms` | Milliseconds until the `first_text` came from the provider, and in `total`. With `--persist`, `--native-persist` or `--delegation` standard output gets nothing before the end |
 | `web` | Only if the model could search the web or has done so: what was `asked` for, `live` or `cached`, and what it has `looked` at, as numbers and without a word of it: `searches`, their `queries`, `pages`, `finds` within a page, what of these `failed`, and `others` |
 | `requests`, `attempts` | How many there were, with those that were turned away or never left. After `/resume` this counts the whole question, and so do `idle` and `dollars` |
 | `earlier_requests` | How many of them are from before this line. Everything else counts only the others |
@@ -47,6 +47,7 @@ zero.
 | `longest_input` | The most tokens that one request has read. A lower bound as well unless `unknown.input` is 0 |
 | `dollars` | What the run has cost at list prices, or may still have cost. This is not exact if `unknown.cached` or `unknown.cache_written` is not 0. A plan has no price for a request. After `/resume` this is `null` if Lemma does not know what the requests before have cost |
 | `reasoning_replay` | What OpenAI says it has left out of the model's earlier reasoning, over all requests, see [below](#reasoning-that-goes-back). `null` without any such request |
+| `helpers` | Only if somebody has [helped](../README.md#helpers): how many of the `requests` were theirs. These count in `web`, `tokens`, `unknown`, `longest_input` and `dollars` as well, but `calls`, `checks`, `idle`, `condensed`, `reasoning_replay` and `each` are only about the model that answers |
 | `each` | The same for each request |
 
 Every request contains the conversation so far, so `tokens.input` counts the same words again with each of them. Until

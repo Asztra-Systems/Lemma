@@ -170,6 +170,7 @@ fn an_objection_outlives_two_windows_and_a_new_process() {
 }
 
 const AGAIN: &str = "Lemma note: your last replies have kept notes or called tools without getting any further.";
+const LAST: &str = "Lemma note: this is the last request that this question has for now";
 
 fn note(number: usize) -> Turn {
     let calls = [("n", "note", json!({"text": format!("Lifting is still open, note {number}.")}))];
@@ -210,7 +211,9 @@ fn notes_never_use_up_a_run() {
             assert_eq!((&end["reason"], &end["code"]), (&json!(last.0), &json!(last.1)), "{end}");
             assert_eq!(end["attempts"], if obeys { 6 } else { 1 }, "{end}");
             let last = bodies.last().unwrap().to_string();
-            assert_eq!(last.matches(AGAIN).count(), if obeys { 6 } else { 1 });
+            // The last one of all says so instead, because there are no tools afterwards.
+            assert_eq!(last.matches(AGAIN).count(), if obeys { 5 } else { 1 });
+            assert_eq!(last.matches(LAST).count(), usize::from(obeys));
             // The tools are offered in every request, so nobody has to read them again.
             assert!(bodies.iter().all(|body| who.dialect().offered(body) == who.dialect().offered(&bodies[0])));
             let shown = desk.events.iter().filter(|event| event["event"] == "withheld").count();

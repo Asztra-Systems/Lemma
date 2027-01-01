@@ -96,6 +96,7 @@ impl Dialect {
         let known: &[_] = match self {
             Self::Responses if is_plan => &["input", "model", "reasoning", "store", "stream", "tool_choice"],
             Self::Responses => &[
+                "include",
                 "input",
                 "max_output_tokens",
                 "model",

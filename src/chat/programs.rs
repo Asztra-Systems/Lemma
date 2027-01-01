@@ -47,7 +47,7 @@ impl Chat {
     /// Everything that the model can ask for here.
     pub(super) fn kit<'a>(&'a self, connection: &'a Connection, mode: Mode) -> Kit<'a> {
         let compute = self.compute.as_deref().filter(|_| computes(connection, mode));
-        Kit { own: connection.checker.map(|own| own as _), compute }
+        Kit { own: connection.checker.map(|own| own as _), compute, team: None }
     }
 
     /// `/permissions`
@@ -154,12 +154,13 @@ impl Chat {
         let Some(compute) = self.compute.clone() else { return Ok(false) };
         // All of it, above the question. Nobody should agree to what they could not read.
         self.paper.aside("\n");
+        let who = waiting.who.map_or("The model".into(), |who| format!("A helper ({who})"));
         self.note(&match waiting.is_own {
             true => format!(
-                "The model wants {} to search for a solution. What it says about the formula, and the formula:",
+                "{who} wants {} to search for a solution. What it says about the formula, and the formula:",
                 waiting.language
             ),
-            false => format!("The model wants to run this {} program:", waiting.language),
+            false => format!("{who} wants to run this {} program:", waiting.language),
         });
         self.paper.aside("\n");
         self.paper.code(&waiting.code);
@@ -222,9 +223,6 @@ impl Chat {
     pub(super) fn show_records(&self, command: Command, words: &str) {
         let conversation = self.open.as_ref().map(|open| open.saved().id.clone());
         let done = match (command, words, &conversation) {
-            (Command::Verify, "", _) => {
-                return self.note("Type /verify and the ID of a check or a file. /artifacts and /evidence show them.");
-            }
             (Command::Verify, id, _) => {
                 let install = self.services.as_ref().and_then(|services| services.compute.as_ref());
                 self.note("Checking. Ctrl+C ends this.");
@@ -237,7 +235,7 @@ impl Chat {
                     .note("Nothing is kept in this conversation. `lemma artifacts` lists everything that there is.");
             }
             (Command::Artifacts, "", Some(id)) => records::list(&self.home, Which::Conversation(id), false),
-            (Command::Evidence, _, Some(id)) => records::checks(&self.home, id),
+            (Command::Evidence, _, Some(id)) => self.checks(id).map(|checks| self.evidence(checks)),
             (_, id, _) => records::show(&self.home, id),
         };
         match done {

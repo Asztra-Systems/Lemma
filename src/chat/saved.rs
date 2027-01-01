@@ -7,9 +7,10 @@ use std::time::Instant;
 use super::programs::computes;
 use super::{Chat, Leave, Running, Transcript, allowed, menu_during, who};
 use crate::cancel::lock;
-use crate::compute::Kit;
+use crate::compute::{Kit, Waiting};
 use crate::connect::{self, Auth, Payer};
-use crate::engine::{Draft, Event, Failure, Limits, Mode, Tools, Work};
+use crate::engine::{Draft, Event, Failure, Limits, Mode, Work};
+use crate::helper;
 use crate::history::{self, Part};
 use crate::record::{Message, Recorder};
 use crate::report::{self, Plan, Report};
@@ -46,6 +47,10 @@ pub(super) struct Begun {
 impl Open {
     pub(super) fn saved(&self) -> &Saved {
         &self.saved
+    }
+
+    pub(super) fn held(&self) -> Arc<Held> {
+        self.held.clone()
     }
 }
 
@@ -102,10 +107,12 @@ impl Chat {
 
     /// Reads the conversation as it was saved, after whoever had it before is gone.
     fn load(&mut self, store: &mut Store) -> Result<(), Failure> {
-        let tools = self.connection.as_ref().map(|connection| self.kit(connection, Mode::Usual).tools());
+        let tools = self.connection.as_ref().map(|connection| self.tools(connection, Mode::Usual));
         let tools = tools.unwrap_or_default();
         let Some(open) = &mut self.open else { return Ok(()) };
         store.recover(&open.saved, &open.held).map_err(refused)?;
+        let helped: Vec<_> = store.everybody(&open.saved).map_err(refused)?.into_iter().map(|(_, one)| one).collect();
+        helper::catch_up(store, &helped).map_err(refused)?;
         self.conversation = store.history(&open.saved, tools).map_err(refused)?;
         open.saved = store.find(&open.saved.id).map_err(refused)?;
         self.is_stale = false;
@@ -376,12 +383,7 @@ impl Chat {
 
     /// Saves a question before anything about it is sent.
     fn accept(&mut self, message: &Message, mode: Mode) -> Result<Begun, Failure> {
-        let limits = match mode {
-            Mode::Usual => Limits::standard(false),
-            Mode::Persist => self.limits(),
-            // It has every limit that there is, or it does not begin.
-            Mode::Native => self.preset.limits(),
-        };
+        let limits = self.limits_of(mode);
         let (web, _) = self.reach(mode, &limits);
         if let (Mode::Native, Some(connection)) = (mode, &self.connection) {
             connection.supports(mode, &limits).map_err(refused)?;
@@ -409,7 +411,7 @@ impl Chat {
         }
         let connection = self.connection.as_ref().expect("somebody pays");
         let mood = self.conversation.mood;
-        let tool = self.kit(connection, mode).tools();
+        let tool = self.tools(connection, mode);
         let work = Work::begin_as(&mut self.conversation, message.text.clone(), tool, mode, &*connection.provider);
         self.conversation.mood.sealed |= !web.is_on();
         let persist = mode == Mode::Persist;
@@ -421,6 +423,10 @@ impl Chat {
                 // What counts is what the person has said since this was queued. Turning it on comes with its limits.
                 let change = match mode {
                     Mode::Native => store.limit(run, &limits),
+                    // Nobody could help when it was queued, so it had fewer limits.
+                    Mode::Usual if run.limits.time.is_none() && !persist && limits.time.is_some() => {
+                        store.limit(run, &limits)
+                    }
                     _ if persist == run.persist => Ok(()),
                     _ => store.set_persist(run, persist, &limits, None),
                 };
@@ -452,21 +458,29 @@ impl Chat {
     pub(super) fn send(&mut self, mut waiting: Vec<Message>) -> Result<(), Leave> {
         while !waiting.is_empty() {
             let message = waiting.remove(0);
+            // This one is about the answer before it. Persist stays with the question that it was turned on for.
+            let is_review = message.text == store::helpers::REVIEW_IT;
+            self.consent.review(is_review);
+            let mode = if is_review { Mode::Usual } else { self.mode };
             if let Some(live) = self.paper.live {
                 live.set_queue(waiting.clone());
                 live.asked(&message.text);
             }
-            let begun = match self.accept(&message, self.mode) {
+            let begun = match self.accept(&message, mode) {
                 Ok(begun) => begun,
                 Err(failure) => {
+                    self.consent.forget();
                     self.explain(&failure, Place::Conversation);
                     waiting.insert(0, message);
                     self.hold(&waiting);
                     return Ok(());
                 }
             };
-            self.mode = Mode::Usual;
+            if !is_review {
+                self.mode = Mode::Usual;
+            }
             let (is_answered, queued) = self.work(begun, waiting)?;
+            self.consent.forget();
             waiting = queued;
             if !is_answered {
                 self.hold(&waiting);
@@ -526,11 +540,16 @@ impl Chat {
                 return Ok((is_answered, queued));
             }
             // If nothing waits any more, somebody has changed what is allowed meanwhile, and that decides.
-            let waiting = self.compute.as_ref().and_then(|compute| compute.take_waiting());
-            if let Some(waiting) = waiting
-                && !self.ask_about(waiting)?
+            while let Some(waiting) = self.compute.as_ref().and_then(|compute| compute.take_waiting()) {
+                if self.is_wanted(&waiting) && !self.ask_about(waiting)? {
+                    self.note("The program was not started. /resume shows it again, and /stop ends this question.");
+                    return Ok((false, queued));
+                }
+            }
+            if let Some(proposal) = self.consent.take_waiting()
+                && !self.ask_about_helper(proposal)?
             {
-                self.note("The program was not started. /resume shows it again, and /stop ends this question.");
+                self.note("The helper has not begun. /resume asks again, and /stop ends this question.");
                 return Ok((false, queued));
             }
             // Like any other question that is paused, it goes on from what is saved.
@@ -541,6 +560,7 @@ impl Chat {
                     if let Some(compute) = &self.compute {
                         compute.forget();
                     }
+                    self.consent.forget();
                     self.explain(&failure, Place::Conversation);
                     return Ok((false, queued));
                 }
@@ -555,15 +575,28 @@ impl Chat {
         let (web, why_not) = self.reach(mode, &limits);
         let has_web = web.is_on() && why_not.is_none();
         let store = self.store.clone().expect("the question is in there");
-        let connection = self.connection.as_mut().expect("somebody pays");
         let held = &self.open.as_ref().expect("the question is in there").held;
         let recorder = Arc::new(Recorder::new(store, owned, held, Arc::new(Instant::now), Arc::default()));
         let control = Arc::new(recorder.control(persist, &limits, amendments));
         control.set_web(web);
+        let connection = self.connection.as_ref().expect("somebody pays");
+        let team = match self.team(connection, mode, earlier.is_none(), (&recorder, &control)) {
+            Ok(team) => team,
+            Err(code) => {
+                // Nobody could tell what is left without knowing what they have used.
+                self.is_stale = true;
+                self.explain(&refused(code), Place::Conversation);
+                return Ok((false, false, queued));
+            }
+        };
+        let connection = self.connection.as_mut().expect("somebody pays");
         self.paper.aside("\n");
         let number = self.paper.live.map_or(0, |live| {
-            live.set_menu(menu_during(connection.traits.tools, mode == Mode::Native, has_web, self.compute.is_some()));
-            live.begin(control.clone(), persist || mode == Mode::Native)
+            let (tools, computes) = (connection.traits.tools, self.compute.is_some());
+            live.set_menu(menu_during(tools, mode == Mode::Native, has_web, computes, team.is_some()));
+            let number = live.begin(control.clone(), persist || mode == Mode::Native);
+            live.set_helper(team.as_ref().and_then(|team| team.sight()).as_ref());
+            number
         });
         let transcript = Arc::new(Mutex::new(Transcript::begin(self.paper, connection.auth, Some(control.clone()))));
         self.keyboard.watch(Running {
@@ -574,6 +607,8 @@ impl Chat {
             is_native: mode == Mode::Native,
             home: self.services.as_ref().map(|services| services.home.clone()),
             compute: self.compute.clone(),
+            team: team.clone(),
+            consent: self.consent.clone(),
             limits: allowed(&self.preset, connection),
             who: who(connection, mode),
             queued,
@@ -596,7 +631,11 @@ impl Chat {
             let transcript = transcript.clone();
             compute.on_begin(Some(Arc::new(move |step| lock(&transcript).compute(&step))));
         }
-        let kit = Kit { own: connection.checker.map(|own| own as _), compute: compute.as_deref() };
+        let kit = Kit {
+            own: connection.checker.map(|own| own as _),
+            compute: compute.as_deref(),
+            team: team.as_deref().map(|team| team as _),
+        };
         let answerer = (&mut *connection.provider as _, Some(&kit as _));
         let mut unsent = 0;
         let show = &mut |event: Event<'_>| {
@@ -607,6 +646,11 @@ impl Chat {
             lock(&transcript).show(event);
         };
         let mut outcome = recorder.work(&mut self.conversation, work, answerer, &control, show);
+        // Whatever has happened, nobody works on alone.
+        if let Some(team) = &team {
+            team.end();
+            report.iter_mut().for_each(|report| report.help(team.settled()));
+        }
         if let Some(compute) = &compute {
             compute.on_begin(None);
         }
@@ -682,6 +726,9 @@ impl Chat {
             // A decision was for the program that was next, and nobody has to make one for a question that goes on otherwise.
             compute.forget();
         }
+        if !is_asked {
+            self.consent.forget();
+        }
         let is_answer = is_answer(outcome.reason);
         if is_answer {
             self.cite(outcome.span());
@@ -705,6 +752,12 @@ impl Chat {
                 () if is_problem => self.paper.say(&self.paper.marked(ending)),
                 () => self.paper.say(&ending),
             }
+        }
+        // The model need not have said so, and nobody would know that there is something to look up.
+        let unsettled = team.as_ref().map_or(0, |team| team.objections().len());
+        if unsettled > 0 && (is_answer || outcome.reason == Reason::Partial) {
+            let count = screen::count(unsettled as i64, "objection");
+            self.note(&format!("Not settled: {count} of a reviewer to an answer here. See /evidence."));
         }
         if outcome.code.as_deref() == Some("web_unsupported") {
             self.turn_down();
@@ -736,8 +789,22 @@ impl Chat {
             return Err(Leave);
         }
         // Stop and Pause can also come after the last words of an answer.
-        self.is_answered = is_answer && !outcome.is_lost && !grant.stopped && !grant.paused;
+        // A helper that had to ask something then has nobody left whom the answer could help.
+        self.is_answered = is_answer && !outcome.is_lost && !grant.stopped && !control.is_held();
         Ok((self.is_answered, is_asked, typed.queued))
+    }
+
+    /// Whether somebody still waits for a decision about this. A helper does not go on if the user has added something to the
+    /// question since it asked, or wants no helpers any more.
+    fn is_wanted(&mut self, waiting: &Waiting) -> bool {
+        if waiting.who.is_none() {
+            return true;
+        }
+        let (Ok(Some(lead)), Some(store)) = (self.paused(), &self.store) else { return true };
+        let store = lock(store);
+        let (Ok(all), Ok(revision)) = (store.helpers(lead.key), store.revision(lead.key)) else { return true };
+        let helper = all.iter().find(|one| one.run.id == waiting.run());
+        self.consent.is_on() && helper.is_none_or(|one| one.revision == revision)
     }
 
     /// Goes on with an unfinished question, or sends the ones that were held. Nothing else ever does. The words can say
@@ -769,6 +836,7 @@ impl Chat {
             Ok(begun) => {
                 self.relax();
                 let (is_answered, queued) = self.work(begun, Vec::new())?;
+                self.consent.forget();
                 if is_answered {
                     return self.send(queued);
                 }
@@ -776,6 +844,7 @@ impl Chat {
                 Ok(())
             }
             Err(failure) => {
+                self.consent.forget();
                 self.explain(&failure, Place::Conversation);
                 Ok(())
             }
@@ -783,6 +852,8 @@ impl Chat {
     }
 
     fn reopen(&mut self, run: &Run, more: &More) -> Result<Begun, Failure> {
+        // Whoever goes on with this question still has a reviewer.
+        self.consent.review_again(run.prompt == store::helpers::REVIEW_IT);
         let store = self.store()?;
         let mut store = lock(&store);
         let (Some(open), Some(connection)) = (&self.open, &self.connection) else {
@@ -806,7 +877,18 @@ impl Chat {
         };
         if run.is_native { connection.supports(mode, &run.limits) } else { connection.allows(&run.limits) }
             .map_err(refused)?;
-        let tool = self.kit(connection, mode).tools();
+        let has_helpers = mode == Mode::Usual && self.has_helpers(connection, mode);
+        // Once it has them, they stay, with whatever somebody adds to them.
+        if has_helpers && run.deadline.is_none() {
+            let limits = self.limits();
+            if limits.cost.is_some() && store.share(run.key).map_err(refused)?.is_uncounted {
+                // No limit could hold here, and it would stay. So this changes nothing, and the question can go on without helpers.
+                return Err(refused("cost_uncounted"));
+            }
+            // Nobody could help when it began, so it had fewer limits.
+            store.limit(run, &limits).map_err(refused)?;
+        }
+        let tool = self.tools(connection, mode);
         let reopened = store.extend(run, &open.saved, tool, connection.effort, None, more).map_err(refused)?;
         self.conversation = reopened.conversation;
         let Reopened { owned, work, limits, amendments, .. } = reopened;

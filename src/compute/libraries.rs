@@ -984,7 +984,10 @@ mod tests {
         assert_eq!(when_signed(b"what is on the lisp", &signature, &key), None);
         assert_eq!(when_signed(text, &signature, &from_hex(SIGNER.trim())), None, "another key");
         // Each byte counts, but for the four that are not signed: how much of that there is, and a hint for the hurried.
-        let unsigned = signature.len() - 512 - 6;
+        let body = usize::from(u16::from_be_bytes([signature[1], signature[2]]));
+        // The number at its end begins with its first byte that is not zero, so it is not always as long as the key.
+        let unsigned = 3 + 9 + FINGERPRINT.len() + 2 + 4;
+        assert!((508..=512).contains(&(3 + body - unsigned - 6)));
         for at in (0..signature.len()).filter(|at| !(unsigned + 2..unsigned + 4).contains(at)) {
             let mut odd = signature.clone();
             odd[at] ^= 1;

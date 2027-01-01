@@ -545,11 +545,26 @@ pub fn words(item: &Item) -> String {
         #[serde(borrow, rename = "type")]
         kind: &'a RawValue,
     }
-    let words = |block: &RawValue| {
-        let Kind { kind } = serde_json::from_str(block.get()).ok()?;
-        matches!(kind.get(), r#""message""# | r#""text""#).then(|| block_said(block, false, &mut Vec::new()))?
-    };
-    blocks.iter().filter_map(|block| words(block)).filter(|words| !words.is_empty()).collect::<Vec<_>>().join("\n\n")
+    let (mut all, mut last_part) = (String::new(), None);
+    for (at, block) in blocks.iter().enumerate() {
+        let Ok(Kind { kind }) = serde_json::from_str(block.get()) else { continue };
+        let is_part = kind.get() == r#""text""#;
+        if !is_part && kind.get() != r#""message""# {
+            continue;
+        }
+        let words = block_said(block, false, &mut Vec::new()).unwrap_or_default();
+        if words.is_empty() {
+            continue;
+        }
+        // Anthropic begins another text in the middle of a sentence to say what it cites there.
+        let goes_on = is_part && last_part.is_some_and(|last| last + 1 == at);
+        if !all.is_empty() && !goes_on {
+            all += "\n\n";
+        }
+        all += &words;
+        last_part = is_part.then_some(at);
+    }
+    all
 }
 
 /// The same, or without the notes that a record contains anyway or that others have replaced.

@@ -45,7 +45,7 @@ impl Desk {
     }
 
     /// Asks something and waits for the answer. Returns the run and its conversation.
-    fn ask(&mut self, id: &str, prompt: &str, conversation: Option<&str>) -> (String, String) {
+    pub fn ask(&mut self, id: &str, prompt: &str, conversation: Option<&str>) -> (String, String) {
         let mut start = json!({"op": "start", "id": id, "prompt": prompt});
         if let Some(conversation) = conversation {
             start["conversation"] = conversation.into();

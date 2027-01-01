@@ -208,7 +208,8 @@ pub fn untold(items: &[Item], served: &[Tool]) -> Vec<String> {
         })?;
         (is_served != is_thought_so).then_some(if is_served { on } else { off })
     };
-    OWN.iter().filter_map(news).collect()
+    // Whoever cannot have helpers cannot wait for one either.
+    OWN.iter().chain([&crate::helper::DELEGATE.name]).filter_map(news).collect()
 }
 
 /// The solver, as people read it.
@@ -244,6 +245,8 @@ pub struct About {
 /// A program that waits for a decision.
 #[derive(Clone, Debug)]
 pub struct Waiting {
+    /// Whoever wants it, if this is somebody who helps.
+    pub who: Option<&'static str>,
     pub about: About,
     pub language: &'static str,
     pub code: String,
@@ -255,6 +258,13 @@ pub struct Waiting {
     pub is_own: bool,
     /// What else somebody has to know who decides.
     pub notes: Vec<String>,
+}
+
+impl Waiting {
+    /// The run that this belongs to.
+    pub fn run(&self) -> &str {
+        &self.about.run
+    }
 }
 
 /// The last program and what has come of it, for whoever asks.
@@ -472,7 +482,7 @@ fn unconfirmed(id: &str, outcome: &str, why: &str) -> String {
 
 /// The same in one line for people, if it is about a program of ours.
 pub fn line(event: &str) -> Option<String> {
-    let told: Told = serde_json::from_str(event).ok()?;
+    let Ok(told) = serde_json::from_str::<Told>(event) else { return crate::helper::line(event) };
     match &*told.tool {
         tool if [PYTHON.name, CPP.name, SOLVE.name, CHECK_LEAN.name].contains(&tool) => Some(words(&told)),
         tool if tool == VERIFY.name => {
@@ -484,6 +494,8 @@ pub fn line(event: &str) -> Option<String> {
             };
             Some(format!("{what} {}", why.trim_start_matches("Not run. ")))
         }
+        // This one names no tool, so it can be about somebody who helps.
+        "" => crate::helper::line(event),
         _ => None,
     }
 }
@@ -568,24 +580,45 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// A kept file, for whoever may get to read it.
+pub struct KeptFile {
+    pub name: String,
+    pub bytes: u64,
+    /// The user has brought it. Everything else has come from a program.
+    pub is_brought: bool,
+}
+
+/// What one of Lemma's own checkers has accepted, as it is on record.
+pub struct Accepted {
+    pub id: String,
+    pub claim: String,
+    /// What nobody has checked.
+    pub assumes: String,
+    /// The files that it is about, by their IDs.
+    pub files: Vec<String>,
+}
+
 /// Everything that a model can ask for on the command line.
 #[derive(Clone, Copy)]
 pub struct Kit<'a> {
     pub own: Option<&'a dyn Tools>,
     pub compute: Option<&'a Compute>,
+    /// Whoever can have somebody help.
+    pub team: Option<&'a dyn Tools>,
 }
 
 impl Kit<'_> {
     fn of(&self, name: &str) -> Option<&dyn Tools> {
         let compute = self.compute.map(|compute| compute as &dyn Tools);
-        [compute, self.own].into_iter().flatten().find(|tools| tools.knows(name))
+        [compute, self.own, self.team].into_iter().flatten().find(|tools| tools.knows(name))
     }
 }
 
 impl Tools for Kit<'_> {
     fn tools(&self) -> Vec<Tool> {
         let compute = self.compute.map(Tools::tools).unwrap_or_default();
-        self.own.map(Tools::tools).unwrap_or_default().into_iter().chain(compute).collect()
+        let team = self.team.map(Tools::tools).unwrap_or_default();
+        self.own.map(Tools::tools).unwrap_or_default().into_iter().chain(compute).chain(team).collect()
     }
 
     fn permit(&self, ask: &Ask<'_>) -> Permit {
@@ -610,6 +643,10 @@ impl Tools for Kit<'_> {
 
     fn ask(&self, ask: &Ask<'_>, others: &std::collections::VecDeque<Call>) -> Option<String> {
         self.of(&ask.call.name)?.ask(ask, others)
+    }
+
+    fn leave(&self, is_open: bool) {
+        self.team.iter().for_each(|team| team.leave(is_open));
     }
 
     fn stands(&self, cited: &Cited<'_>, control: &Control) -> Result<String, String> {

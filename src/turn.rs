@@ -252,6 +252,11 @@ impl Turn {
         self.idle.is_waiting = false;
     }
 
+    /// Whether the model has reported already and only its answer is missing.
+    pub fn has_reported(&self) -> bool {
+        self.report.is_some()
+    }
+
     /// Whether the next reply has to be words, because nothing new has come for so long.
     pub fn owes_words(&self) -> bool {
         self.idle.in_a_row >= IDLE_IN_A_ROW

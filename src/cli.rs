@@ -12,8 +12,9 @@ use crate::chat;
 use crate::compute::{Compute, Requirement};
 #[cfg(feature = "demo")]
 use crate::connect::Pick;
-use crate::connect::{self, Auth, Connection, Services, Wish};
+use crate::connect::{self, Auth, Connection, Payer, Services, Wish};
 use crate::engine::{Failure, Limits, Mode};
+use crate::helper::Connect;
 use crate::history;
 use crate::http::{has_key, is_harmless};
 use crate::key;
@@ -23,7 +24,7 @@ use crate::provider::{EFFORTS, Vendor};
 use crate::records;
 use crate::report::{Log, Plan, Report};
 use crate::screen::{self, Place};
-use crate::settings::{self, Preset, duration};
+use crate::settings::{self, Choice, Preset, duration};
 use crate::shelf;
 use crate::stdio::{self, Host};
 use crate::store::{self, Store};
@@ -107,6 +108,8 @@ struct Options {
     compute: bool,
     /// It may use Lean for that as well.
     lean: bool,
+    /// Others may help the model. Only for whoever says so, because that takes more requests.
+    delegation: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -243,6 +246,11 @@ Options for run:
                               unless you say so
   --lean                      With --compute, let the model have proofs checked
                               with Lean, if `lemma tools add lean` has got it
+  --delegation                An experiment: let the model have a helper, who
+                              looks into a part, works the question out alone
+                              or looks for errors. That is the same model, and
+                              its requests count toward the same limits, which
+                              are those of --persist
   --time 15m                  End the run after this long (s, m, h, up to 24h)
   --max-requests N            End the run after N model requests
   --max-cost 0.50             Send nothing that could cost more dollars in all.
@@ -291,10 +299,18 @@ pub fn print(text: &str) -> i32 {
 
 fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Services>) -> i32 {
     crate::os::on_interrupt(None);
-    let Ready { connection, model, limits, services } = match connect(options, services) {
+    let Ready { connection, choice, limits, services } = match connect(options, services) {
         Ok(ready) => ready,
         Err(message) => {
             note(&message);
+            return 2;
+        }
+    };
+    let model = choice.as_ref().map(|choice| choice.model.clone());
+    let another = match options.delegation.then(|| again(&connection, choice, services.clone())).transpose() {
+        Ok(another) => another,
+        Err(why) => {
+            note(why);
             return 2;
         }
     };
@@ -345,12 +361,43 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
         note(&screen::Look::Plain.own(&format!("{answers} · {}", auth.billing()[0])));
     }
     let (web, mode) = (options.web, options.mode);
-    let once = Once { prompt, mode, limits, counts: options.demo, report, web, attempt, compute };
+    let once = Once {
+        prompt,
+        mode,
+        limits,
+        counts: options.demo,
+        report,
+        web,
+        attempt,
+        compute: compute.map(Arc::new),
+        connect: another,
+    };
     let status = once::run(once, connection);
     if let Some(services) = services {
         settle(&services);
     }
     status
+}
+
+/// Makes further connections just like this one, with the same payer, for those who help its model.
+fn again(
+    connection: &Connection,
+    choice: Option<Choice>,
+    services: Option<Arc<Services>>,
+) -> Result<Connect, &'static str> {
+    if !connection.traits.tools {
+        return Err("Nobody has said that this model can use tools, so nobody could help it. Nothing was sent.");
+    }
+    let known = connection.payer.clone().zip(choice).zip(services).filter(|_| connection.party.is_some());
+    let Some(((payer, choice), services)) = known else {
+        return Err(
+            "Lemma cannot tell this account or key from another one, so nobody can help here. Nothing was sent.",
+        );
+    };
+    Ok(Arc::new(move || {
+        payer.check().ok()?;
+        Some(connect::connect(&services, payer.clone(), &choice))
+    }))
 }
 
 /// What the model needs to run programs. Nobody gets less than they have asked for without knowing.
@@ -409,8 +456,8 @@ fn settle(services: &Services) {
 /// Everything that a run needs besides its prompt.
 struct Ready {
     connection: Connection,
-    /// The model that is asked. The demo has none.
-    model: Option<String>,
+    /// The model that is asked, and how. The demo has none.
+    choice: Option<Choice>,
     limits: Limits,
     /// They have to outlive the connection.
     services: Option<Arc<Services>>,
@@ -419,7 +466,8 @@ struct Ready {
 /// The connection that was chosen before, with the model and the effort that this run is to have.
 fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<Ready, String> {
     let limits = |preset: Preset| {
-        let usual = if options.mode == Mode::Usual { Limits::standard(false) } else { preset.limits() };
+        let is_plain = options.mode == Mode::Usual && !options.delegation;
+        let usual = if is_plain { Limits::standard(false) } else { preset.limits() };
         Limits {
             requests: options.requests.unwrap_or(usual.requests),
             time: options.time.or(usual.time),
@@ -429,7 +477,7 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
     #[cfg(feature = "demo")]
     if options.demo {
         let limits = Limits { cost: None, ..limits(Preset::default()) };
-        return Ok(Ready { connection: connect::demo(), model: None, limits, services: None });
+        return Ok(Ready { connection: connect::demo(), choice: None, limits, services: None });
     }
     let services = shared(services().map_err(|_| NO_PLACE)?);
     if options.mode == Mode::Native && !services.native {
@@ -441,7 +489,13 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
         connect::chosen(&services, options.wish).map_err(|failure| explain(options.wish.vendor, failure))?;
     let vendor = Some(auth.vendor());
     let choice = choice.with(auth.vendor(), options.model.as_deref(), options.effort);
-    let connection = connect::open(&services, auth, &choice).map_err(|failure| explain(vendor, failure))?;
+    let mut payer =
+        Payer::open(&services, auth, choice.account.as_deref()).map_err(|failure| explain(vendor, failure))?;
+    if options.delegation {
+        // Everybody who helps has to be able to tell that they have the same payer.
+        payer.identify().map_err(|failure| explain(vendor, failure))?;
+    }
+    let connection = connect::connect(&services, payer, &choice);
     let refused = |code| Err::<(), _>(screen::failure(code, None, vendor, Place::Shell));
     if connection.rejected_effort.is_some() && options.mode != Mode::Native {
         // Only whoever has named a model and no effort can have meant something else than what was saved.
@@ -465,7 +519,7 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
         limits.cost = None;
     }
     connection.searches(options.web, options.mode, &limits).or_else(refused)?;
-    Ok(Ready { connection, model: Some(choice.model), limits, services: Some(services) })
+    Ok(Ready { connection, choice: Some(choice), limits, services: Some(services) })
 }
 
 fn read_prompt(input: impl Read) -> Result<String, &'static str> {
@@ -820,6 +874,7 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
             "--usage" => options.usage = true,
             "--compute" => options.compute = true,
             "--lean" => options.lean = true,
+            "--delegation" => options.delegation = true,
             "--demo" => options.demo = has_demo()?,
             "--persist" | "--native-persist" => {
                 let mode = if name == "--persist" { Mode::Persist } else { Mode::Native };
@@ -831,6 +886,9 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
             "-h" | "--help" => return Ok(Command::Help),
             _ => return Err(unexpected(&argument)),
         }
+    }
+    if options.delegation && (options.demo || options.mode == Mode::Native) {
+        return Err("--delegation works neither with the demo nor with --native-persist.".into());
     }
     if options.lean && !options.compute {
         return Err("--lean works together with --compute, because Lean runs what is in a proof.".into());

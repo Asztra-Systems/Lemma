@@ -2,18 +2,19 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::cancel::{Cancel, lock};
+use crate::cancel::{Cancel, OnTrip, lock};
 use crate::context::{self, Finding, Frame, NOTE, RECALL, Recalled, Room, Task, noted};
 use crate::http::Course;
 use crate::price::{self, Tariff};
 use crate::provider::Thoughts;
+use crate::purse::{Seat, Share};
 use crate::store;
 use crate::turn::{Bound, Grant, Hold, Idle, Next, Reason, Report, Step, Turn};
 use crate::web::{Act, Counts, Research, Web};
@@ -36,6 +37,9 @@ pub const ONLY_WORDS: &str = "Lemma note: your last replies have kept notes or c
     The notes are safe. Your next reply has to be words, without a call, so work on the question in it: what you can \
     establish now, what fails and why, and what is still open. After that, or once the user has written again, you can \
     use your tools as before, also to report an answer that is complete.";
+/// Comes with the last request of somebody who shares what the question may use. Without it, that would end in a call.
+pub const LAST_WORDS: &str = "Lemma note: this is your last request for this. Your reply has to be words, without a call. \
+    Write down what you have established, how, and what is still open.";
 /// Follows a reply that has not come to its end, once somebody goes on with the question all the same.
 pub const CUT_OFF: &str = "Lemma note: your last reply broke off before it was complete, and nothing of it is part of \
     this conversation. Go on with the question from what stands above, without repeating work that is there already.";
@@ -85,7 +89,19 @@ pub const LAST_ONE: &str = "Lemma note: this is the last request that this quest
     about what comes next. So write your whole answer to the user in this reply, as the final answer and not as a \
     remark, from your notes and from what you have read, with the address of each source. Say which parts are not \
     settled and what you have not seen in a source yourself. Look something up only if the answer cannot do without it.";
-/// Follows [`LAST_ONE`].
+/// How both of these begin.
+const IS_LAST: &str = "Lemma note: this is the last request that this question has for now";
+/// The same if nobody has looked anything up. Whoever begins one more program with the last request never sees what it says.
+pub const LAST_OF_ALL: &str = "Lemma note: this is the last request that this question has for now, whatever is said above \
+    about what comes next. What a call brings now would come too late for your answer. So write your whole answer to the \
+    user in this reply, as the final answer and not as a remark, from what you have established so far. Say which parts \
+    are not settled, and cite the evidence ID of every check that you rely on.";
+/// Takes that back once there are more, or the model would go on as if it had to end now. How many follows it.
+const MORE_AGAIN: &str = "Lemma note: this question may use more requests again, so what was said about the last one no \
+    longer applies. Go on with the question from what stands above. Requests left, including this one: ";
+/// How a note about [another attempt](another_attempt) begins, which says how many are left as well.
+const STILL_OPEN: &str = "Lemma note: the user's message is still open after attempt ";
+/// Follows [`LAST_ONE`] and [`LAST_OF_ALL`].
 const REPORT_AFTER: &str = " Call report after your answer.";
 /// The same for a model that [cannot answer next to a call](Provider::answers_beside_calls).
 const ANSWER_ALONE: &str = " Call no function in this reply, neither note nor report nor any other, because then your \
@@ -378,12 +394,25 @@ impl Conversation {
     fn untold_order(&self, web: Web, persist: bool, order: &'static str) -> Option<&'static str> {
         let active = self.active();
         let mut notes = active.iter().rev().filter_map(|item| match item {
-            Item::Guidance(said) if said.starts_with(LAST_ONE) => Some(LAST_ONE),
+            Item::Guidance(said) if said.starts_with(IS_LAST) => Some(IS_LAST),
             Item::Guidance(said) => [PERSIST_ON, PERSIST_OFF, order].into_iter().find(|note| said == note),
             _ => None,
         });
         let can_tell = self.can_report() && !matches!(active.last(), Some(Item::Model(_)));
         Some(order).filter(|_| persist && web.is_on() && can_tell && notes.next() != Some(order))
+    }
+
+    /// Whether the newest word about how much this question may use is that the model has to end now.
+    fn is_told_to_end(&self) -> bool {
+        let active = self.active();
+        let said = active.iter().enumerate().rev().find_map(|(index, item)| match item {
+            Item::Guidance(said) if said.starts_with(IS_LAST) || said == LAST_WORDS => Some(true),
+            Item::Guidance(said) if said.starts_with(MORE_AGAIN) || said.starts_with(STILL_OPEN) => Some(false),
+            // Whatever stands before it was about another question.
+            Item::User(_) if !is_added(active, index) => Some(false),
+            _ => None,
+        });
+        said == Some(true)
     }
 
     /// Whether this window offers something to report with that can say what became of an addition.
@@ -763,6 +792,9 @@ pub trait Tools: Send + Sync {
     fn findings(&self) -> Option<String> {
         None
     }
+
+    /// The run is about to end or, if it is open, to be paused. Once this returns, nothing works for it any more.
+    fn leave(&self, _is_open: bool) {}
 }
 
 impl<T: Checker> Tools for T {
@@ -943,7 +975,10 @@ pub struct Outcome {
     pub is_unresolved: bool,
     /// What it has cost or may still turn out to cost. Missing if there are no prices.
     pub cost: Option<i64>,
+    /// Those of everybody who has worked on the question.
     pub requests: u32,
+    /// How many of them were sent by somebody who helped.
+    pub helped: u32,
     pub checks: u32,
     pub attempts: u32,
     pub idle: Idle,
@@ -1191,8 +1226,7 @@ impl Work {
         let at = |index: usize| *before + index as u64 + 1;
         for index in (0..items.len()).rev().filter(|index| matches!(items[*index], Item::User(_))) {
             self.question = at(index);
-            let is_added = matches!(index.checked_sub(1).map(|before| &items[before]), Some(Item::Guidance(note)) if note.starts_with(AMENDED));
-            if !is_added {
+            if !is_added(items, index) {
                 return;
             }
             // Nobody was asked about it then, so nobody has said how they dealt with it.
@@ -1440,9 +1474,15 @@ pub struct Control {
     hand: Mutex<Hand>,
     admitted: Condvar,
     clock: Clock,
-    requests: AtomicU32,
     attempts: AtomicU32,
-    spent: AtomicI64,
+    /// What this run and everybody who helps it have used.
+    seat: Seat,
+    /// Whoever this run works for. It may never do more than they may.
+    lead: Option<Arc<Control>>,
+    /// How often the user had added something when this began to help. Once there is more, nothing further begins here.
+    additions: u32,
+    /// Ends what this run is doing once that of the other one is ended.
+    _bell: Option<OnTrip>,
     /// One moment, and the time of day in milliseconds since 1970 that it had. Nothing that happens to the time of day
     /// later changes how much time has passed.
     began: (Instant, i64),
@@ -1456,8 +1496,14 @@ struct Hand {
     amendments: Vec<String>,
     /// Nothing can reach the run any more.
     is_over: bool,
-    /// A request or a check has been allowed, and has not begun yet.
-    is_admitting: bool,
+    /// How many requests and checks have been allowed, and have not begun yet. Those of helpers count here as well.
+    admitting: u32,
+    /// Nothing further begins. What has begun still counts.
+    is_last: bool,
+    /// How often somebody has added something.
+    additions: u32,
+    /// Somebody who helps cannot go on before the user has decided something.
+    is_asking: bool,
 }
 
 impl Control {
@@ -1475,17 +1521,146 @@ impl Control {
     /// Goes on with what was allowed before, and with what no request contained by then. The time of day counts from one
     /// moment on.
     pub fn with(grant: Grant, amendments: Vec<String>, clock: Clock, began: (Instant, i64)) -> Self {
-        let hand = Hand { grant, is_native: false, amendments, is_over: false, is_admitting: false };
+        let hand = Hand {
+            grant,
+            is_native: false,
+            amendments,
+            is_over: false,
+            admitting: 0,
+            is_last: false,
+            additions: 0,
+            is_asking: false,
+        };
         Self {
             began,
             cancel: Cancel::default(),
             hand: Mutex::new(hand),
             admitted: Condvar::new(),
             clock,
-            requests: AtomicU32::new(0),
             attempts: AtomicU32::new(1),
-            spent: AtomicI64::new(0),
+            seat: Seat::new(),
+            lead: None,
+            additions: 0,
+            _bell: None,
         }
+    }
+
+    /// For somebody who works for this run and has used this much already. They may do what this run may at that moment, and look
+    /// around in public only if they are told so. Whatever they use is gone for this run too. They work on the question as it was
+    /// after so many additions, and begin nothing more once there is another one.
+    pub fn helper(self: &Arc<Self>, used: Share, web: Web, additions: u32) -> Self {
+        let grant = Grant { web, ..Grant::new(false, u32::MAX, None) };
+        let control = Self::with(grant, Vec::new(), self.clock.clone(), self.began);
+        let cancel = control.cancel.clone();
+        let bell = self.cancel.on_trip(move || cancel.trip());
+        Self { seat: self.seat.beside(used), lead: Some(self.clone()), _bell: Some(bell), additions, ..control }
+    }
+
+    /// Takes down what this run has used before, for everybody who looks at that before it goes on itself.
+    pub fn has_used(&self, used: Share) {
+        self.seat.book(used);
+    }
+
+    /// Takes down what somebody has used who has helped before and does not any more.
+    pub fn include(&self, used: Share) {
+        self.seat.beside(used).leave();
+    }
+
+    /// Whoever helped is done, and leaves the rest to the others.
+    pub fn leave(&self) {
+        self.seat.leave();
+    }
+
+    /// What everybody else who works on the question has used, or nothing for whoever helps.
+    pub fn helped(&self) -> Share {
+        if self.lead.is_some() { Share::default() } else { self.seat.others_used() }
+    }
+
+    /// How many requests somebody could still use who begins to help now.
+    pub fn spare(&self) -> u32 {
+        self.seat.spare(self.grant().requests)
+    }
+
+    /// How often somebody has added something to the question since this run began or went on.
+    pub fn additions(&self) -> u32 {
+        lock(&self.hand).additions
+    }
+
+    /// Pauses the run because somebody who helps needs a decision of the user.
+    pub fn ask_for_helper(&self) {
+        lock(&self.hand).is_asking = true;
+    }
+
+    /// Whether the user has paused the run, and not only somebody who helps and has to ask something.
+    pub fn is_held(&self) -> bool {
+        lock(&self.hand).grant.paused
+    }
+
+    /// Whether the user has changed the question since this began to help with it.
+    pub fn is_outdated(&self) -> bool {
+        self.lead.as_ref().is_some_and(|lead| lock(&lead.hand).additions != self.additions)
+    }
+
+    fn is_asking(&self) -> bool {
+        lock(&self.hand).is_asking
+    }
+
+    /// Whether more than one run works on the question, or has.
+    fn has_company(&self) -> bool {
+        self.lead.is_some() || self.seat.is_shared()
+    }
+
+    /// Whether this one is to begin nothing more, whatever is left.
+    fn is_last(&self, lead: Option<&Hand>, own: &Hand) -> bool {
+        own.is_last || lead.is_some_and(|lead| lead.additions != self.additions)
+    }
+
+    /// Lets nothing further begin for a helper, whatever it still has. What has begun comes to its end and counts.
+    pub fn wind_up(&self) {
+        lock(&self.hand).is_last = true;
+    }
+
+    /// Everything that somebody can change, always in this order: first what whoever this run works for has, then its own.
+    fn hands(&self) -> (Option<MutexGuard<'_, Hand>>, MutexGuard<'_, Hand>) {
+        let lead = self.lead.as_ref().map(|lead| lock(&lead.hand));
+        (lead, lock(&self.hand))
+    }
+
+    /// What this run may do. A helper may do nothing that whoever it works for may not.
+    fn terms(lead: Option<&Hand>, own: &Hand) -> Grant {
+        let grant = Grant { paused: own.grant.paused || own.is_asking, ..own.grant.clone() };
+        let Some(Hand { grant: lead, is_asking, .. }) = lead else { return grant };
+        Grant {
+            requests: lead.requests,
+            deadline: lead.deadline,
+            cost: lead.cost,
+            alone: lead.alone,
+            consent: lead.consent,
+            stopped: grant.stopped || lead.stopped,
+            paused: grant.paused || lead.paused || *is_asking,
+            web: grant.web.min(lead.web),
+            ..grant
+        }
+    }
+
+    /// With how many requests this run alone is at its end.
+    fn most(&self, turn: &Turn, is_last: bool, terms: &Grant) -> u32 {
+        if is_last { turn.requests } else { self.seat.limit(terms.requests) }
+    }
+
+    /// What the run itself may do, with the number of requests that the others leave it.
+    fn own_grant(&self, turn: &Turn) -> Grant {
+        let (lead, hand) = self.hands();
+        let grant = Self::terms(lead.as_deref(), &hand);
+        let is_last = self.is_last(lead.as_deref(), &hand);
+        Grant { requests: self.most(turn, is_last, &grant), amended: !hand.amendments.is_empty(), ..grant }
+    }
+
+    /// Takes down what the run has used so far.
+    fn book(&self, work: &Work) {
+        let (requests, spent, is_uncounted, is_overrun) =
+            (work.turn.requests, work.spent, work.is_uncounted, work.is_overrun);
+        self.seat.book(Share { requests, spent, is_uncounted, is_overrun, ..Share::default() });
     }
 
     /// The time of day, in milliseconds since 1970.
@@ -1544,6 +1719,7 @@ impl Control {
             return false;
         }
         hand.amendments.push(text.to_owned());
+        hand.additions += 1;
         // Nobody has agreed that this question goes on alone.
         hand.grant.consent = None;
         true
@@ -1571,40 +1747,54 @@ impl Control {
         lock(&self.hand).is_over
     }
 
+    /// What the question may do. Its requests are those of everybody who works on it.
     pub fn grant(&self) -> Grant {
-        let hand = lock(&self.hand);
-        Grant { amended: !hand.amendments.is_empty(), ..hand.grant.clone() }
+        let (lead, hand) = self.hands();
+        let amended = !hand.amendments.is_empty() || self.is_last(lead.as_deref(), &hand);
+        Grant { amended, ..Self::terms(lead.as_deref(), &hand) }
     }
 
     /// Waits until a request that was allowed before is kept as sent, and until a check that was allowed has begun.
     /// Whoever changes something and then waits here can say that nothing begins any more in spite of it.
     pub fn admitted(&self) {
-        drop(self.admitted.wait_while(lock(&self.hand), |hand| hand.is_admitting));
+        drop(self.admitted.wait_while(lock(&self.hand), |hand| hand.admitting > 0));
     }
 
     /// Whether an action that was allowed before is still allowed, and still for the same question.
     fn still_admits(&self, turn: &mut Turn) -> bool {
         let now = (self.clock)();
-        let hand = lock(&self.hand);
-        hand.amendments.is_empty() && turn.admit(&hand.grant, now) == Next::Check
+        let (lead, hand) = self.hands();
+        let is_current = hand.amendments.is_empty() && !self.is_last(lead.as_deref(), &hand);
+        is_current && turn.admit(&Self::terms(lead.as_deref(), &hand), now) == Next::Check
     }
 
     /// Whether a request that was allowed before is still allowed. If the user has added something by now, another one
     /// goes instead that contains it, as long as there can be another.
     fn still_lets_go(&self, turn: &Turn) -> bool {
         let now = (self.clock)();
-        let hand = lock(&self.hand);
-        let is_current = hand.amendments.is_empty() || turn.requests >= hand.grant.requests;
-        is_current && turn.still_lets_go(&hand.grant, now)
+        let (lead, hand) = self.hands();
+        let terms = Self::terms(lead.as_deref(), &hand);
+        if self.is_last(lead.as_deref(), &hand) {
+            return false;
+        }
+        let is_current = hand.amendments.is_empty() || turn.requests >= self.most(turn, false, &terms);
+        is_current && turn.still_lets_go(&terms, now)
     }
 
-    /// Takes back what an admitted request could not contain.
+    /// Takes back the admission of a request that must not leave after all, with what it could not contain.
+    fn take_back(&self, work: &mut Work, next: Next, amendments: Vec<String>) {
+        work.turn.withdraw(next);
+        self.give_back(amendments);
+        self.book(work);
+    }
+
     fn give_back(&self, amendments: Vec<String>) {
         lock(&self.hand).amendments.splice(0..0, amendments);
     }
 
     fn is_stopped(&self) -> bool {
-        lock(&self.hand).grant.stopped
+        let (lead, hand) = self.hands();
+        hand.grant.stopped || lead.is_some_and(|lead| lead.grant.stopped)
     }
 
     pub fn cancel(&self) -> &Cancel {
@@ -1615,43 +1805,48 @@ impl Control {
         (self.clock)()
     }
 
-    /// How many requests the run has been allowed to send so far.
+    /// How many requests everybody who works on the question has been allowed to send so far.
     pub fn requests(&self) -> u32 {
-        self.requests.load(Ordering::SeqCst)
+        self.seat.total().requests
     }
 
     /// Which attempt this is, and what everything so far has cost or may still turn out to cost.
     pub fn progress(&self) -> (u32, i64) {
-        (self.attempts.load(Ordering::SeqCst), self.spent.load(Ordering::SeqCst))
+        let all = self.seat.total();
+        (self.attempts.load(Ordering::SeqCst), all.spent - all.aside)
     }
 
     /// Returns false if the user has stopped the run. Then the step does not count any more.
     fn take(&self, turn: &mut Turn, step: Step<'_>) -> bool {
-        let hand = lock(&self.hand);
-        if !hand.grant.stopped {
-            turn.take(step, hand.grant.persist);
+        let (lead, hand) = self.hands();
+        let grant = Self::terms(lead.as_deref(), &hand);
+        if !grant.stopped {
+            turn.take(step, grant.persist);
         }
-        !hand.grant.stopped
+        !grant.stopped
     }
 
     /// Admission happens under the same lock as Stop and every other control. Also returns the amendments that the
     /// admitted request has to contain.
     fn admit(&self, turn: &mut Turn) -> (Next, Vec<String>) {
         let now = (self.clock)();
-        let mut hand = lock(&self.hand);
+        let (mut lead, mut hand) = self.hands();
         hand.grant.amended = !hand.amendments.is_empty();
-        let next = turn.admit(&hand.grant, now);
-        self.requests.store(turn.requests, Ordering::SeqCst);
+        let grant = Self::terms(lead.as_deref(), &hand);
+        let is_last = self.is_last(lead.as_deref(), &hand);
+        let next = self.seat.admit(grant.requests, |most| {
+            let requests = if is_last { turn.requests } else { most };
+            let next = turn.admit(&Grant { requests, ..grant }, now);
+            (next, turn.requests)
+        });
         self.attempts.store(turn.attempts, Ordering::SeqCst);
+        if matches!(next, Next::Sample | Next::Attempt | Next::Check) {
+            hand.admitting += 1;
+            lead.iter_mut().for_each(|lead| lead.admitting += 1);
+        }
         match next {
-            Next::Sample | Next::Attempt => {
-                hand.is_admitting = true;
-                (next, std::mem::take(&mut hand.amendments))
-            }
-            Next::Check => {
-                hand.is_admitting = true;
-                (next, Vec::new())
-            }
+            Next::Sample | Next::Attempt => (next, std::mem::take(&mut hand.amendments)),
+            Next::Check => (next, Vec::new()),
             Next::Finish(_) | Next::Hold(_) => {
                 hand.is_over = true;
                 (next, Vec::new())
@@ -1665,8 +1860,10 @@ struct Admission<'a>(&'a Control);
 
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
-        lock(&self.0.hand).is_admitting = false;
-        self.0.admitted.notify_all();
+        for control in [Some(self.0), self.0.lead.as_deref()].into_iter().flatten() {
+            lock(&control.hand).admitting -= 1;
+            control.admitted.notify_all();
+        }
     }
 }
 
@@ -1722,7 +1919,7 @@ pub fn go_on(
     let can_shrink =
         |conversation: &Conversation, work: &Work| context::is_full(conversation, &work.task(false), 0, &room, true);
     let read = |first, last| journal.map_or(Ok(Vec::new()), |journal| journal.read(first, last));
-    control.spent.store(work.spent, Ordering::SeqCst);
+    control.book(&work);
     let recovers = journal.is_some_and(Journal::recovers);
     let mut settled: Option<Settled> = None;
     let keep = |conversation: &mut Conversation, work: &Work, turned_out: &mut Option<Settled>, sends, ends| {
@@ -1799,6 +1996,8 @@ pub fn go_on(
                 is_open = true;
                 let code = match hold {
                     Hold::Resume if control.cancel.tripped() => "interrupted",
+                    // Whoever has paused it says when it goes on. The helper asks again then.
+                    Hold::Resume if control.is_asking() && !control.is_held() => "approval_required",
                     Hold::Resume => "held",
                     Hold::Consent => "consent_required",
                 };
@@ -1809,8 +2008,7 @@ pub fn go_on(
                 let admission = Admission(control);
                 if let Some(host) = checker.filter(|checker| !is_current && checker.is_shared()) {
                     // This can take a while, and nobody has to wait for it who changes something.
-                    work.turn.withdraw(next);
-                    control.give_back(amendments);
+                    control.take_back(&mut work, next, amendments);
                     drop(admission);
                     // Whoever has called it off can want the request after all, and then it begins again.
                     is_current = host.look(control);
@@ -1820,11 +2018,10 @@ pub fn go_on(
                     continue;
                 }
                 is_current = false;
-                let grant = control.grant();
+                let grant = control.own_grant(&work.turn);
                 let is_late = !work.renews && work.cutoff.is_some_and(|cutoff| cutoff - LEAD <= control.time());
                 if work.is_native && (native.is_none() || is_late) {
-                    work.turn.withdraw(next);
-                    control.give_back(amendments);
+                    control.take_back(&mut work, next, amendments);
                     is_open = recovers;
                     if native.is_none() {
                         break (Reason::Paused, Some("native_unsupported".into()));
@@ -1834,7 +2031,10 @@ pub fn go_on(
                     break (Reason::Incomplete, Some(OUT_OF_TIME.into()));
                 }
                 let (number, attempt) = (work.turn.requests, work.turn.attempts);
-                let owes_words = work.turn.owes_words();
+                let is_idle = work.turn.owes_words();
+                // Whoever shares with somebody has to come to an end with what is left, and nobody else says so.
+                let is_at_end = control.has_company() && !grant.persist && number >= grant.requests && !work.is_halfway;
+                let owes_words = is_idle || is_at_end;
                 // Whatever was said without the web keeps it away from here on, whoever allows it later.
                 conversation.mood.sealed |= !grant.web.is_on();
                 let allows = |web: Web| {
@@ -1852,8 +2052,14 @@ pub fn go_on(
                 // is as good as gone even if the web is off by now.
                 let has_order =
                     || conversation.active().iter().any(|item| matches!(item, Item::Guidance(said) if said == order));
-                let is_last = grant.persist && !owes_words && number >= grant.requests && (web.is_on() || has_order());
-                let last_one = is_last.then(|| last_one(provider.answers_beside_calls()));
+                let is_last = grant.persist && number >= grant.requests && !work.is_halfway;
+                let last_one_of = |note| last_one_of(note, provider.answers_beside_calls() && !owes_words);
+                let mut last_one = match is_last {
+                    true if !owes_words && (web.is_on() || has_order()) => Some(last_one_of(LAST_ONE)),
+                    // Whoever has reported is only to answer, and knows that.
+                    true if owes_words || !work.turn.has_reported() => Some(last_one_of(LAST_OF_ALL)),
+                    _ => None,
+                };
                 let attempts_again = (next == Next::Attempt)
                     .then(|| another_attempt(&work.turn, &grant, ending, control.now(), work.last_check.as_deref()));
                 // Everything that the request will contain besides, with room for the notes about an addition.
@@ -1868,7 +2074,10 @@ pub fn go_on(
                 let is_new = conversation.untold(web, owes_words);
                 coming += is_new.or(web.is_on().then_some(WEB_ON)).map_or(0, |note| note.len() as u64);
                 coming += if web.is_on() && grant.persist { order.len() as u64 } else { 0 };
-                coming += last_one.as_ref().map_or(0, |note| note.len() as u64);
+                // In a new window it can come after all.
+                let longest = LAST_ONE.len().max(LAST_OF_ALL.len()) + ANSWER_ALONE.len();
+                coming += if is_last { longest as u64 } else { 0 };
+                coming += if conversation.is_told_to_end() { MORE_AGAIN.len() as u64 } else { 0 };
                 let served = checker.map(Tools::tools).unwrap_or_default();
                 let task =
                     context::Task { changes: !amendments.is_empty(), served: &served, ..work.task(grant.persist) };
@@ -1876,8 +2085,7 @@ pub fn go_on(
                     conversation.frame.is_spoilt() || context::is_full(conversation, &task, coming, &room, is_tight);
                 if has_rolled {
                     if let Err(failure) = context::roll(conversation, &task, &room, is_tight, &read) {
-                        work.turn.withdraw(next);
-                        control.give_back(amendments);
+                        control.take_back(&mut work, next, amendments);
                         is_open = true;
                         break (failure.reason, Some(failure.code));
                     }
@@ -1896,38 +2104,40 @@ pub fn go_on(
                     conversation.offer(tool);
                 }
                 if context::is_hopeless(conversation, coming, &room) {
-                    work.turn.withdraw(next);
-                    control.give_back(amendments);
+                    control.take_back(&mut work, next, amendments);
                     is_open = true;
                     break (Reason::Paused, Some("context_full".into()));
                 }
                 let (mut quote, mut earlier) = (None, None);
                 if let Some(cap) = grant.cost {
-                    if tariff.is_none() || work.is_uncounted {
-                        work.turn.withdraw(next);
-                        control.give_back(amendments);
+                    let all = control.seat.total();
+                    if tariff.is_none() || all.is_uncounted {
+                        control.take_back(&mut work, next, amendments);
                         is_open = true;
                         let code = if tariff.is_none() { "cost_unknown" } else { "cost_uncounted" };
                         break (Reason::Paused, Some(code.into()));
                     }
                     let input = conversation.weight() + coming + room.base;
-                    let left = cap.saturating_sub(work.spent);
                     let reads = native.map_or(1, |native| native.reads);
-                    let tariff = tariff.filter(|_| !work.is_overrun);
-                    let output = tariff.and_then(|tariff| tariff.output(left, input, room.output, reads));
-                    quote = output
-                        .zip(tariff)
-                        .and_then(|(output, tariff)| Some((output, tariff.worst(input, output, reads)?)));
+                    let tariff = tariff.filter(|_| !all.is_overrun);
+                    let short = price::LEAST_OUTPUT.min(room.output);
+                    let least = tariff.and_then(|tariff| tariff.worst(input, short, reads)).unwrap_or(0);
+                    quote = control.seat.reserve(cap, least, |left| {
+                        let tariff = tariff?;
+                        let output = tariff.output(left, input, room.output, reads)?;
+                        Some((output, tariff.worst(input, output, reads)?))
+                    });
                     if quote.is_none() {
                         control.give_back(amendments);
                         // No amount helps if nobody knows what a request can cost.
-                        is_open = recovers && !work.is_overrun;
+                        is_open = recovers && !all.is_overrun;
                         // Whoever cannot go on later must not begin again either.
                         if is_open {
                             work.turn.withdraw(next)
                         } else {
                             work.turn.exhaust(next)
                         }
+                        control.book(&work);
                         if work.said {
                             conversation.mood.unanswered = false;
                         }
@@ -1943,9 +2153,21 @@ pub fn go_on(
                     emit(Event::Attempt(work.turn.attempts));
                     work.spoken = false;
                 }
+                // Whoever has reported is only to answer, and nothing should sound as if there were more to do.
+                let is_free = number < grant.requests && !work.is_halfway && !work.turn.has_reported();
+                let has_more = is_free && conversation.is_told_to_end();
+                if has_more {
+                    conversation.note(format!("{MORE_AGAIN}{}.", grant.requests - number + 1));
+                }
+                // In a new window nothing says any more that only the answer is missing.
+                if has_rolled && is_last && last_one.is_none() {
+                    last_one = Some(last_one_of(LAST_OF_ALL));
+                }
                 if owes_words {
-                    let is_new = work.turn.withhold(can_withhold);
-                    if is_new || has_rolled {
+                    let is_new = is_idle && work.turn.withhold(can_withhold);
+                    if is_at_end {
+                        conversation.note(LAST_WORDS);
+                    } else if last_one.is_none() && (is_new || has_rolled || has_more) {
                         conversation.note(ONLY_WORDS);
                     }
                     if is_new && can_withhold {
@@ -1961,14 +2183,13 @@ pub fn go_on(
                 if let Some(note) = conversation.untold(web, owes_words) {
                     conversation.note(note);
                 }
-                let is_last = last_one.is_some();
                 let order = conversation.untold_order(web, grant.persist, order);
-                if let Some(note) = order.filter(|_| !work.is_halfway && !is_last) {
+                if let Some(note) = order.filter(|_| !work.is_halfway && last_one.is_none()) {
                     conversation.note(note);
                 }
                 add(conversation, &mut work, &amendments, grant.persist);
                 // An addition says something about a report as well, so this comes after it.
-                if let Some(note) = last_one.filter(|_| !work.is_halfway) {
+                if let Some(note) = last_one {
                     conversation.note(note);
                 }
                 if next == Next::Attempt || !amendments.is_empty() {
@@ -1998,15 +2219,16 @@ pub fn go_on(
                 work.said = false;
                 work.reserved = worst.unwrap_or(0);
                 work.spent += work.reserved;
-                control.spent.store(work.spent, Ordering::SeqCst);
+                control.book(&work);
                 if let Err(failure) = keep(conversation, &work, &mut settled, Some(sends), None) {
                     // Nothing has been sent, and what was kept before still says what to do.
                     work.settle(&Settled::unsent(number));
+                    control.book(&work);
                     (is_open, is_lost) = (true, true);
                     break (failure.reason, Some(failure.code));
                 }
                 // Keeping that can take a while, and somebody can have changed their mind.
-                let grant = control.grant();
+                let grant = control.own_grant(&work.turn);
                 // If there cannot be another one, this one goes without what was taken back. Only a response that waits for
                 // the web cannot go on like that.
                 let can_wait = work.turn.requests < grant.requests || work.is_halfway;
@@ -2015,7 +2237,7 @@ pub fn go_on(
                     let unsent = Settled { has_rolled, attempt, ..Settled::unsent(number) };
                     work.settle(&unsent);
                     work.cutoff = earlier;
-                    control.spent.store(work.spent, Ordering::SeqCst);
+                    control.book(&work);
                     emit(Event::Settled(&unsent, Asked::default()));
                     settled = Some(unsent);
                     continue;
@@ -2054,7 +2276,7 @@ pub fn go_on(
                     // Nothing has begun with it, so no time has either.
                     work.cutoff = earlier;
                 }
-                control.spent.store(work.spent, Ordering::SeqCst);
+                control.book(&work);
                 let calls = reply.as_ref().map_or(&[][..], |sample| &sample.calls);
                 let tools = checker.map(Tools::tools).unwrap_or_default();
                 emit(Event::Settled(&ended, Asked::of(calls, &tools)));
@@ -2415,6 +2637,7 @@ pub fn go_on(
         }
     };
     is_open &= journal.is_some();
+    checker.iter().for_each(|checker| checker.leave(is_open && !control.is_stopped()));
     let end = End { reason, code, detail, is_open };
     let mut finish = |conversation: &mut Conversation, work: &mut Work, end| {
         let outcome = finish(conversation, work, control, end, tariff.is_some(), emit);
@@ -2495,9 +2718,9 @@ fn finish(
 ) -> Outcome {
     let End { mut reason, mut code, mut detail, mut is_open } = end;
     let amendments = {
-        let mut hand = lock(&control.hand);
+        let (lead, mut hand) = control.hands();
         hand.is_over = true;
-        if hand.grant.stopped && (is_open || reason == Reason::Paused) {
+        if Control::terms(lead.as_deref(), &hand).stopped && (is_open || reason == Reason::Paused) {
             // Whoever has stopped it was told that this is the end, whatever it was about to wait for.
             (reason, code, detail, is_open) = (Reason::Stopped, None, None, false);
         }
@@ -2547,6 +2770,9 @@ fn finish(
         claims.collect::<Vec<_>>().join(" ")
     });
     let (answer, unaddressed) = (work.answer.clone(), work.unaddressed(conversation).len() as u32);
+    // Whoever leads answers for everything that the question has used.
+    let others = control.helped();
+    let is_uncounted = work.is_uncounted || others.is_uncounted;
     Outcome {
         reason,
         answer,
@@ -2555,10 +2781,11 @@ fn finish(
         evidence,
         claims: claims.filter(|claims| !claims.is_empty()),
         unaddressed,
-        is_overrun: work.is_overrun,
+        is_overrun: work.is_overrun || others.is_overrun,
         is_unresolved: work.is_unresolved,
-        cost: Some(work.spent).filter(|_| has_prices && !work.is_uncounted),
-        requests,
+        cost: Some(work.spent.saturating_add(others.spent)).filter(|_| has_prices && !is_uncounted),
+        requests: requests + others.requests,
+        helped: others.requests,
         checks,
         attempts,
         idle: work.turn.idle(),
@@ -2670,6 +2897,12 @@ fn is_about_history(failure: &Failure) -> bool {
         && !is_unwanted(failure)
 }
 
+/// Whether the user has added this message to a question that was there already.
+fn is_added(items: &[Item], index: usize) -> bool {
+    let before = index.checked_sub(1).map(|before| &items[before]);
+    matches!(before, Some(Item::Guidance(note)) if note.starts_with(AMENDED))
+}
+
 /// Puts additions into the history. They stay open until somebody has dealt with them.
 fn add(conversation: &mut Conversation, work: &mut Work, amendments: &[String], persist: bool) {
     for text in amendments {
@@ -2724,8 +2957,8 @@ fn answer_from_there(now: &Research, before: &Research, again: &str) -> String {
     format!("{ANSWER_FROM_THERE}{again}{opened}")
 }
 
-fn last_one(answers_beside_calls: bool) -> String {
-    format!("{LAST_ONE}{}", if answers_beside_calls { REPORT_AFTER } else { ANSWER_ALONE })
+fn last_one_of(note: &str, answers_beside_calls: bool) -> String {
+    format!("{note}{}", if answers_beside_calls { REPORT_AFTER } else { ANSWER_ALONE })
 }
 
 fn left_out_note(items: &[u64]) -> String {
@@ -2749,7 +2982,7 @@ fn shortened(summary: &str) -> String {
 
 fn another_attempt(turn: &Turn, grant: &Grant, ending: &str, now: Instant, last_check: Option<&str>) -> String {
     let left = grant.requests.saturating_sub(turn.requests) + 1;
-    let mut note = format!("Lemma note: the user's message is still open after attempt {}. ", turn.attempts - 1);
+    let mut note = format!("{STILL_OPEN}{}. ", turn.attempts - 1);
     match last_check {
         Some(summary) => note.push_str(&format!("The most recent check found: {summary}. ")),
         None => note.push_str("Nothing has been checked. "),
@@ -3381,6 +3614,42 @@ mod tests {
 
         fn read(&self, _: u64, _: u64) -> Result<Vec<(u64, Item)>, Failure> {
             Ok(Vec::new())
+        }
+    }
+
+    /// The user changes their mind about the question while a request of somebody who helps is being written down.
+    #[test]
+    fn a_helper_sends_nothing_that_whoever_leads_may_not_send_any_more() {
+        type Change = fn(&Control);
+        struct Meanwhile<'a>(&'a Control, Change);
+        impl Journal for Meanwhile<'_> {
+            fn keep(&self, entry: &Entry<'_>) -> Result<(), Failure> {
+                if entry.sends.is_some() {
+                    (self.1)(self.0);
+                }
+                Ok(())
+            }
+
+            fn read(&self, _: u64, _: u64) -> Result<Vec<(u64, Item)>, Failure> {
+                Ok(Vec::new())
+            }
+        }
+        let changes: [(Change, &[Web]); 5] = [
+            (|_| {}, &[Web::Live]),
+            (Control::stop, &[]),
+            (Control::pause, &[]),
+            (|lead| assert!(lead.amend("Only the odd ones.")), &[]),
+            // Another one goes that cannot search.
+            (|lead| lead.set_web(Web::Off), &[Web::Off]),
+        ];
+        for (at, (change, sent)) in changes.into_iter().enumerate() {
+            let lead = Arc::new(searching(false, Web::Live));
+            let control = lead.helper(Share::default(), Web::Live, 0);
+            let mut provider = Replay { searches: Some(Web::Live), ..Replay::default() }.say("Found.");
+            let journal = Meanwhile(&lead, change);
+            let job = Job { provider: &mut provider, checker: None, control: &control, journal: Some(&journal) };
+            let outcome = run(&mut Conversation::default(), "Look.".into(), job, &mut |_: Event<'_>| {});
+            assert_eq!(provider.web, sent, "{at}: {outcome:?}");
         }
     }
 
@@ -4135,6 +4404,204 @@ mod tests {
         }
     }
 
+    /// The same without the web: whoever begins one more program with the last request never sees what it says.
+    #[test]
+    fn whoever_has_one_request_left_is_told_to_answer_in_it() {
+        const WORDS: &str = "It is 12, and that there is no other is open.";
+        for (is_apart, persist, requests) in [(true, true, 2), (false, true, 2), (true, true, 3), (true, false, 2)] {
+            let mut provider = Replay { is_apart, ..Replay::default() }
+                .then(|_, _| Ok(noting("n1", "x = 12")))
+                .say(WORDS)
+                .then(|_, _| Ok(reporting("r1", "complete", "")))
+                .say(WORDS);
+            let control = control(persist);
+            lock(&control.hand).grant.requests = requests;
+            let mut conversation = Conversation::default();
+            let ran = drive(&mut conversation, &mut provider, &control);
+            let told = |request: usize| provider.seen[request].iter().filter(|item| item.contains(LAST_OF_ALL)).count();
+            let is_told = persist && requests == 2;
+            assert_eq!((told(0), told(1)), (0, usize::from(is_told)), "{is_apart} {persist} {requests}");
+            if is_told {
+                let last = provider.seen[1].last().unwrap();
+                let (call, none) = if is_apart { (ANSWER_ALONE, REPORT_AFTER) } else { (REPORT_AFTER, ANSWER_ALONE) };
+                assert!(last.contains(LAST_OF_ALL) && last.contains(call) && !last.contains(none), "{last}");
+                assert_eq!((ran.outcome.reason, ran.outcome.requests), (Reason::Limit(Bound::Requests), 2));
+                assert!(ran.outcome.draft.is_some_and(|draft| draft.is_whole));
+            }
+        }
+        // Whoever has to use words alone hears it as well, and not that there are tools again afterwards.
+        let limited = control(true);
+        lock(&limited.hand).grant.requests = 4;
+        let mut provider = Replay::default();
+        for id in ["n1", "n2", "n3"] {
+            provider = provider.then(move |_, _| Ok(noting(id, id)));
+        }
+        let mut provider = provider.say(WORDS);
+        drive(&mut Conversation::default(), &mut provider, &limited);
+        let last = &provider.seen[3];
+        assert!(last.last().unwrap().contains(LAST_OF_ALL) && last.last().unwrap().contains(ANSWER_ALONE), "{last:?}");
+        assert!(!last.iter().any(|item| item.contains(ONLY_WORDS)), "{last:?}");
+        // Whoever has reported knows already that only the answer is missing, and that settles the question.
+        let control = control(true);
+        lock(&control.hand).grant.requests = 2;
+        let mut provider = Replay::default().then(|_, _| Ok(reporting("r1", "complete", ""))).say(WORDS);
+        let ran = drive(&mut Conversation::default(), &mut provider, &control);
+        assert!(!provider.seen[1].iter().any(|item| item.contains(IS_LAST)));
+        assert_eq!((ran.outcome.reason, &*ran.outcome.answer), (Reason::Answered, WORDS));
+    }
+
+    /// Keeps the work, lets a question go on after a limit, and can pause right when a request is kept as sent.
+    struct Kept(Mutex<String>, Option<(Arc<Control>, u32)>);
+
+    impl Journal for Kept {
+        fn keep(&self, entry: &Entry<'_>) -> Result<(), Failure> {
+            *lock(&self.0) = serde_json::to_string(entry.work).unwrap();
+            if let (Some(sends), Some((control, at))) = (&entry.sends, &self.1)
+                && sends.number == *at
+            {
+                control.pause();
+            }
+            Ok(())
+        }
+
+        fn read(&self, _: u64, _: u64) -> Result<Vec<(u64, Item)>, Failure> {
+            Ok(Vec::new())
+        }
+
+        fn recovers(&self) -> bool {
+            true
+        }
+    }
+
+    fn kept() -> Kept {
+        Kept(Mutex::default(), None)
+    }
+
+    /// However the last request has ended, whoever gets more does not go on as if it had to end now.
+    #[test]
+    fn whoever_gets_more_requests_hears_that_the_last_one_was_not_the_last() {
+        let limits = || Limits { requests: 2, ..Limits::standard(true) };
+        for (how, is_apart) in ["call", "pause", "unsent", "lost", "answer", "amended"]
+            .into_iter()
+            .flat_map(|how| [(how, true), (how, false)])
+        {
+            let first = Arc::new(Control::new(true, limits()));
+            let journal = Kept(Mutex::default(), (how == "pause").then(|| (first.clone(), 2)));
+            let checker = Good::default();
+            let amends = first.clone();
+            let provider = Replay { is_apart, ..Replay::default() }.call("c1", "good");
+            let fails = |fate, reason, code| {
+                move |_: &Cancel, _: &mut dyn FnMut(Show<'_>)| Err(Failure { fate, ..Failure::new(reason, code) })
+            };
+            let mut provider = match how {
+                "call" => provider.call("c2", "good two"),
+                "unsent" => provider.then(fails(Fate::Unsent, Reason::Paused, "unreachable")),
+                "lost" => provider.then(fails(Fate::Unknown, Reason::Interrupted, "connection_lost")),
+                "amended" => provider.then(move |_, _| {
+                    assert!(amends.amend("And for odd n?"));
+                    Ok(asking("c2", "good two"))
+                }),
+                "answer" => provider.say("It is 12, and the rest is open."),
+                _ => provider,
+            };
+            let mut conversation = Conversation::default();
+            let job =
+                Job { provider: &mut provider, checker: Some(&checker), control: &first, journal: Some(&journal) };
+            let before = run(&mut conversation, "question".into(), job, &mut |_| {});
+            assert!(before.is_open, "{how}: {:?}", before.reason);
+            let work: Work = serde_json::from_str(&lock(&journal.0)).unwrap();
+            let grant = Grant::new(true, 12, Instant::now().checked_add(Duration::from_secs(600)));
+            let amendments = lock(&first.hand).amendments.clone();
+            let second = Control::with(grant, amendments, Arc::new(Instant::now), (Instant::now(), 0));
+            let mut provider = Replay { is_apart, ..Replay::default() }
+                .call("c3", "good three")
+                .say("Done.")
+                .say("Done.")
+                .say("Done.");
+            for _ in 0..6 {
+                provider = provider.say("Done.");
+            }
+            let job =
+                Job { provider: &mut provider, checker: Some(&checker), control: &second, journal: Some(&kept()) };
+            go_on(&mut conversation, work, job, &mut |_| {});
+            let newest = |seen: &[String]| {
+                let notes = [IS_LAST, MORE_AGAIN, STILL_OPEN];
+                seen.iter().rev().find_map(|item| notes.into_iter().find(|note| item.contains(note)))
+            };
+            let wanted = if how == "answer" { STILL_OPEN } else { MORE_AGAIN };
+            assert_eq!(newest(&provider.seen[0]), Some(wanted), "{how} {is_apart}: {:?}", provider.seen[0]);
+            // It is said once.
+            let count = provider.seen[1].iter().filter(|item| item.contains(MORE_AGAIN)).count();
+            assert_eq!(count, usize::from(how != "answer"), "{how} {is_apart}");
+        }
+        // Whoever owes words still owes them, and whoever has reported is only to answer.
+        for has_reported in [false, true] {
+            let requests = if has_reported { 2 } else { 4 };
+            let first = Arc::new(Control::new(true, Limits { requests, ..limits() }));
+            let mut provider = Replay { is_apart: true, ..Replay::default() };
+            provider = match has_reported {
+                true => provider.call("c1", "good").then(|_, _| Ok(reporting("r1", "complete", ""))),
+                false => ["n1", "n2", "n3"]
+                    .into_iter()
+                    .fold(provider, |provider, id| provider.then(move |_, _| Ok(noting(id, id))))
+                    .then(|_, _| Err(Failure { fate: Fate::Unsent, ..Failure::new(Reason::Paused, "unreachable") })),
+            };
+            let (mut conversation, journal, checker) = (Conversation::default(), kept(), Good::default());
+            let job =
+                Job { provider: &mut provider, checker: Some(&checker), control: &first, journal: Some(&journal) };
+            let before = run(&mut conversation, "question".into(), job, &mut |_| {});
+            assert!(before.is_open && provider.seen.last().unwrap().iter().any(|item| item.contains(LAST_OF_ALL)));
+            let work: Work = serde_json::from_str(&lock(&journal.0)).unwrap();
+            let grant = Grant::new(true, 12, Instant::now().checked_add(Duration::from_secs(600)));
+            let second = Control::with(grant, Vec::new(), Arc::new(Instant::now), (Instant::now(), 0));
+            let mut provider = Replay { is_apart: true, ..Replay::default() }.say("It is 12.");
+            for _ in 0..9 {
+                provider = provider.say("It is 12.");
+            }
+            let job =
+                Job { provider: &mut provider, checker: Some(&checker), control: &second, journal: Some(&journal) };
+            let after = go_on(&mut conversation, work, job, &mut |_| {});
+            let at = |note: &str| provider.seen[0].iter().rposition(|item| item.contains(note));
+            if has_reported {
+                assert_eq!((at(MORE_AGAIN), after.reason, provider.seen.len()), (None, Reason::Answered, 1));
+            } else {
+                assert!(at(MORE_AGAIN).is_some() && at(ONLY_WORDS) > at(MORE_AGAIN), "{:?}", provider.seen[0]);
+            }
+        }
+        // Another question has nothing to do with it.
+        let mut conversation = Conversation::default();
+        let short = Control::new(true, Limits { requests: 1, ..limits() });
+        drive(&mut conversation, &mut Replay::default().say("It is 12."), &short);
+        let mut provider = Replay::default().then(|_, _| Ok(reporting("r1", "complete", "It is 13.")));
+        ask(&mut conversation, "another", &mut provider, &Control::new(true, limits()));
+        assert!(!provider.seen[0].iter().any(|item| item.contains(MORE_AGAIN)), "{:?}", provider.seen[0]);
+    }
+
+    /// In a new window a report is only quoted, so nothing there says that only the answer is missing.
+    #[test]
+    fn whoever_has_reported_hears_of_the_last_request_in_a_new_window() {
+        let limits = Limits { requests: 2, ..Limits::standard(true) };
+        let first = Arc::new(Control::new(true, limits));
+        let (journal, held) = (kept(), first.clone());
+        let mut provider = Replay { is_apart: true, ..Replay::default() }.then(move |_, _| {
+            held.pause();
+            Ok(reporting("r1", "complete", ""))
+        });
+        let mut conversation = Conversation::default();
+        let job = Job { provider: &mut provider, checker: None, control: &first, journal: Some(&journal) };
+        run(&mut conversation, "question".into(), job, &mut |_| {});
+        let last = conversation.last();
+        conversation.frame.spoil(last);
+        let work: Work = serde_json::from_str(&lock(&journal.0)).unwrap();
+        let grant = Grant::new(true, 2, Instant::now().checked_add(Duration::from_secs(600)));
+        let second = Control::with(grant, Vec::new(), Arc::new(Instant::now), (Instant::now(), 0));
+        let mut provider = Replay { is_apart: true, ..Replay::default() }.say("It is 12.");
+        let job = Job { provider: &mut provider, checker: None, control: &second, journal: Some(&journal) };
+        let ran = go_on(&mut conversation, work, job, &mut |_| {});
+        assert!(provider.seen[0].last().unwrap().contains(LAST_OF_ALL), "{:?}", provider.seen[0]);
+        assert_eq!((ran.reason, &*ran.answer), (Reason::Answered, "It is 12."));
+    }
+
     /// What was read is gone all the same, and an addition says something about a report again.
     #[test]
     fn nothing_that_happens_before_the_last_request_makes_it_a_report() {
@@ -4162,6 +4629,7 @@ mod tests {
         drive(&mut Conversation::default(), &mut provider, &control);
         let count = |note: &str| provider.seen[0].iter().filter(|item| item.contains(note)).count();
         assert_eq!((count(LAST_ONE), count(APART)), (1, 0));
+        assert!(LAST_ONE.starts_with(IS_LAST) && LAST_OF_ALL.starts_with(IS_LAST));
     }
 
     #[test]

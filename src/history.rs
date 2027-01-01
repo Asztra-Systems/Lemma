@@ -218,13 +218,17 @@ pub fn delete(services: &Services, demo: bool, id: &str, insist: bool) -> i32 {
             saved => saved?,
         };
         let held = store.hold(&saved.id)?;
-        if !insist && holds(home, &saved.id)? {
-            return Err("has_artifacts");
+        // Those who have helped here have conversations of their own, which go with this one.
+        let all: Vec<String> = std::iter::once(saved.id.clone()).chain(store.hidden(&saved)?).collect();
+        for one in all.iter().filter(|_| !insist) {
+            if holds(home, one)? {
+                return Err("has_artifacts");
+            }
         }
         store.recover(&saved, &held)?;
         store.is_deletable(&saved, insist)?;
         // These go first. Without the conversation nobody could say what they belong to.
-        let kept = forget(home, &saved.id);
+        let kept = all.iter().map(|one| forget(home, one)).collect::<Result<Vec<_>, _>>();
         if let (Err(code), false) = (&kept, insist) {
             return Err(code);
         }

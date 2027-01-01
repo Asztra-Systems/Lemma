@@ -1180,7 +1180,17 @@ impl Compute {
         }
         notes.extend(self.files(&wanted.inputs, &wanted.outputs));
         let (seconds, memory, has_inputs) = (wanted.seconds, wanted.memory_gb << 30, !wanted.inputs.is_empty());
-        Waiting { about, language: "C++", code: wanted.code(), seconds, memory, has_inputs, is_own: false, notes }
+        Waiting {
+            who: None,
+            about,
+            language: "C++",
+            code: wanted.code(),
+            seconds,
+            memory,
+            has_inputs,
+            is_own: false,
+            notes,
+        }
     }
 }
 

@@ -85,7 +85,7 @@ mod here {
     }
 
     impl Said {
-        fn good(lines: Vec<String>) -> Self {
+        pub fn good(lines: Vec<String>) -> Self {
             Self { lines, code: 0, is_answer: true }
         }
 
@@ -263,29 +263,27 @@ mod here {
         }
     }
 
-    /// What was checked in a conversation, word for word.
-    pub fn checks(home: &Path, conversation: &str) -> Result<Said, Trouble> {
-        const NONE: &str = "Nothing was checked in this conversation by a checker of Lemma. That a program has run to its end \
-            is no check.";
+    /// What was checked in a conversation, word for word. First come those that say something, and then those that came to no result.
+    pub fn checks(home: &Path, conversation: &str) -> Result<[Vec<String>; 2], Trouble> {
+        let mut both = [Vec::new(), Vec::new()];
         if !Archive::exists(home).map_err(Trouble::new)? {
-            return Ok(Said::good(vec![NONE.into()]));
+            return Ok(both);
         }
         let archive = open(home).map_err(Trouble::new)?;
         let verdicts = archive.verdicts(Which::Conversation(conversation)).map_err(Trouble::new)?;
         let now = (store::wall())();
-        let mut lines = Vec::new();
         for verdict in &verdicts {
+            let lines = &mut both[usize::from(verdict.verdict == "inconclusive")];
             lines.push(format!("{} · {} · {}", verdict.id, word(verdict), since(now - verdict.created)));
             lines.extend(verdict_lines(verdict));
             lines.push(asked(&archive, verdict)?);
             lines.extend(proof_lines(&archive, verdict, 40)?);
             lines.push(String::new());
         }
-        if lines.is_empty() {
-            return Ok(Said::good(vec![NONE.into()]));
+        for lines in &mut both {
+            lines.pop();
         }
-        lines.push("This is what is on record. `lemma verify` with an ID does a check again.".into());
-        Ok(Said::good(lines))
+        Ok(both)
     }
 
     /// For which version of the question somebody has asked for it. After a change nobody knows whether it still matters.

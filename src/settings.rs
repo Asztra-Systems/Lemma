@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::connect::Auth;
 use crate::engine::Limits;
+use crate::helper::Delegation;
 use crate::price;
 use crate::provider::{Traits, Vendor};
 use crate::store::More;
@@ -38,6 +39,9 @@ pub struct Settings {
     /// Whether a model can use Lean in the terminal, see [`Settings::lean`].
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "word")]
     pub lean: Option<String>,
+    /// How far a model may have others help it in the terminal, see [`Settings::delegation`].
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "word")]
+    pub delegation: Option<String>,
 }
 
 /// The words for what a model may do by itself, from the most to the least.
@@ -156,6 +160,11 @@ impl Settings {
     /// Whether a model can use Lean if that is here. Only somebody who has said so gets that.
     pub fn lean(&self) -> bool {
         self.lean.as_deref() == Some("on")
+    }
+
+    /// How far a model may have others help it. Only somebody who has said so gets that, in a word that is known here.
+    pub fn delegation(&self) -> Delegation {
+        self.delegation.as_deref().and_then(Delegation::named).unwrap_or_default()
     }
 
     /// What was chosen for this way to pay.

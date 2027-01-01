@@ -29,14 +29,19 @@ use crate::vault::{self, MOMENT, opaque};
 use crate::web::{Counts, Research};
 use crate::workspace::{self, Workspace};
 
+pub mod helpers;
+
+use helpers::{FAMILY, HELPING, helping};
+
 /// Each step leads from one version of the schema to the next. What has been released never changes.
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 7] = [
     include_str!("store/1.sql"),
     include_str!("store/2.sql"),
     include_str!("store/3.sql"),
     include_str!("store/4.sql"),
     include_str!("store/5.sql"),
     include_str!("store/6.sql"),
+    include_str!("store/7.sql"),
 ];
 /// Marks the file as one of Lemma's.
 const APPLICATION: i64 = 0x4c45_4d41;
@@ -62,7 +67,8 @@ pub struct Store {
     /// The file as it was before this has brought it up to date.
     kept: Option<PathBuf>,
     db: Connection,
-    directory: PathBuf,
+    /// Missing if this is only in memory.
+    directory: Option<PathBuf>,
     wall: Wall,
     recovers: bool,
 }
@@ -203,6 +209,8 @@ pub struct Change<'a> {
     pub settled: Option<&'a Settled>,
     pub sends: Option<Dispatch>,
     pub ends: Option<End<'a>>,
+    /// Runs whose result is in these items.
+    pub told: &'a [i64],
 }
 
 pub struct End<'a> {
@@ -324,6 +332,8 @@ macro_rules! pays {
     };
 }
 const PAYS: &str = pays!();
+/// The conversations that somebody has begun, without those of helpers.
+const OWN: &str = "NOT EXISTS (SELECT 1 FROM helper WHERE helper.conversation = conversation.key)";
 /// Where the last question of a conversation was asked. One that has not begun says nothing.
 const SAVED: &str = "key, id, payer, auth, provider, model, label, effort, title, updated, revision, traits, \
     (SELECT CASE WHEN json_valid(work) THEN json_extract(work, '$.workspace.project') END FROM run \
@@ -429,8 +439,9 @@ fn title(prompt: &str) -> String {
 }
 
 /// Nobody else can work on a conversation until this is dropped, even if this process dies. Its file has room to say that
-/// somebody has stopped a run. The store can be busy for longer than this process lives, and nobody waits for that file.
-pub struct Held(Mutex<(File, Vec<i64>)>);
+/// somebody has stopped a run. The store can be busy for longer than this process lives, and nobody waits for that file. What
+/// is only in memory needs none.
+pub struct Held(Mutex<(Option<File>, Vec<i64>)>);
 
 impl Held {
     /// Notes that somebody has stopped this run, too. If not even that works, at least this process knows it.
@@ -439,18 +450,21 @@ impl Held {
         if !stopped.contains(&run) {
             stopped.push(run);
         }
-        let _ = file.seek(SeekFrom::End(0)).and_then(|_| file.write_all(&run.to_be_bytes()));
+        if let Some(file) = file {
+            let _ = file.seek(SeekFrom::End(0)).and_then(|_| file.write_all(&run.to_be_bytes()));
+        }
     }
 
     /// Makes sure that the note outlives the computer as well. Only for when the store has not taken it.
     pub fn sync(&self) {
-        let _ = lock(&self.0).0.sync_data();
+        let _ = lock(&self.0).0.as_ref().map(File::sync_data);
     }
 
     /// If nobody can tell which runs the note is about, it is about this one.
     fn has_stopped(&self, run: i64) -> std::io::Result<bool> {
         let (file, stopped) = &mut *lock(&self.0);
         let mut note = Vec::new();
+        let Some(file) = file else { return Ok(stopped.contains(&run)) };
         file.rewind()?;
         file.read_to_end(&mut note)?;
         let (runs, rest) = note.as_chunks();
@@ -459,7 +473,7 @@ impl Held {
 
     /// Throws away a note that nobody can read, once it has counted.
     fn mend(&self) {
-        let file = &lock(&self.0).0;
+        let Some(file) = &lock(&self.0).0 else { return };
         if file.metadata().is_ok_and(|note| note.len() % 8 != 0) {
             let _ = file.set_len(0);
         }
@@ -474,8 +488,15 @@ impl Store {
         private(&directory).map_err(|_| "history_unavailable")?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut db = Connection::open_with_flags(directory.join(FILE), flags).map_err(refusal)?;
-        let kept = prepare(&mut db, scope, &directory)?;
-        Ok(Self { kept, db, directory, wall, recovers: false })
+        let kept = prepare(&mut db, scope, Some(&directory))?;
+        Ok(Self { kept, db, directory: Some(directory), wall, recovers: false })
+    }
+
+    /// The same for a question that nobody wants to have saved. Nothing of it gets to a disk, and it is gone with this.
+    pub fn in_memory(scope: &str, wall: Wall) -> Result<Self, Refusal> {
+        let mut db = Connection::open_in_memory().map_err(refusal)?;
+        let kept = prepare(&mut db, scope, None)?;
+        Ok(Self { kept, db, directory: None, wall, recovers: false })
     }
 
     /// Where the file is as it was, if this has just brought it up to date. An earlier version of Lemma can only read
@@ -491,7 +512,7 @@ impl Store {
             [PART, READY].contains(&name)
                 || version.is_some_and(|version| version.starts_with(|digit: char| digit.is_ascii_digit()))
         };
-        let files = fs::read_dir(&self.directory).into_iter().flatten().flatten();
+        let files = self.directory.iter().filter_map(|directory| fs::read_dir(directory).ok()).flatten().flatten();
         let mut copies: Vec<_> =
             files.filter(|file| file.file_name().to_str().is_some_and(is_copy)).map(|file| file.path()).collect();
         copies.sort();
@@ -533,12 +554,13 @@ impl Store {
 
     /// Keeps every other process from working on a conversation until this is dropped, even if this process dies.
     pub fn hold(&self, conversation: &str) -> Result<Arc<Held>, Refusal> {
-        let path = self.directory.join("open").join(conversation);
+        let Some(directory) = &self.directory else { return Ok(Arc::new(Held(Mutex::default()))) };
+        let path = directory.join("open").join(conversation);
         let file = vault::lock(&path, Duration::ZERO).map_err(|error| match error.kind() {
             std::io::ErrorKind::TimedOut => "conversation_busy",
             _ => "history_unavailable",
         })?;
-        Ok(Arc::new(Held(Mutex::new((file, Vec::new())))))
+        Ok(Arc::new(Held(Mutex::new((Some(file), Vec::new())))))
     }
 
     /// Waits for its turn to write. What time it is only counts from then on.
@@ -552,7 +574,7 @@ impl Store {
     pub fn list(&self, provider: Option<&str>, before: Option<&str>, limit: u32) -> Result<Vec<Saved>, Refusal> {
         let sql = format!(
             "SELECT {SAVED} FROM conversation WHERE (?1 IS NULL OR provider = ?1) AND (?2 IS NULL OR (updated, key) < \
-                (SELECT updated, key FROM conversation WHERE id = ?2)) ORDER BY updated DESC, key DESC LIMIT ?3"
+                (SELECT updated, key FROM conversation WHERE id = ?2)) AND {OWN} ORDER BY updated DESC, key DESC LIMIT ?3"
         );
         let list = self.db.prepare(&sql).and_then(|mut list| {
             list.query_map(params![provider, before, limit], saved)?.collect::<rusqlite::Result<Vec<_>>>()
@@ -562,7 +584,7 @@ impl Store {
 
     /// Finds a conversation, whoever pays for it.
     pub fn find(&self, id: &str) -> Result<Saved, Refusal> {
-        let sql = format!("SELECT {SAVED} FROM conversation WHERE id = ?1");
+        let sql = format!("SELECT {SAVED} FROM conversation WHERE id = ?1 AND {OWN}");
         self.db.query_row(&sql, [id], saved).optional().map_err(refusal)?.ok_or("unknown_conversation")
     }
 
@@ -663,12 +685,14 @@ impl Store {
     /// Adds what has happened since the last time, and nothing if any of it cannot be added. Returns the number of the
     /// last event.
     pub fn keep(&mut self, owned: &Owned, change: &Change<'_>, events: &[String]) -> Result<i64, Refusal> {
+        let recovers = self.recovers;
         let (transaction, _) = self.write()?;
         let conversation = still(&transaction, owned)?;
         if let Some(settled) = change.settled {
             settle(&transaction, owned.run, settled, change.now)?;
         }
         append(&transaction, conversation, change.items)?;
+        helpers::tell(&transaction, owned.run, change.told, change.now)?;
         if let Some(sends) = change.sends {
             dispatch(&transaction, owned.run, conversation, &sends, change.now)?;
         }
@@ -685,6 +709,9 @@ impl Store {
         if let Some(end) = &change.ends {
             if end.status == Status::Paused {
                 still_wanted(&transaction, owned.run)?;
+            } else {
+                // Whoever leads waits for them before. If that was not possible, at least none of them goes on.
+                helpers::dismiss(&transaction, owned.run, Reason::Stopped, change.now, recovers)?;
             }
             finish(&transaction, owned.run, end)?;
         }
@@ -761,7 +788,7 @@ impl Store {
         transaction.commit().map_err(refusal)
     }
 
-    /// Gives a question that has not begun these limits instead of the usual ones, without Persist.
+    /// Gives a question that nobody works on these limits instead of the usual ones, without Persist.
     pub fn limit(&mut self, run: &Run, limits: &Limits) -> Result<(), Refusal> {
         let (transaction, now) = self.write()?;
         set_persist(&transaction, run.key, false, Some(limits), now)?;
@@ -821,6 +848,9 @@ impl Store {
             let read = |row: &Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
             let (stopping, sent, is_acting) =
                 transaction.query_row(sql, params![run.key, is_stopped], read).map_err(refusal)?;
+            // Nobody begins again by themselves, and what they have said until then stays.
+            let reason = if stopping { Reason::Stopped } else { Reason::Interrupted };
+            helpers::dismiss(&transaction, run.key, reason, now, recovers)?;
             let sql = "UPDATE dispatch SET state = 'unknown' WHERE run = ?1 AND state = 'sent'";
             transaction.execute(sql, [run.key]).map_err(refusal)?;
             match (stopping, sent) {
@@ -1012,6 +1042,12 @@ impl Store {
         standing(&self.db, conversation.key).map(|(_, _, mood)| mood.sealed)
     }
 
+    /// The same for the conversation of a run.
+    pub fn is_private(&self, owned: &Owned) -> Result<bool, Refusal> {
+        let sql = "SELECT sealed FROM conversation WHERE key = (SELECT conversation FROM run WHERE key = ?1)";
+        self.db.query_row(sql, [owned.run], |row| row.get(0)).map_err(refusal)
+    }
+
     /// Everything that was looked up in public for a conversation, and by which request, by the number of the item that
     /// says so. It comes from what the provider has said then, so this asks nobody.
     pub fn research(&self, conversation: &Saved) -> Result<(Research, BTreeMap<u64, Lookup>), Refusal> {
@@ -1145,7 +1181,7 @@ impl Store {
         }
     }
 
-    /// What a conversation has used, or only one of its runs.
+    /// What a conversation has used, or only one of its runs. Whatever helpers have used for it is a part of that.
     pub fn spent(&self, conversation: &Saved, run: Option<&Run>) -> Result<Spent, Refusal> {
         self.used(conversation, run.map(|run| run.key), None)
     }
@@ -1171,9 +1207,15 @@ impl Store {
     }
 
     fn used(&self, conversation: &Saved, key: Option<i64>, payer: Option<&str>) -> Result<Spent, Refusal> {
-        let which = format!(
-            "run.conversation = ?1 AND (?2 IS NULL OR run.key = ?2) AND (?3 IS NULL OR work IS NOT NULL AND ?3 = \
+        let is_paid = format!(
+            "(?3 IS NULL OR work IS NOT NULL AND ?3 = \
                 (SELECT {PAYS} FROM conversation WHERE conversation.key = run.conversation))"
+        );
+        let which = format!("run.conversation = ?1 AND (?2 IS NULL OR run.key = ?2) AND {is_paid}");
+        // Helpers do not ask questions of their own, but their requests are as good as those of the question.
+        let all = format!(
+            "{is_paid} AND (run.conversation = ?1 AND (?2 IS NULL OR run.key = ?2) OR run.key IN ({HELPING} \
+                AND (?2 IS NULL OR helper.lead = ?2)))"
         );
         let whole = |row: &Row<'_>, index| row.get::<_, f64>(index).map(|sum| sum as i64);
         let sql = format!(
@@ -1197,7 +1239,7 @@ impl Store {
                 total(cost IS NULL AND (reserved IS NULL OR input IS NOT NULL) AND state <> 'rejected'), \
                 total(cost > 0 OR reserved > 0 AND state <> 'rejected') > 0, \
                 {LOOKED} \
-                FROM dispatch WHERE state <> 'unsent' AND run IN (SELECT key FROM run WHERE {which})"
+                FROM dispatch WHERE state <> 'unsent' AND run IN (SELECT key FROM run WHERE {all})"
         );
         let read = |row: &Row<'_>| {
             spent.requests = row.get(0)?;
@@ -1245,7 +1287,9 @@ impl Store {
         transaction.execute("DELETE FROM conversation WHERE key = ?1", [conversation.key]).map_err(refusal)?;
         transaction.commit().map_err(refusal)?;
         // A file that stays behind says nothing about anybody.
-        let _ = fs::remove_file(self.directory.join("open").join(&conversation.id).with_extension("lock"));
+        if let Some(directory) = &self.directory {
+            let _ = fs::remove_file(directory.join("open").join(&conversation.id).with_extension("lock"));
+        }
         Ok(left as i64)
     }
 
@@ -1255,9 +1299,13 @@ impl Store {
     }
 }
 
-/// Requests of one conversation that can still cost something.
-const UNRESOLVED: &str = "dispatch JOIN run ON run.key = dispatch.run JOIN conversation ON conversation.key = run.conversation \
-    WHERE conversation.key = ?1 AND (state IN ('sent', 'unknown') OR cost IS NULL AND reserved IS NOT NULL)";
+/// Requests of one conversation that can still cost something, with those of helpers.
+const UNRESOLVED: &str = concat!(
+    "dispatch JOIN run ON run.key = dispatch.run JOIN conversation ON conversation.key = run.conversation \
+    WHERE (conversation.key = ?1 OR run.key IN (",
+    helping!(),
+    ")) AND (state IN ('sent', 'unknown') OR cost IS NULL AND reserved IS NOT NULL)"
+);
 
 fn is_deletable(db: &Connection, conversation: &Saved, insist: bool) -> Result<(), Refusal> {
     // What has come to a stop by itself is over, unless somebody goes on with it.
@@ -1272,7 +1320,8 @@ fn is_deletable(db: &Connection, conversation: &Saved, insist: bool) -> Result<(
 }
 
 /// Brings a file up to date, or fills a new one. Returns where the file is as it was before, if it had anything in it.
-fn prepare(db: &mut Connection, scope: &str, directory: &Path) -> Result<Option<PathBuf>, Refusal> {
+/// Without a directory it is new and nobody else can have it.
+fn prepare(db: &mut Connection, scope: &str, directory: Option<&Path>) -> Result<Option<PathBuf>, Refusal> {
     db.busy_timeout(MOMENT).map_err(refusal)?;
     let latest = MIGRATIONS.len() as i64;
     let check = |db: &Connection| {
@@ -1292,11 +1341,12 @@ fn prepare(db: &mut Connection, scope: &str, directory: &Path) -> Result<Option<
         if owner == scope { Ok(()) } else { Err("history_damaged") }
     };
     // SQLite does not wait for others when a file is new.
-    let lock = || vault::lock(&directory.join("setup"), MOMENT);
+    let lock = |directory: &Path| vault::lock(&directory.join("setup"), MOMENT);
+    let is_left = |directory: &&Path| [PART, READY].iter().any(|name| directory.join(name).exists());
     let alone = match version < latest {
-        true => Some(lock().map_err(|_| "history_busy")?),
+        true => directory.map(lock).transpose().map_err(|_| "history_busy")?,
         // Nobody has to wait for a copy that is only without its name.
-        false => [PART, READY].iter().any(|name| directory.join(name).exists()).then(lock).and_then(Result::ok),
+        false => directory.filter(is_left).and_then(|directory| lock(directory).ok()),
     };
     // Everything stays in memory that would otherwise go to temporary files. A commit is on the disk when it returns.
     let settings = "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY; \
@@ -1309,7 +1359,7 @@ fn prepare(db: &mut Connection, scope: &str, directory: &Path) -> Result<Option<
         // No earlier version can read the file after this. Nobody can write anything from here on, so the copy has it all.
         if (1..latest).contains(&version) {
             belongs(&transaction)?;
-            copy(directory)?;
+            directory.map(copy).transpose()?;
         }
         let steps = MIGRATIONS[version as usize..].iter().try_for_each(|step| transaction.execute_batch(step));
         let name =
@@ -1317,7 +1367,7 @@ fn prepare(db: &mut Connection, scope: &str, directory: &Path) -> Result<Option<
         let marks = format!("PRAGMA application_id = {APPLICATION}; PRAGMA user_version = {latest};");
         if let Err(error) = steps.and_then(name).and_then(|_| transaction.execute_batch(&marks)) {
             // The file stays as it was, so this would only be a second one.
-            clear(directory, &[READY]);
+            directory.iter().for_each(|directory| clear(directory, &[READY]));
             return Err(refusal(error));
         }
         // If this fails, nobody knows for sure what is on the disk. Whoever opens it next sees that, and what to do about
@@ -1325,7 +1375,7 @@ fn prepare(db: &mut Connection, scope: &str, directory: &Path) -> Result<Option<
         transaction.commit().map_err(refusal)?;
     }
     belongs(db)?;
-    let Some(_alone) = alone else { return Ok(None) };
+    let (Some(_alone), Some(directory)) = (alone, directory) else { return Ok(None) };
     // A later version can have been here in the meantime, and then its copy is not for this one to touch.
     check(db)?;
     Ok(finish_copy(directory))
@@ -1566,12 +1616,21 @@ fn publish(db: &Connection, run: i64, events: &[String]) -> Result<i64, Refusal>
 /// Writes down that a request may be on its way. If that cannot be written, or if it could cost too much, it must not
 /// leave.
 fn dispatch(db: &Connection, run: i64, conversation: i64, sends: &Dispatch, now: i64) -> Result<(), Refusal> {
-    let sql = "SELECT cap, coalesce(sum(coalesce(cost, reserved)), 0), \
+    let sql = format!(
+        "{FAMILY} SELECT cap, coalesce(sum(coalesce(cost, reserved)), 0), \
             count(*) FILTER (WHERE state IN ('answered', 'unknown') AND cost IS NULL AND \
-                (reserved IS NULL OR input IS NOT NULL)) \
-        FROM run LEFT JOIN dispatch ON dispatch.run = run.key WHERE run.key = ?1";
-    let read = |row: &Row<'_>| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?));
-    let (cap, taken, uncounted) = db.query_row(sql, [run], read).map_err(refusal)?;
+                (reserved IS NULL OR input IS NOT NULL)), \
+            count(dispatch.run) >= max_requests AND (SELECT count(*) FROM family) > 1 \
+        FROM run LEFT JOIN dispatch ON dispatch.run IN (SELECT key FROM family) WHERE run.key = (SELECT key FROM lead)"
+    );
+    let read = |row: &Row<'_>| {
+        Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, bool>(3)?))
+    };
+    let (cap, taken, uncounted, is_over) = db.query_row(&sql, [run], read).map_err(refusal)?;
+    // Whoever works alone knows this by itself. Of several, two could have asked for the last one at the same time.
+    if is_over {
+        return Err("request_limit");
+    }
     if let Some(cap) = cap {
         // Nobody knows what it could cost or what an earlier one has cost, so nobody can promise that all of them
         // together stay below the limit.
@@ -1718,15 +1777,18 @@ pub fn bounds(limits: &Limits) -> Value {
 
 /// Lets a run use more than before, beginning with what it has used or may have used.
 fn allow(db: &Connection, run: i64, more: &More) -> Result<(), Refusal> {
-    let sql = "SELECT max_requests, deadline, cap, seen, \
-            (SELECT coalesce(max(number), 0) FROM dispatch WHERE run = key), \
-            (SELECT coalesce(sum(coalesce(cost, reserved)), 0) FROM dispatch WHERE run = key) FROM run WHERE key = ?1";
+    let sql = format!(
+        "{FAMILY} SELECT max_requests, deadline, cap, seen, \
+            (SELECT count(*) FROM dispatch WHERE run IN (SELECT key FROM family)), \
+            (SELECT coalesce(sum(coalesce(cost, reserved)), 0) FROM dispatch WHERE run IN (SELECT key FROM family)) \
+            FROM run WHERE key = ?1"
+    );
     let read = |row: &Row<'_>| {
         let (requests, deadline, cap) = (row.get::<_, u32>(0)?, row.get::<_, Option<i64>>(1)?, row.get(2)?);
         Ok((requests, deadline, cap, row.get::<_, i64>(3)?, row.get::<_, u32>(4)?, row.get::<_, i64>(5)?))
     };
     let (requests, deadline, cap, now, used, spent): (_, _, Option<i64>, _, _, _) =
-        db.query_row(sql, [run], read).map_err(refusal)?;
+        db.query_row(&sql, [run], read).map_err(refusal)?;
     // Where there is no limit, there is nothing that could be more.
     if more.time.is_some() && deadline.is_none() || more.cost.is_some() && cap.is_none() {
         return Err("no_such_limit");
@@ -1763,6 +1825,7 @@ fn close(
     now: i64,
     recovers: bool,
 ) -> Result<(), Refusal> {
+    helpers::dismiss(db, run, if reason == Reason::Interrupted { reason } else { Reason::Stopped }, now, recovers)?;
     let read = |row: &Row<'_>| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?));
     let (work, persist) = db.query_row("SELECT work, persist FROM run WHERE key = ?1", [run], read).map_err(refusal)?;
     let mut event = json!({"event": "finished", "reason": word(reason)});
@@ -1895,7 +1958,7 @@ mod tests {
     #[test]
     fn a_note_that_cannot_be_written_still_counts_here() {
         let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
-        let held = Held(Mutex::new((file.try_clone().unwrap(), Vec::new())));
+        let held = Held(Mutex::new((Some(file.try_clone().unwrap()), Vec::new())));
         assert!((&file).write_all(b"x").is_err());
         held.stop(7);
         assert_eq!(held.0.lock().unwrap().1, [7]);
