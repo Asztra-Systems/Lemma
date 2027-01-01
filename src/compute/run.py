@@ -1,9 +1,9 @@
-"""Runs a program of the model as the main module. Lemma starts this with the program, the place for a record and the list of
-the folders with packages."""
+"""Runs a program of the model as the main module. Lemma starts this with the program, the place for a record, the list of the
+folders with packages, and the files that the program is about."""
 import sys
 
 
-def run(source, record, packages):
+def run(source, record, packages, *files):
     import os, sitecustomize, types
 
     name = "program.py"
@@ -12,7 +12,7 @@ def run(source, record, packages):
     # By this name the processes of `multiprocessing` find it. Without that they fail and are started again, for ever.
     main.__spec__ = type(sys.__spec__)("lemma_program", None)
     sys.modules["__main__"] = main
-    sys.argv[:] = [name]
+    sys.argv[:] = [name, *files]
     # Numerical libraries start a thread for each processor, and each of those takes memory. A program can ask for more.
     for library in ("OPENBLAS", "OMP", "MKL", "BLIS", "NUMEXPR", "NUMBA"):
         os.environ[library + "_NUM_THREADS"] = "2"

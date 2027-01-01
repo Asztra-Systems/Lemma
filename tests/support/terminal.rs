@@ -9,7 +9,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,7 @@ pub struct Terminal {
     screen: vt100::Parser,
     /// Everything that the terminal was ever sent.
     received: Vec<u8>,
+    is_gone: bool,
 }
 
 impl Terminal {
@@ -98,7 +99,7 @@ impl Terminal {
         });
         let [rows, columns] = [rows, columns].map(|size| NonZero::new(size).unwrap());
         let screen = vt100::Parser::new(rows, columns, 20_000);
-        Self { console, process, main_thread, keyboard, output, screen, received: Vec::new() }
+        Self { console, process, main_thread, keyboard, output, screen, received: Vec::new(), is_gone: false }
     }
 
     /// Ctrl+C from somebody who presses it once. In quick succession it would seem to be held down.
@@ -156,10 +157,22 @@ impl Terminal {
     /// Reads for a while, and returns how many bytes have arrived.
     pub fn listen(&mut self, time: Duration) -> usize {
         let (end, before) = (Instant::now() + time, self.received.len());
-        while let Ok(bytes) = self.output.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            self.take(&bytes);
+        loop {
+            match self.output.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(bytes) => self.take(&bytes),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.is_gone = true;
+                    break;
+                }
+            }
         }
         self.received.len() - before
+    }
+
+    /// Nothing comes from the console any more, see [`Self::until`]. Says how the program has ended, if it has.
+    pub fn gone(&self) -> Option<String> {
+        self.is_gone.then(|| format!("the console is gone, exit code {:x?}", self.ended_within(Duration::from_secs(1))))
     }
 
     /// Drags the edge of the window.

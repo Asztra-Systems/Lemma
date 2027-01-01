@@ -112,6 +112,6 @@ impl Checker for Fibers {
         let summary = flaw.unwrap_or("both fibers are as claimed").to_owned();
         let evidence = flaw.is_none().then(|| PROOF.to_owned());
         let output = serde_json::json!({"accepted": flaw.is_none(), "says": summary, "evidence": evidence}).to_string();
-        Checked { accepted: flaw.is_none(), evidence, summary, output, failed }
+        Checked { accepted: flaw.is_none(), evidence, summary, output, failed, is_known: false }
     }
 }

@@ -504,6 +504,12 @@ The folder python
 CPython and what is inside it: python\LICENSE.txt and python\THIRD-PARTY-NOTICES.txt.
 
 --------------------------------------------------------------------------------
+The folder sat
+--------------------------------------------------------------------------------
+
+CaDiCaL and cake_lpr, if this package has them: sat\THIRD-PARTY-NOTICES.txt.
+
+--------------------------------------------------------------------------------
 Microsoft's C runtime
 --------------------------------------------------------------------------------
 

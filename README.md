@@ -7,9 +7,10 @@ Persist, Lemma keeps working on a question across several attempts instead of st
 
 Conversations are saved on your computer. You can close the window at any time and go on later.
 
-This is an early version. The model can search the web, if its provider offers that, and says where it has looked. If you
-build Lemma [together with its Python](#with-python), the model can also run small programs, isolated from your files and
-from the network, with public packages such as NumPy, SciPy and SymPy. It cannot read or change your files.
+This is an early version. The model can search the web, if its provider offers that, and says where it has looked. If
+you build Lemma [together with its Python](#with-python), the model can also run programs in Python, C++ and C, isolated
+from your files and from the network, with public packages such as NumPy, SciPy and SymPy and with public libraries such
+as GMP, FLINT and Eigen. It cannot read or change your files.
 
 ## Install
 
@@ -42,6 +43,19 @@ not use a Python that has files which it does not know. Then make the folder aga
 isolate programs as strictly as Lemma asks for. On any other, Lemma says so and never runs a program without that. It
 also runs none while it has the rights of an administrator. It neither needs nor touches any other Python on your
 computer.
+
+Let the folder belong to you, and do not unpack it as an administrator, except below `C:\Program Files`. Lemma writes into
+the rights of its own folders which programs may open them. Where Windows does not let you change those, no program runs,
+and Lemma says so.
+
+A fourth part is optional: `sat`, with a solver for [formulas](#formulas) and a checker for its proofs. `exec\sat.ps1`
+builds it from the sources of CaDiCaL 3.0.1 and cake_lpr with a compiler that it unpacks into a temporary folder. The
+script says where these three files come from and compares each with a known SHA-256, and what it has built as well.
+Then add `-Sat` with that folder to the command above. It makes the folder of Lemma 2.3 MB larger.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File exec\sat.ps1 -Compiler FILE -Solver FILE -Checker FILE -Out C:\ANOTHER\NEW\FOLDER
+```
 
 ## Use
 
@@ -77,6 +91,7 @@ Otherwise Lemma keeps it and asks you.
 | `/sources` | Show what was looked up for this conversation |
 | `/permissions` | Choose [what the model may run by itself](#programs) |
 | `/python` | Show the last program of the model and what it printed |
+| `/lean`, `/lean on`, `/lean off` | See what there is of [Lean](#proofs-in-lean), and choose whether the model can have proofs checked with it |
 | `/research TEXT`, `/back` | Ask something in a new conversation that knows nothing of this one, and return |
 | `/limits` | See or change what Persist may use for one question |
 | `/status`, `/usage` | Show what is going on and what is left, or what this conversation has used |
@@ -132,45 +147,54 @@ is not the paper. That a search finds nothing does not show that something is ne
 ### Programs
 
 If your Lemma [came with its Python](#with-python), the model can write programs to compute examples, look for
-counterexamples or test a formula, read what they print, and go on from there. `/permissions` says what it may do:
+counterexamples or test a formula, read what they print, and go on from there. It writes Python, or [C++ and
+C](#c-and-c) where speed decides. `/permissions` says what it may do:
 
 | Mode | What it means |
 | --- | --- |
-| `auto` | The model runs programs when they help. This is what counts until you choose something else. Lemma still asks before it looks for a [package](#packages) that few people use |
-| `ask` | You see each program before it runs. A yes is for this one program and this one time. Enter alone is a no |
-| `read-only` | The model runs nothing |
+| `auto` | The model runs programs when they help. This is what counts until you choose something else. Lemma still asks before it looks for a [package](#packages) that few people use, and before it gets [source code](#libraries-for-c-and-c) from GitHub |
+| `ask` | You see each program before it runs. A yes is for this one program and this one time. Enter alone is a no. Lemma's own [checkers](#kept-files-and-checks) and its [solver](#formulas) run without a question |
+| `read-only` | The model runs nothing, and no checker or solver either |
 
 The choice counts at once, also during an answer, and in every window that you open later. A window that is already open
 keeps its own. `ask` and `read-only` also stop a program that is running. A model cannot change the choice, and Persist
 does not widen it. A script runs programs only with `lemma run --compute`, whatever you have chosen here.
+
+While programs are allowed, each request also tells the model how to use them. That is about 6 KB more that the model
+reads each time, or 8 KB with `/lean on`. With `read-only` it is left out.
 
 A program sees Python's standard library, the [packages](#packages) that it has asked for, itself, a folder of its own
 and what Windows shows to every isolated program. It does not see your files, the folder in which you have started
 Lemma, your conversations or the keys and accounts that you have given to Lemma. It has no network, no windows and no
 input.
 
-What Windows shows to every isolated program is more than you may expect: the names of the computer and of your user
-account, addresses of its network adapters, the fonts that are installed, whether a folder exists, and much of the
-registry. That includes the **environment variables that are saved for your account** in the settings of Windows or with
-`setx`. Lemma passes none of them on, but a program can look them up there, and what it prints goes to the provider. So
-do not keep a key in a saved variable on a computer where models may run programs, or use `ask` or `read-only`.
+Your own part of the Windows registry is closed as well, with the environment variables that are saved for your account in
+the settings of Windows or with `setx`. The sandbox of Windows alone would show most of it. So Lemma also takes your own
+rights away from every program, tests that before each start, and starts nothing where it does not hold.
 
-Its folder is kept while the model works on the same question and is deleted after that. If you leave with `/quit` in
-between, it is deleted as well, and Lemma tells the model. If the window was closed or Lemma has crashed, it stays until
-that question goes on and ends, or until a program runs for another one.
+What Windows shows to every isolated program is still more than you may expect: the names of the computer and of your
+user account, addresses of its network adapters, the fonts that are installed, whether a folder exists, and what the
+registry has for all users of this computer. That includes the **environment variables that are saved for the whole
+system**. Lemma passes none of them on, but a program can look them up there, and what it prints goes to the provider. So
+do not keep a key in a variable of the system on a computer where models may run programs, or use `ask` or `read-only`.
+
+The folder of a Python program is kept while the model works on the same question and is deleted after that, but for
+[what the model wants to keep](#kept-files-and-checks). If you leave with `/quit` in between, it is deleted as well, and
+Lemma tells the model. If the window was closed or Lemma has crashed, it stays until that question goes on and ends, or
+until a program runs for another one.
 
 | | |
 | --- | --- |
-| Kept by Windows | 1 GiB of memory for the program and everything that it starts, 4 processes at once |
+| Kept by Windows | 1 GiB of memory for the program and everything that it starts, or up to 4 GiB if a C++ program asks for it, 4 processes at once |
 | Set by Lemma, and a program can ask for something else | 2 threads for numerical libraries, because each of theirs takes memory |
 | Watched by Lemma, which ends the program shortly after | the time that the model has asked for, at most 5 minutes and never more than the question has left, twice that in processor time, 256 MiB or 2,000 files in its folder, 4 MiB of printed text. It also ends one that writes more than about 2 GiB in all, or that leaves less than 1 GiB free on the disk |
 | Not limited | how fast it reads and writes, how much of the processor it uses in its time, and memory that it only shares |
 
 The model reads at most 24 KiB of what a program prints and as much of its error messages, and is told if something was
-left out. Whatever a program finds is evidence for the cases that it has tried. It is no proof, and Lemma does not call an
-answer supported because of it. `ssl`, `tkinter` and `winsound` do not work in there, and neither do `pbkdf2_hmac` and
-`scrypt` of `hashlib`, because they need the part of Windows that shows windows. `ctypes` works, except with libraries that
-need that part too.
+left out. Whatever a program finds is evidence for the cases that it has tried. It is no proof, and it never counts as a
+[check](#kept-files-and-checks) of an answer. `ssl`, `tkinter` and `winsound` do not work in there, and neither do
+`pbkdf2_hmac` and `scrypt` of `hashlib`, because they need the part of Windows that shows windows. `ctypes` works,
+except with libraries that need that part too.
 
 If Lemma or the computer stops while a program is running, its result is lost. Lemma says that and never runs it again
 by itself. Looking at an old conversation runs nothing.
@@ -210,9 +234,260 @@ needed, for example for a journey. `lemma packages remove numpy` deletes it and 
 NumPy, SciPy, SymPy, mpmath and Matplotlib are part of Lemma's tests. Others that only compute have worked when they
 were tried once, such as pandas, scikit-learn, NetworkX and Z3. Matplotlib and Pillow draw to files: PNG, JPEG, SVG and
 PDF. They can also show windows, but not in there: whatever has to do with a screen or the clipboard fails, because
-Lemma has libraries for them in which every such function does (`exec/windowless.rs`). For now a figure goes with the
-folder of its question, so it is of use to a program that reads it again and to nobody else. Other packages that need
-the part of Windows that shows windows do not work, among them PyTorch and JAX. The model is told so when it tries.
+Lemma has libraries for them in which every such function does (`exec/windowless.rs`). A figure stays if the model
+[keeps the file](#kept-files-and-checks). Other packages that need the part of Windows that shows windows do not work,
+among them PyTorch and JAX. The model is told so when it tries.
+
+#### C++ and C
+
+A C++ program takes some seconds to compile, and for a search with many cases that is well spent. You need no compiler
+of your own, and Lemma uses none that you have. The first time, it downloads GCC 16.2.0 as part of
+[w64devkit](https://github.com/skeeto/w64devkit) from GitHub, 69 MB that take 148 MB on the disk, and says so. In `ask`
+you see that before you decide. `lemma tools add cpp` gets it beforehand, for example for a journey. No conversation
+downloads it before a program needs it.
+
+- The compiler runs in the same isolation as programs do. It sees the sources, itself and nothing else, so a source
+  cannot include a file of yours. The finished program then runs in a new, empty folder, where neither the compiler nor
+  the sources are.
+- The model chooses C++17, C++20 or C++23, and one of three ways to compile: `fast`, `native` for exactly your
+  processor, and `checked`, which ends the program once a signed integer overflows, an index is wrong or something else
+  is undefined, and says where that was. For a wrong index of a vector or a string, that is a line of the C++ library
+  and not of the program. Unsigned integers wrap around in any case, because C++ says so. `checked` does not look into
+  libraries and public source code, and the result says so of source code. The model cannot pass options of its own. C
+  is C23.
+- `long` has 32 bits, as everywhere on Windows, and 64 on Linux. `rand()` ends at 32767. Lemma tells the model when a
+  program or public source code uses one of these. What `std::mt19937` gives has a type of 32 bits and not of 64, so a
+  product of two such numbers wraps around earlier. The model hears of that if a program takes such numbers itself.
+- Some mathematical functions of both compilers are wrong for some numbers: `sin(1e22)` had no right digit without a
+  library, and in `long double` it had none with any. Lemma puts others in their place. `double` and `float` mostly come
+  from the C library of Windows, as in Python, and `long double` from libquadmath, which takes several times as long.
+  At up to 200,000 points for each function, compared with MPFR, `tgamma` was then off by up to 8 units in the last
+  place, and the other usual functions of real and complex numbers by up to 5. This says nothing for certain about any
+  other point. Special functions such as `std::cyl_bessel_j` come with GCC, as on Linux, and have fewer right digits. So
+  the last digits of the same sum can still differ between C++ and Python.
+- Some other things are not as on Linux, and nobody is told. `wchar_t` has 16 bits. `clock()` counts the time that
+  passes and not that of the processor. `scanf` can miss the last bit of a `double`, which `std::cin` and `strtod` do
+  not. Not every mathematical function sets `errno` or the floating-point flags.
+- Global and static variables can take 1.9 GiB in all, whatever a program may use otherwise.
+- What was compiled is kept as long as the question goes on, so that running it again is quicker. No other question gets
+  it. Before it runs again, Lemma compares it with what the linker has made.
+- If a program does not compile, the model reads what the compiler has said and can correct it.
+
+#### Libraries for C++ and C
+
+A C++ program can name public libraries. They come from [MSYS2](https://www.msys2.org), which has some 4,000 packages
+built for Windows with one compiler, among them GMP, MPFR, FLINT, NTL, PARI, Eigen, Boost, CGAL, nauty, igraph and
+OpenBLAS. Lemma finds out what else a library needs, and what the compiler and the linker have to know about it.
+
+- The names are looked up in a list that Lemma has downloaded as a whole. A name that is not in there never leaves this
+  computer. Lemma checks that the list is signed by MSYS2 and not older than the one before it, and compares every file
+  with the SHA-256 in the list. repo.msys2.org sees which files you download. Because of that, no name needs a question
+  of its own in `auto`.
+- Programs with libraries are compiled by the GCC of MSYS2, which has built these libraries. It comes with the first of
+  them, another 110 MB that take 275 MB.
+- The same names go on to mean the same versions as long as one of them fits. `lemma tools remove --all` forgets them,
+  and after that you get what MSYS2 has by then. The model reads which versions a program had, and the record of a
+  program has them with their hashes and terms.
+- The first time that a Lemma uses a library, it compares all of its files with what they were. In one with more than
+  5,000 files, such as Boost, it only looks at the size of the headers. The record of a program says so of such a
+  library.
+- For one program, at most 48 packages, 300 MB to download and 3 GB on the disk. All together at most 8 GB. Nothing is
+  removed by itself.
+- A library can fail in there although it works elsewhere, for example because it wants more memory than the program has
+  asked for. FLINT needs OpenBLAS, and that needs 3 GiB.
+
+If a library is not there, the model can name **public source code** at GitHub: a repository, a tag or a commit, and
+which files belong to the library. Lemma downloads that one archive and compiles these files itself, in the same
+isolation. It runs no `configure`, no `make`, no CMake and nothing else that comes with the source, so what needs such a
+script to work does not work here. Lemma always asks you first, also in `auto`, because GitHub then learns the name.
+`lemma run` cannot ask, but `lemma tools add OWNER/NAME@TAG` gets the code beforehand. A tag goes on to mean the commit
+that it meant the first time. If Lemma has to get it again and it is another one by then, it says so and does not use
+it. If Lemma cannot read any more what a tag has meant, it stops and says that. An archive may have 100 MB, and all of
+this together 4 GB. Neither MSYS2 nor Lemma has looked at such code. What it does when a program uses it stays within
+the limits above.
+
+Most of such code was written on Linux. If any of it uses `long` or `rand()`, the model hears of that, and it reads the
+first of the compiler's remarks about formats, shifts and numbers that do not fit. Each source is compiled with its own
+defines, and the program gets those of all of them, so two of them cannot give one name different values. Assertions
+stay on, because a class can be larger with them and then the program has to know that. `NDEBUG` as a define turns them
+off for both, and CaDiCaL took up to a fifth less time with it. The record of a program says which commit it was and how
+it was compiled, and an [export](#kept-files-and-checks) has the commands for that.
+
+| | |
+| --- | --- |
+| `lemma tools` | what is here of all this, and how much room it takes |
+| `lemma tools add NAME` | gets the compiler (`cpp`), a library such as `gmp` or `eigen3>=3.4`, or source code such as `arminbiere/cadical@rel-2.2.1` before it is needed, and says under which terms it comes |
+| `lemma tools remove NAME`, `lemma tools remove --all` | deletes it |
+
+Lemma hands on none of these. They come to your computer from where their authors have put them. If you give a program
+to somebody else, the terms of the libraries and the source code in it count for the program as well: PARI, for example,
+is under the GPL. A compiler asks for nothing of that kind, but for libquadmath, which is under the LGPL. A program has
+it in it if it uses `__float128`, a mathematical function of `long double` or of complex numbers, `tgamma` or `lgamma`.
+
+#### Kept files and checks
+
+A program can leave files that stay: a graph, a table that took long, a figure, a certificate. The model has to say
+before the program runs which files these are and how large each may get. Only a program that has completed leaves any.
+A kept file never changes. It has an ID such as `art-441134b6630d` and its SHA-256, and later programs can read it. The
+model learns its name, its ID and its size, and of its content only what a program prints.
+
+With each file Lemma writes down where it comes from: the text of the program, the versions of Python and of the
+packages with their hashes, the files that it has read, its limits, how it has ended and what it has printed. It does so
+for every program, also for those that have failed. A program that uses random numbers gives the same again only if its
+text sets the seed, and one in Python that depends on the order of a set of words can give something else each time.
+
+- Programs can leave up to 1,024 MB in all without a question. Before it can become more, Lemma asks you, also in
+  `auto`, and `lemma run` refuses. One file has at most 8 GiB, and so have all that one program leaves, at most 16.
+  Lemma starts nothing that would leave less than 2 GiB of the disk free. While a program writes, Lemma only watches how
+  much that is: it ends one that has written more than 2 GiB and twice what it has announced.
+- They are below Lemma's own folder, in `artifacts`. **Nothing there is removed by itself**, however large it is. `lemma
+  artifacts` says how much there is. `lemma delete` tells you if a conversation has left something, and removes it
+  together with the conversation only with `--anyway`. What `lemma run --compute` has left belongs to no conversation,
+  and `lemma artifacts remove` removes it.
+- Lemma sends none of these files to a provider, a search or a host. But what a program prints goes to the provider,
+  also if it has read that in a file of yours that you have added.
+
+**A program of a model is no check of what the model says.** For that, Lemma has checkers of its own. A model can name
+one of them and two kept files. It cannot change what the checker does or add another one. A checker runs in the same
+isolation as programs do, alone and with nothing but these two files. Only Lemma's own half of `refutation` is a part of
+Lemma itself: it runs outside of the isolation and does nothing but read the two files. There are four:
+
+| Checker | What it accepts |
+| --- | --- |
+| `coloring` | that no two neighbors in this graph have the same color, with at most `k` colors, one for each vertex |
+| `assignment` | that this solution makes every clause of this [formula](#formulas) true. A variable that the solution does not name counts for nothing: if a clause depends on it, the solution is refused |
+| `refutation` | that this LRAT proof shows that this formula has no solution. Two checkers have to accept it that were written independently of each other: a part of Lemma, and cake_lpr. If they do not agree, or one of them runs out of memory or time, there is no result. The formula has to be in the form in which `solve_sat` keeps it, because both read that in the same way: the line `p cnf` with the right numbers, then one clause in each line, one blank between two numbers, and no comments |
+| `coloring_encoding` | that this formula has a solution exactly if this graph has a coloring with at most `k` colors, where variable `(v-1)*k+c` says that vertex number `v` has the color `c`. The formula has to consist of the clauses for that and nothing else, so a formula that says the same in another way is refused as well |
+
+For `coloring`, a graph is a file such as `{"vertices": [1, 2, 3], "edges": [[1, 2], [2, 3]], "k": 2}`, and the colors
+are one such as `{"colors": [1, 2, 1]}`, from 1 to `k`, in the order of the vertices. A formula is in DIMACS CNF, a
+solution is a line such as `v 1 -2 3 0`, and a proof is in LRAT, as text or in its binary form.
+
+What was accepted holds for exactly these two files. Each check says what it has found and what nobody has checked, for
+example whether this is the graph that you have asked about. If an answer cites such a check, the line below it says
+what was checked, and that nobody has looked at whether the answer follows from it. If you change your question while
+the model works, a check counts only once the model has asked for it again. If a question goes on after Lemma was closed,
+Lemma makes the checks from before that its answer cites again, and only then do they count. For that the model has to be
+allowed to run programs, and for a proof in Lean without asking you each time. A checker that runs out of time, is
+stopped or says something unexpected has accepted nothing. That a witness is rejected says that this one is wrong, and
+not that there is none.
+
+| | |
+| --- | --- |
+| `/artifacts`, `/evidence` | what was kept and what was checked in this conversation |
+| `lemma artifacts` | the same for everything, `lemma artifacts ID` for one thing with where it comes from |
+| `lemma artifacts add FILE` | keeps a copy of a file of yours, so that a program can read it. Tell the model its ID |
+| `lemma artifacts remove ID` | removes a file. Its record stays |
+| `/verify ID`, `lemma verify ID` | has the same checker look at the same files again. For a file, compares it with its SHA-256. This runs no program of a model, except for a [proof in Lean](#proofs-in-lean): Lean reads its source again and runs what is in it, in the same isolation, also with `read-only` |
+| `lemma verify CHECKER ID ID` | has a checker look at two files of your choice, such as `lemma verify refutation FORMULA PROOF` |
+| `lemma export ID` | writes one of these, or all of a conversation, to a new folder: files, programs, checkers, records and hashes, with a text that says how anybody can check them without Lemma |
+
+A script can read from `lemma verify` how that has ended: 0 if it was accepted or the file is what it was, 1 if it was
+rejected or the file is not, 2 if the words make no sense, 3 if there is no result or nobody could read what Lemma had
+to say, and 130 after Ctrl+C.
+
+None of these needs an account or asks a model. To run a program again is something else than to check its result again.
+Lemma does the first only if the model or you ask for it in a conversation. In an export, programs are text files, and
+nothing in it runs by itself. It has no word of the conversation, but the programs and what they have printed can say a
+lot about it.
+
+#### Formulas
+
+Many finite questions can be written as a formula: whether a graph has a coloring, whether pigeons fit into holes,
+whether a schedule exists. If your Lemma [came with it](#with-python), the model can give such a formula to the SAT
+solver CaDiCaL. The solver finds a solution, or it finds a proof that there is none, or it runs into a limit.
+
+**Lemma does not believe the solver.** It has the checker `assignment` look at a solution, and `refutation` at a proof.
+Only if that accepts them does the model read "satisfiable" or "unsatisfiable", with the ID of the check. If it does
+not, the model reads that nobody has confirmed what the solver says. A limit that was reached means nothing, in either
+direction.
+
+**What was checked is the formula, and not your question.** A mistake in the program that writes the formula gives a
+certain answer to something else. The model has to say what the variables mean, and Lemma writes that down word for word
+as something that nobody has checked. For colorings of a graph, `coloring_encoding` closes this gap. For everything
+else, look at how the formula was made, and at whether it gives the right answer in small cases that you know. If a
+search was split into parts, one more formula has to show that the parts cover everything.
+
+- Lemma keeps the formula, as it has written it for the solver, and the solution or the proof, with the version of the
+  solver, its options and the limits. The same formula with the same seed gives the same proof.
+- A formula has at most 2,000,000 variables and 16,777,216 numbers, counting each literal and the end of each clause,
+  and its file at most 256 MiB. Lemma needs up to about 300 MB of memory for one of that size. A larger one is turned
+  down.
+- The model chooses the time, up to an hour, the memory, up to 8 GiB, and how large a proof may get, up to 4 GiB. A
+  proof can be much larger than its formula. If more than 1,024 MB could stay for good, Lemma asks you first.
+- The check comes after that time and is no part of it. For a solution it takes at most 15 minutes. For a proof each of
+  the two checkers has up to half an hour.
+- The solver and cake_lpr run in the isolation of programs and see nothing but the formula and the proof. They only read
+  data, so they run without a question in `ask` as well, and not at all in `read-only`.
+- The authors of cake_lpr have proved about its machine code that it accepts no wrong proof. Lemma has not examined
+  that. It does not cover the files that connect this machine code to Windows, their compiler, Windows itself or your
+  computer.
+
+#### Proofs in Lean
+
+[Lean](https://lean-lang.org) is a language in which a computer can follow a proof step by step. A model can write a
+proof in it, and Lemma can have that checked. You have to want this twice: once to get Lean, and once to let the model
+use it. Until then nothing of it is downloaded, started or said to a model.
+
+```powershell
+lemma tools add lean                            # Lean 4.37.1: 688 MB to download, 2.6 GB on the disk
+lemma tools add mathlib                         # all of its library Mathlib: 482 MB more, 6.5 GB on the disk
+lemma tools add mathlib Mathlib.Tactic.Ring     # or only what these modules need, here 71 MB and 0.7 GB
+```
+
+Then `/lean on` lets the model use it, now and in later conversations, and `lemma run --compute --lean` does for one
+question. `lemma tools` shows what is here, and `lemma tools remove lean` or `mathlib` deletes it. All of it comes from
+github.com and cache.mathlib.org, each file has to have the SHA-256 that this Lemma knows, and nothing is installed
+anywhere else. If you have a Lean of your own, Lemma neither needs nor touches it. In its own copy Lemma changes one
+file, `libInit_shared.dll`: it asks for parts of Windows that show windows, and those do not exist in the isolation.
+
+What has come of a download stays if it breaks off or you stop it, and the next try goes on from there. Reading 9 GB
+before each start would take too long, so there Lemma compares the programs with their SHA-256 and all other files only
+by name and size: it does not notice a changed module of the same size. `lemma tools add lean` and `lemma tools add
+mathlib` read every file that is here and replace what is not as it was. The programs of Lean cannot open files with a
+long path. So the path of Lemma's own folder can have at most 119 characters for Lean, and 98 for all of Mathlib.
+
+For each proof the model gives the statement in Lean, the definitions that it needs, what it is supposed to say in
+words, and the source with the proof. Lean runs what is in a source while it reads it. So this counts as a program: it
+runs in the same isolation, `ask` shows you all of it before, and `read-only` allows none. What comes of it is one of
+these:
+
+| | What it means, and what not |
+| --- | --- |
+| Lean did not get to the end, or does not accept the source | Nothing is known about the statement |
+| The proof is not complete | A goal is open, or the source says `sorry`. Nothing is proven |
+| Lean finds no error in the source | It may prove something else than the statement |
+| It rests on other axioms | The statement follows from something that nobody has checked. `native_decide` adds such an axiom |
+| Two other checkers accept the proof | The theorem proves the statement as Lean reads it, with its definitions and down to the three axioms that everybody uses in Lean |
+
+Only the last one is [evidence](#kept-files-and-checks) that an answer can rest on. A source can deceive Lean, so Lemma
+does not believe what Lean says about it. The statement and its definitions are read apart from the source, and two
+other programs, con-ron and nanoda, go through the whole proof. con-ron and Lemma itself then compare what is proven
+with that statement, each in its own way. Both programs come with Lean. The authors of con-ron say that a model has
+written its code, and they make no claim of high assurance, which is one more reason to ask both.
+
+The statement and the definitions are words of the model as well. So nothing in them may run a program, leave something
+open, or change what other words mean: Lean stops at the first part that is not on a short list of ordinary ones, there
+are no comments in a statement, an instance can only be for a type that is defined there, and none can be a coercion. A
+statement can also not bring in an instance that nobody sees, and neither it nor a definition can have letters that look
+like others, except for some that people need, such as ν beside v. What a definition says is still up to the model. A
+`Prime` of its own can be anything, and with `let _ := own` a sum inside of it can be another one than usual. So the
+result names the words that the model has defined, those in the statement first and without exception, and the text of
+all of them stands below it.
+
+**Whether the statement says what you mean, only you can decide.** A proof of a statement that is weaker than your
+question, or that uses a word in another sense, is a correct proof of something else. So read the statement and the
+meaning next to it. You find both in `/evidence`, with the definitions and with what nanoda has read as the statement,
+and `lemma verify ID` has all of it checked once more, without a model. If the source, the statement or its meaning
+changes, it needs a check of its own. Numbers without a type are natural numbers in Lean, so `2 / 3 * 3 = 0` is true.
+
+A proof that needs a few modules of Mathlib takes about 20 seconds and up to 2.5 GB of memory. With `import Mathlib` it
+takes about 45 seconds and 5 GB, or more than two minutes and 7 GB if the statement rests on as much as an integral
+does, and the first time a minute more. The model says how long Lean may take for its source, up to 5 minutes, and how
+much memory, up to 8 GB. The other steps have limits of their own: two and a half minutes more for the statement and its
+comparison, and 5 minutes for each checker and each text that the checkers get. `lemma export ID` writes all of it down
+so that anybody who has Lean can check it without Lemma. There are no projects with several files, no other packages and
+no editor. The cache of Mathlib sees which modules you get, and your address on the internet.
 
 ### Native Persist
 
@@ -366,7 +641,7 @@ Every run ends with one of these. An answer that has arrived is not an answer th
 | Outcome | Meaning |
 | --- | --- |
 | `answered` | The model has finished its answer. Nothing here has checked it |
-| `supported` | The answer cites a check that has accepted the evidence. `lemma run` has no such checks yet |
+| `supported` | The answer cites something that a [check](#kept-files-and-checks) has accepted, which can happen with `--compute`. Whether the answer follows from that was not checked, and nothing else in it either |
 | `unverified` | A whole answer that only the model vouches for, or one that a check has rejected |
 | `partial` | The model says that a part is settled and the rest is open |
 | `blocked` | The model says that it cannot go on, or its last replies got no further |
@@ -400,7 +675,8 @@ list prices of 2026-12-26 without taxes or discounts. It leaves room for the 10%
 keeps its data in the United States. For a model whose price it does not know, and once these prices are half a year
 old, Lemma refuses a limit in dollars. A plan has no price for each request, so it has no such limit either.
 
-"Supported" means that a check has accepted the evidence. A proof that only the model vouches for stays "Not verified",
+If an answer cites something that a check has accepted, Lemma says so below it, together with what exactly was checked.
+Whether the answer follows from that is for you to judge. A proof that only the model vouches for stays "Not verified",
 however sure the model is.
 
 ## Privacy
@@ -417,8 +693,14 @@ however sure the model is.
   the model reads. A program can see in which folder it runs, and usually your Windows user name is a part of that. The
   files of a program are in `compute` in Lemma's folder as long as a question goes on. The code and what the model has
   read of the output stay in the conversation.
+- [Files that a program keeps](#kept-files-and-checks) are in `artifacts` in Lemma's folder, together with the text of
+  every program, what it has printed and what was checked. None of it is encrypted. It stays until you remove it.
 - When a program needs a [package](#packages) that is not on your computer, Lemma asks pypi.org for it and downloads it from
   files.pythonhosted.org. Packages are in `packages` in Lemma's folder.
+- When a C++ program needs [a compiler, a library or source code](#c-and-c) that is not on your computer, Lemma
+  downloads it from GitHub (github.com, codeload.github.com and githubusercontent.com) or from repo.msys2.org. They
+  learn your address on the internet and which files Lemma wants. Tools are in `tools` in Lemma's folder.
+- [Lean and Mathlib](#proofs-in-lean) come from GitHub and cache.mathlib.org, and only after `lemma tools add`.
 - Accounts and keys stay in `%LOCALAPPDATA%\Lemma`, encrypted by Windows so that only your user account can read them.
 - Conversations are in the same folder, in `cli\conversations.db`. They contain your messages, the answers and what the
   model needs to go on, such as its encrypted reasoning. They contain no key, token or email address, unless you type
@@ -474,12 +756,22 @@ cargo test --locked -p lemma-exec
 $env:LEMMA_PACK = "C:\SOME\NEW\FOLDER"; cargo test --locked --test connections
 ```
 
-If `LEMMA_PYPI` names another folder, for packages, the same command also runs the tests with NumPy, SciPy, SymPy, mpmath
-and Matplotlib. They are the only ones that need the internet: the first time they download about 80 MB from PyPI.
+If `LEMMA_PYPI` names another folder, for packages, the same command also runs the tests with NumPy, SciPy, SymPy,
+mpmath and Matplotlib. They are the only ones that need the internet: the first time they download about 80 MB from
+PyPI. If `LEMMA_TOOLS` names a folder with the archive of w64devkit, the list `ucrt64.db` of MSYS2 with its signature,
+the packages that the tests use, and the source code of CaDiCaL as `arminbiere.cadical-rel-2.2.1.tar.gz`, it also runs
+those with a compiler. With the archive of Lean and a folder `ltar` with files from the cache of Mathlib in
+`LEMMA_LEAN`, it runs those with Lean. `LEMMA_LARGE` adds some that take long and need many gigabytes of the disk.
 
 ## License
 
 [Apache-2.0](LICENSE). The components in the Windows executable are listed in
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), those of `lemma-exec.exe` in
-[exec/THIRD-PARTY-NOTICES.txt](exec/THIRD-PARTY-NOTICES.txt) and those of its Python in
-[exec/PYTHON-NOTICES.txt](exec/PYTHON-NOTICES.txt).
+[exec/THIRD-PARTY-NOTICES.txt](exec/THIRD-PARTY-NOTICES.txt), those of its Python in
+[exec/PYTHON-NOTICES.txt](exec/PYTHON-NOTICES.txt) and those of the solver in
+[exec/SAT-NOTICES.txt](exec/SAT-NOTICES.txt).
+
+The names of the most downloaded packages in `exec/known-packages.txt` are made from
+[top-pypi-packages](https://hugovk.dev/top-pypi-packages), [Release 2026.12](https://doi.org/10.5281/zenodo.24709135), by
+Hugo van Kemenade and others, under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Lemma has kept only the names
+and sorted them.

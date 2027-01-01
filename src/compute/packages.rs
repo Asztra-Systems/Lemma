@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -19,16 +19,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::ScopedJoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use lemma_exec::place::{Checked, Lock, free, read, real, remove, sum};
-use lemma_exec::supervise::{self, Desk, FREE};
-use lemma_exec::{Limits, Outcome, Plan, Status, consult, system};
+use lemma_exec::place::{Checked, Lock, read, real, remove, sum};
+use lemma_exec::supervise::{Exits, FREE};
+use lemma_exec::{Limits, Status, consult, system};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::sandbox::{Install, digest, hex, list, read_list, write_list};
-use super::{Halt, Requirement, Step, Trouble, is_version};
+use super::depot::{Tell, read_json, rename, storage, wait};
+use super::fetch::{self, Miss, Want};
+use super::local::PROCESSES;
+use super::sandbox::{self, Errand, Install, digest, hex, list, read_list, write_list};
+use super::{Halt, MEMORY, Requirement, Step, Trouble, is_version};
 use crate::cancel::lock;
-use crate::http::{self, Client, Request};
+use crate::http::{Client, Request};
 
 const CHOOSE: &str = include_str!("choose.py");
 const UNPACK: &str = include_str!("unpack.py");
@@ -49,6 +52,9 @@ const PATIENCE: [Duration; 2] = [Duration::from_secs(120), Duration::from_secs(9
 const TRIES: usize = 3;
 /// How many are unpacked at the same time.
 const AT_ONCE: usize = 3;
+
+/// How people know the index.
+const FROM: &str = "pypi.org";
 
 /// Where packages come from. Only a test has another place than [`Index::public`].
 #[derive(Clone, Debug)]
@@ -170,6 +176,13 @@ pub struct Ready {
     _held: Lock,
 }
 
+impl Ready {
+    /// Exactly what a program has had, for the record of it.
+    pub fn list(&self) -> Vec<Value> {
+        self.wheels.iter().map(|wheel| json!([wheel.name, wheel.version, wheel.sha256])).collect()
+    }
+}
+
 /// What somebody can see and remove.
 pub struct Kept {
     pub name: String,
@@ -182,25 +195,6 @@ pub struct Shelf {
     root: PathBuf,
     /// Those whose files this Lemma has compared with their list.
     checked: Mutex<HashSet<String>>,
-}
-
-type Tell<'a> = &'a dyn Fn(Step);
-
-fn storage(_: io::Error) -> Trouble {
-    Trouble::new("storage")
-}
-
-fn read_json<T: for<'a> Deserialize<'a>>(path: &Path) -> Option<T> {
-    let mut tries = 0;
-    loop {
-        match read(path, 1 << 20) {
-            Ok(text) => return serde_json::from_slice(&text).ok(),
-            // Somebody has it for a moment. To take it for missing would bring other versions.
-            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) && tries < 100 => tries += 1,
-            Err(_) => return None,
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 impl Shelf {
@@ -374,7 +368,7 @@ impl Shelf {
         let wheels = match known {
             Some(wheels) => wheels,
             None => {
-                tell(Step::Choosing);
+                tell(Step::Choosing(FROM));
                 self.choose(wanted, &client, halt)?
             }
         };
@@ -554,15 +548,30 @@ impl Shelf {
     ) -> Result<u64, Trouble> {
         fs::create_dir_all(work.join("in")).map_err(storage)?;
         let file = work.join("in").join(wheel.file());
-        let mut tries = 0;
-        loop {
-            tries += 1;
-            match self.download(wheel, &file, client, halt, tell, before) {
-                Err(trouble) if trouble.is_passing() && tries < TRIES => {}
-                Err(trouble) if trouble.code == "packages_offline" => return Err(self.offline()),
-                done => return done,
+        let (name, title) = (&wheel.name, format!("{} {}", wheel.name, wheel.version));
+        // Unpacked and compiled, most packages are four times as large.
+        let want = Want {
+            url: &wheel.url,
+            onward: &[],
+            most: DOWNLOAD - before,
+            sha256: Some(&wheel.sha256),
+            free: self.index().free,
+            times: 5,
+        };
+        let step = |done, all| tell(Step::Getting { name: title.clone(), from: FROM, done, all });
+        fetch::fetch(client, &want, &file, halt, &step).map_err(|miss| {
+            const CODES: [&str; 5] =
+                ["packages_offline", "packages_slow", "packages_gone", "packages_large", "packages_damaged"];
+            let trouble = fetch::trouble(miss, CODES);
+            match miss {
+                Miss::Offline => self.offline(),
+                Miss::Gone => trouble
+                    .with(format!("It is {title}. `lemma packages remove {name}` lets Lemma choose another version.")),
+                Miss::Large => trouble.with(format!("With `{name}` it is more than {} MB.", DOWNLOAD >> 20)),
+                Miss::Damaged => trouble.with(format!("It is `{name}`.")),
+                _ => trouble,
             }
-        }
+        })
     }
 
     /// Unpacks what was downloaded and gives it its place.
@@ -606,69 +615,6 @@ impl Shelf {
         Ok(())
     }
 
-    fn download(
-        &self,
-        wheel: &Wheel,
-        path: &Path,
-        client: &Client,
-        halt: &Halt,
-        tell: Tell<'_>,
-        before: u64,
-    ) -> Result<u64, Trouble> {
-        halt.check()?;
-        let latest = Some(Instant::now() + PATIENCE[1]);
-        let request = Request { url: &wheel.url, bearer: None, headers: &[], body: None };
-        let lost = |why| {
-            Trouble::new(match why {
-                _ if halt.is_over() => "stopped",
-                http::Trouble::Late | http::Trouble::TooLate => "packages_slow",
-                _ => "packages_offline",
-            })
-        };
-        let mut response = client.send(request, halt.sooner(latest), &halt.cancel).map_err(lost)?;
-        if matches!(response.status, 404 | 410) {
-            let Wheel { name, version, .. } = wheel;
-            let more =
-                format!("It is {name} {version}. `lemma packages remove {name}` lets Lemma choose another version.");
-            return Err(Trouble::new("packages_gone").with(more));
-        }
-        if response.status != 200 {
-            return Err(Trouble::new("packages_offline"));
-        }
-        let length = response.length;
-        let too_large = || {
-            let name = &wheel.name;
-            Trouble::new("packages_large").with(format!("With `{name}` it is more than {} MB.", DOWNLOAD >> 20))
-        };
-        if before + length.unwrap_or(0) > DOWNLOAD {
-            return Err(too_large());
-        }
-        // Unpacked and compiled, most packages are four times as large.
-        let room = free(&self.root).unwrap_or(0);
-        if room < self.index().free.saturating_add(length.unwrap_or(DOWNLOAD) * 5) {
-            return Err(Trouble::new("disk_low"));
-        }
-        let mut file = File::create(path).map_err(storage)?;
-        let mut done = 0;
-        let step = |done| Step::Getting { name: wheel.name.clone(), version: wheel.version.clone(), done, all: length };
-        tell(step(0));
-        while let Some(chunk) = response.chunk().map_err(lost)? {
-            halt.check()?;
-            file.write_all(&chunk).map_err(storage)?;
-            let earlier = done >> 20;
-            done += chunk.len() as u64;
-            if before + done > DOWNLOAD {
-                return Err(too_large());
-            }
-            if done >> 20 != earlier {
-                tell(step(done));
-            }
-        }
-        drop(file);
-        let is_it = sum(&mut File::open(path).map_err(storage)?).is_ok_and(|sum| hex(&sum) == wheel.sha256);
-        if is_it { Ok(done) } else { Err(Trouble::new("packages_damaged").with(format!("It is `{}`.", wheel.name))) }
-    }
-
     /// Has the sandbox unpack it. Whatever is wrong with the file, it stays in there.
     fn unpack(
         &self,
@@ -677,48 +623,38 @@ impl Shelf {
         disk: u64,
         halt: &Halt,
     ) -> Result<(), Trouble> {
-        let text = |path: &Path| {
-            real(path).ok().and_then(|path| path.to_str().map(str::to_owned)).ok_or_else(|| Trouble::new("storage"))
-        };
+        let find = |path: &Path| real(path).map_err(storage);
         fs::write(input.join("unpack.py"), UNPACK).map_err(storage)?;
         let (runtime, input, files, scratch) =
-            (text(&self.install.runtime)?, text(input)?, text(files)?, text(scratch)?);
+            (find(&self.install.runtime)?, find(input)?, find(files)?, find(scratch)?);
         let words = ["-I", "-B", "-X", "utf8"].map(str::to_owned).into_iter();
-        let words = words.chain([format!("{input}\\unpack.py"), format!("{input}\\{}", wheel.file()), files.clone()]);
+        let paths = [input.join("unpack.py"), input.join(wheel.file()), files.clone()];
         let limits = Limits {
             wall_ms: 600_000,
             cpu_ms: 1_800_000,
-            memory: super::MEMORY,
-            processes: super::PROCESSES,
+            memory: MEMORY,
+            processes: PROCESSES,
             output: 64 << 10,
             disk,
             files: 50_000,
         };
-        let plan = Plan {
-            id: "package".into(),
-            program: format!("{runtime}\\python.exe"),
-            arguments: words.collect(),
-            readable: vec![runtime, input],
-            writable: vec![files, scratch.clone()],
-            directory: scratch,
+        let errand = Errand {
+            id: "package",
+            program: &runtime.join("python.exe"),
+            words: words.chain(paths.iter().map(|path| path.to_string_lossy().into_owned())).collect(),
+            readable: vec![&runtime, &input],
+            writable: vec![&scratch, &files],
             limits,
         };
-        let desk = Desk::new();
-        let stop = desk.stop();
-        if let Some(latest) = halt.sooner(None) {
-            stop.stop_at(latest);
-        }
-        let _wake = halt.cancel.on_trip(move || stop.stop());
-        let outcome = supervise::run(&plan, &self.install.helper, desk);
-        let Outcome { status, code, why, is_clean, .. } = outcome;
-        if !is_clean {
+        let ran = sandbox::carry(&self.install, errand, halt, Exits::default()).map_err(storage)?;
+        if !ran.is_clean {
             return Err(Trouble::new("cleanup"));
         }
         halt.check()?;
-        Err(match status {
-            Status::Exited if code == Some(0) => return Ok(()),
-            Status::Refused => Trouble::new(why.unwrap_or("sandbox_failed")),
-            Status::DiskLimit if why == Some("disk_low") => Trouble::new("disk_low"),
+        Err(match ran.status {
+            Status::Exited if ran.code == Some(0) => return Ok(()),
+            Status::Refused => Trouble::new(ran.why.unwrap_or("sandbox_failed")),
+            Status::DiskLimit if ran.why == Some("disk_low") => Trouble::new("disk_low"),
             Status::DiskLimit => Trouble::new("packages_large"),
             _ => Trouble::new("packages_unpacked").with(format!("It is `{}`.", wheel.name)),
         })
@@ -823,34 +759,6 @@ impl Shelf {
 
 fn join(thread: Option<ScopedJoinHandle<'_, Result<(), Trouble>>>) -> Result<(), Trouble> {
     thread.map_or(Ok(()), |thread| thread.join().unwrap_or_else(|_| Err(Trouble::new("packages_unpacked"))))
-}
-
-/// Whoever looks into every new file, such as a scanner for viruses, keeps Windows from this for a moment.
-fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    for _ in 0..100 {
-        match fs::rename(from, to) {
-            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => std::thread::sleep(Duration::from_millis(20)),
-            done => return done,
-        }
-    }
-    fs::rename(from, to)
-}
-
-/// Waits until nobody else has it.
-fn wait(halt: &Halt, take: impl Fn() -> io::Result<Lock>) -> Result<Lock, Trouble> {
-    let mut refusals = 0;
-    loop {
-        match take().map_err(|error| error.raw_os_error()) {
-            Ok(lock) => return Ok(lock),
-            // Somebody has it.
-            Err(Some(32)) => refusals = 0,
-            // Somebody is just giving it back, or nobody may open it at all.
-            Err(Some(5)) if refusals < 100 => refusals += 1,
-            Err(_) => return Err(Trouble::new("storage")),
-        }
-        halt.check()?;
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 #[cfg(test)]

@@ -150,7 +150,8 @@ fn whole(items: &[Item]) {
     assert!(waiting.is_empty(), "{waiting:?} have no result");
 }
 
-/// Accepts the argument "good" and counts how often it runs. What it says can be made longer.
+/// Accepts the argument "good" and counts how often it runs. What is "kept" was checked before. What it says can be made
+/// longer.
 #[derive(Default)]
 struct Good(AtomicU32, usize);
 
@@ -165,7 +166,7 @@ impl Checker for Good {
         let evidence = accepted.then(|| "ev-good".to_owned());
         let summary = format!("the check of {arguments}");
         let output = format!("{summary}: {accepted}{}", " z".repeat(self.1 / 2));
-        Checked { accepted, evidence, output, summary, failed: false }
+        Checked { accepted, evidence, output, summary, failed: false, is_known: arguments.contains("kept") }
     }
 }
 
@@ -739,6 +740,24 @@ fn calls_that_lead_nowhere_do_not_use_up_a_run() {
     let Outcome { reason, code, requests, idle, .. } = asked.outcome;
     assert_eq!((reason, code.as_deref(), requests), (Reason::Blocked, Some("no_progress"), 6));
     assert_eq!((idle.notes, idle.most_in_a_row, idle.withheld), (0, 5, 1));
+}
+
+/// The result of a check that was kept is as good as a new one, but asking for it is no work.
+#[test]
+fn what_was_checked_before_supports_an_answer_and_is_no_step() {
+    let mut world = World::new(Room { tools: true, ..Room::default() });
+    let replies = vec![
+        calls("c1", "check", json!("good and kept")),
+        report("Yes, by ev-good.", json!({"status": "complete", "addressed": []})),
+    ];
+    let Outcome { reason, evidence, checks, .. } = world.ask(PROBLEM, true, replies).outcome;
+    assert_eq!((reason, evidence.as_deref(), checks), (Reason::Supported, Some("ev-good"), 1));
+    let mut world = World::new(Room { tools: true, ..Room::default() });
+    let ids = ["c1", "c2", "c3", "c4", "c5"];
+    let replies = ids.map(|id| calls(id, "check", json!(format!("kept {id}"))));
+    let asked = world.ask(PROBLEM, true, replies.into());
+    let Outcome { reason, code, requests, .. } = asked.outcome;
+    assert_eq!((reason, code.as_deref(), requests), (Reason::Blocked, Some("no_progress"), 5));
 }
 
 /// Neither a pause nor a crash gives a model its notes back.
@@ -1526,7 +1545,7 @@ fn whoever_permits_something_knows_for_what() {
         }
         fn check(&self, _: &str) -> Checked {
             let (summary, output) = ("done".into(), "done".into());
-            Checked { accepted: false, evidence: None, summary, output, failed: false }
+            Checked { accepted: false, evidence: None, summary, output, failed: false, is_known: false }
         }
     }
     let world = World::new(NARROW);

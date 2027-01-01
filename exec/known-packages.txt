@@ -1,4 +1,6 @@
-# The 15,000 most downloaded packages of PyPI, 2026-12-01, https://hugovk.github.io/top-pypi-packages/
+# The 15,000 most downloaded packages of PyPI. Made from hugovk/top-pypi-packages, Release 2026.12, 2026-12-01, by Hugo van
+# Kemenade and others, https://doi.org/10.5281/zenodo.24709135, https://hugovk.dev/top-pypi-packages, under CC BY 4.0,
+# https://creativecommons.org/licenses/by/4.0/. Changed by Lemma: only the names, sorted, without the numbers of downloads.
 # Lemma looks these names up without a question, see src/compute/packages.rs. This is no judgement about any of them.
 2captcha-python
 2captcha-python-async

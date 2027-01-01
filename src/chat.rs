@@ -73,7 +73,11 @@ const HELP: &str = "\
 /back          Go back from there
 /sources       Show what was looked up, and what became of it
 /permissions   Choose what the model may run by itself: auto, ask or read-only
+/lean          Show what there is of Lean, or let the model use it: /lean on or off
 /python        Show the last program of the model and what it printed
+/artifacts     Show the files that programs have left
+/evidence      Show what was checked, and what was not
+/verify ID     Check a file or what was said about it again
 /now TEXT      Add this to the question that is being answered or paused
 /queue TEXT    Ask this next. During an answer, plain messages do the same
 /status        Show what is going on, who pays and what is left
@@ -127,6 +131,7 @@ pub fn run(
         let settings = settings::load(&services.home);
         let compute = |install| Arc::new(Compute::new(install, &services.home, settings.permission()));
         chat.compute = services.compute.clone().map(compute);
+        chat.compute.iter().for_each(|compute| compute.use_lean(settings.lean()));
         (chat.web, chat.preset) = (settings.web(), settings.persist);
     }
     let problem = match id.map(|id| chat.open(id)) {
@@ -153,6 +158,10 @@ pub fn run(
     if let Some(problem) = problem.filter(|problem| problem.code != "not_connected") {
         paper.aside("\n");
         chat.explain(&problem, Place::Menu);
+    }
+    if let Some(notice) = chat.compute.as_ref().and_then(|compute| compute.missing_lean()) {
+        paper.aside("\n");
+        chat.note(&notice);
     }
     if let Err(failure) = chat.show() {
         chat.explain(&failure, Place::Conversation);
@@ -313,8 +322,12 @@ impl Chat {
         offer(self.aside.is_some(), "/back", "Go back to the conversation from before");
         offer(self.open.is_some() && has_accounts, "/sources", "Show what was looked up, and what became of it");
         offer(self.compute.is_some(), "/permissions", "Choose what the model may run by itself");
+        offer(self.compute.is_some(), "/lean", "Choose whether the model can have proofs checked");
         let has_run = self.compute.as_ref().is_some_and(|compute| compute.last().is_some());
         offer(has_run, "/python", "Show the last program and what it printed");
+        let has_records = self.has_records();
+        offer(has_records, "/artifacts", "Show the files that programs have left");
+        offer(has_records, "/evidence", "Show what was checked, and what was not");
         offer(connection.is_some(), "/status", "Show what is going on, who pays and what is left");
         offer(connection.is_some() && self.open.is_some(), "/usage", "Show what this conversation has used");
         offer(self.open.is_some(), "/attempt", "Show the last work on a question that has no answer");
@@ -333,6 +346,7 @@ impl Chat {
         }
         state.extend(web.map(str::to_owned));
         state.extend(self.permission_state().map(str::to_owned));
+        state.extend(self.lean_state().map(str::to_owned));
         if self.aside.is_some() {
             state.push("/back to the other conversation".into());
         }
@@ -367,6 +381,7 @@ impl Chat {
             state.extend(limits.iter().map(String::as_str));
             state.extend(self.web_state());
             state.extend(self.permission_state());
+            state.extend(self.lean_state());
             state.extend(self.aside.as_ref().map(|_| "/back"));
             state.push("/help");
             let billing = connection.auth.map_or(&[][..], Auth::billing);
@@ -437,6 +452,10 @@ impl Chat {
             Command::Back,
             Command::Status,
             Command::Permissions,
+            Command::Lean,
+            Command::Artifacts,
+            Command::Evidence,
+            Command::Verify,
             Command::Help,
             Command::Quit,
         ];
@@ -455,7 +474,11 @@ impl Chat {
             Some(Command::Web) => self.set_web(rest(&line))?,
             Some(Command::Research) => self.research(rest(&line))?,
             Some(Command::Permissions) => self.set_permission(rest(&line))?,
+            Some(Command::Lean) => self.set_lean(rest(&line)),
             Some(Command::Python) => self.show_program(),
+            Some(command @ (Command::Artifacts | Command::Evidence | Command::Verify)) => {
+                self.show_records(command, rest(&line));
+            }
             Some(Command::Sources) => self.sources(),
             Some(Command::Back) => self.back(),
             Some(Command::Queue) => match rest(&line) {
@@ -667,8 +690,16 @@ enum Command {
     Research,
     /// What follows it is what the model may do by itself.
     Permissions,
+    /// What follows it is whether the model can use Lean.
+    Lean,
     /// The last program of the model.
     Python,
+    /// What programs have left. What follows it is one of these.
+    Artifacts,
+    /// What was checked.
+    Evidence,
+    /// What follows it is what shall be checked again.
+    Verify,
     Sources,
     Back,
     Status,
@@ -727,6 +758,7 @@ impl Command {
             "/status" => Self::Status,
             "/sources" => Self::Sources,
             "/python" => Self::Python,
+            "/evidence" => Self::Evidence,
             "/back" => Self::Back,
             "/model" => Self::Model,
             "/effort" => Self::Effort,
@@ -742,6 +774,9 @@ impl Command {
                 "/web" => Self::Web,
                 "/research" => Self::Research,
                 "/permissions" => Self::Permissions,
+                "/lean" => Self::Lean,
+                "/artifacts" => Self::Artifacts,
+                "/verify" => Self::Verify,
                 _ => Self::Unknown,
             },
         })
@@ -819,7 +854,7 @@ impl Paper {
 
     /// Shows a program or what it has printed, so that nobody takes a line of it for one of ours.
     fn code(self, text: &str) {
-        let lines = programs::visible(text).lines().map(|line| format!("│ {line}\n")).collect::<String>();
+        let lines = screen::visible(text).lines().map(|line| format!("│ {line}\n")).collect::<String>();
         if self.live.is_some() || self.watched == Watched::Nothing {
             return self.say(&lines);
         }
@@ -1780,6 +1815,9 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             (None, _) => "This Lemma came without the parts that run programs.".into(),
         },
         Some(Command::Python) => "/python shows the last program once this answer is finished.".into(),
+        Some(Command::Artifacts | Command::Evidence | Command::Verify) => {
+            "What is kept and what was checked can be seen once this answer is finished.".into()
+        }
         Some(Command::Sources) => "/sources shows everything once this answer is finished.".into(),
         Some(Command::Now) => "Type /now and what you want to add.".into(),
         Some(Command::Pause) => {

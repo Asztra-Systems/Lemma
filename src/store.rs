@@ -1226,28 +1226,22 @@ impl Store {
         Ok(spent)
     }
 
+    /// Whether [`delete`](Self::delete) would do it. There is something else that has to go first.
+    pub fn is_deletable(&self, conversation: &Saved, insist: bool) -> Result<(), Refusal> {
+        is_deletable(&self.db, conversation, insist)
+    }
+
     /// Deletes a conversation and everything about it. Only for whoever [holds](Self::hold) it. What could still go on,
     /// or may still cost something, only disappears if somebody insists. Requests without a known end or price stay on
     /// record even then, and so does the name of their question, so that it is never sent again. Returns their number.
     pub fn delete(&mut self, conversation: &Saved, insist: bool) -> Result<i64, Refusal> {
         let (transaction, _) = self.write()?;
-        // What has come to a stop by itself is over, unless somebody goes on with it.
-        let sql = "SELECT EXISTS (SELECT 1 FROM run WHERE conversation = ?1 AND (status = 'active' OR NOT ?2 \
-            AND status <> 'finished' AND NOT (status = 'paused' AND reason <> 'paused')))";
-        let is_open = transaction.query_row(sql, params![conversation.key, insist], |row| row.get(0));
-        if is_open.map_err(refusal)? {
-            return Err("run_open");
-        }
+        is_deletable(&transaction, conversation, insist)?;
         let sql = format!(
             "INSERT INTO remnant (submission, number, payer, sent, reserved) \
-            SELECT submission, number, {PAYS}, sent, reserved FROM dispatch \
-            JOIN run ON run.key = dispatch.run JOIN conversation ON conversation.key = run.conversation \
-            WHERE conversation.key = ?1 AND (state IN ('sent', 'unknown') OR cost IS NULL AND reserved IS NOT NULL)"
+            SELECT submission, number, {PAYS}, sent, reserved FROM {UNRESOLVED}"
         );
         let left = transaction.execute(&sql, [conversation.key]).map_err(refusal)?;
-        if left > 0 && !insist {
-            return Err("request_unresolved");
-        }
         transaction.execute("DELETE FROM conversation WHERE key = ?1", [conversation.key]).map_err(refusal)?;
         transaction.commit().map_err(refusal)?;
         // A file that stays behind says nothing about anybody.
@@ -1259,6 +1253,22 @@ impl Store {
     pub fn remnants(&self) -> Result<i64, Refusal> {
         self.db.query_row("SELECT count(*) FROM remnant", [], |row| row.get(0)).map_err(refusal)
     }
+}
+
+/// Requests of one conversation that can still cost something.
+const UNRESOLVED: &str = "dispatch JOIN run ON run.key = dispatch.run JOIN conversation ON conversation.key = run.conversation \
+    WHERE conversation.key = ?1 AND (state IN ('sent', 'unknown') OR cost IS NULL AND reserved IS NOT NULL)";
+
+fn is_deletable(db: &Connection, conversation: &Saved, insist: bool) -> Result<(), Refusal> {
+    // What has come to a stop by itself is over, unless somebody goes on with it.
+    let sql = "SELECT EXISTS (SELECT 1 FROM run WHERE conversation = ?1 AND (status = 'active' OR NOT ?2 \
+        AND status <> 'finished' AND NOT (status = 'paused' AND reason <> 'paused')))";
+    if db.query_row(sql, params![conversation.key, insist], |row| row.get(0)).map_err(refusal)? {
+        return Err("run_open");
+    }
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM {UNRESOLVED})");
+    let is_left: bool = db.query_row(&sql, [conversation.key], |row| row.get(0)).map_err(refusal)?;
+    if is_left && !insist { Err("request_unresolved") } else { Ok(()) }
 }
 
 /// Brings a file up to date, or fills a new one. Returns where the file is as it was before, if it had anything in it.

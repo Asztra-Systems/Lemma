@@ -4,9 +4,10 @@
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lemma::compute::{Index, Install};
+use lemma::compute::{Index, Install, Programs};
 use lemma_exec::supervise::Helper;
 
 use support::window::Window;
@@ -19,6 +20,7 @@ pub const TESTS: &[(&str, fn())] =
     tests![without_its_parts_nothing_runs_and_everything_else_works, a_model_can_ask_only_where_somebody_has_said_so];
 
 pub const REAL: &[(&str, fn())] = tests![
+    a_helper_that_somebody_has_to_themselves_is_not_missing,
     another_helper_or_another_python_runs_nothing,
     a_model_experiments_finds_its_mistake_and_repairs_it,
     every_provider_and_payer_gets_the_same_results,
@@ -46,6 +48,8 @@ pub const REAL: &[(&str, fn())] = tests![
 pub enum Next {
     Run(String, u64),
     With(Vec<String>, String),
+    /// Any tool, with all of its arguments.
+    Call(&'static str, Value),
     Say(String),
     Report,
 }
@@ -63,7 +67,7 @@ fn leak(text: String) -> &'static str {
 }
 
 /// The words of the question that a request is about, and what has come back for it since.
-fn told(dialect: Dialect, body: &Value) -> (String, Vec<Value>) {
+pub fn told(dialect: Dialect, body: &Value) -> (String, Vec<Value>) {
     let items = if dialect == Dialect::Responses { &body["input"] } else { &body["messages"] };
     let items = items.as_array().unwrap();
     let words = |item: &Value| {
@@ -80,9 +84,10 @@ fn told(dialect: Dialect, body: &Value) -> (String, Vec<Value>) {
 }
 
 /// Plays the next turn of a model that does what this says, given the question and the results so far.
-fn follow(next: impl Fn(&str, &[Value]) -> Next, dialect: Dialect, body: &Value, reply: &mut Reply) {
+pub fn follow(next: impl Fn(&str, &[Value]) -> Next, dialect: Dialect, body: &Value, reply: &mut Reply) {
     let (question, results) = told(dialect, body);
-    let name = leak(format!("c{}", results.len()));
+    // No provider uses one of these twice in a conversation.
+    let name = leak(format!("c{}", dialect.results(body).len()));
     let turn = match next(&question, &results) {
         Next::Say(text) => Turn { text: Vec::leak(vec![leak(text)]), tokens: (10, 5), ..Turn::default() },
         Next::Run(code, seconds) => {
@@ -93,6 +98,10 @@ fn follow(next: impl Fn(&str, &[Value]) -> Next, dialect: Dialect, body: &Value,
         Next::With(packages, code) => {
             let words = leak(json!({"code": code, "packages": packages, "seconds": 60}).to_string());
             let calls = Vec::leak(vec![(name, "run_python", &*Vec::leak(vec![words]))]);
+            Turn { calls, tokens: (10, 5), ..Turn::default() }
+        }
+        Next::Call(tool, arguments) => {
+            let calls = Vec::leak(vec![(name, tool, &*Vec::leak(vec![leak(arguments.to_string())]))]);
             Turn { calls, tokens: (10, 5), ..Turn::default() }
         }
         Next::Report => Turn {
@@ -124,6 +133,17 @@ pub fn install(world: &World, helper: &Path, hash: [u8; 32], runtime: &Path, lis
     fs::write(world.scratch.path().join("compute.json"), parts.to_string()).unwrap();
 }
 
+/// The same with this solver, or with none.
+pub fn install_solver(world: &World, solver: Option<(&Path, [u8; 32])>) {
+    let file = world.scratch.path().join("compute.json");
+    let mut parts: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    (parts["sat"], parts["sat_listing"]) = match solver {
+        Some((folder, listing)) => (json!(folder), json!(listing)),
+        None => (Value::Null, Value::Null),
+    };
+    fs::write(file, parts.to_string()).unwrap();
+}
+
 /// What a child finds there, see `services`.
 pub fn installed(home: &Path) -> Option<Arc<Install>> {
     let parts: Value = serde_json::from_slice(&fs::read(home.join("../compute.json")).ok()?).unwrap();
@@ -131,6 +151,8 @@ pub fn installed(home: &Path) -> Option<Arc<Install>> {
     let hash = |name: &str| serde_json::from_value(parts[name].clone()).unwrap();
     let helper = Helper { path: path("helper"), hash: hash("hash") };
     let mut install = Install::new(helper, path("runtime"), hash("listing"));
+    install.sat = parts["sat"].is_string().then(|| Programs { folder: path("sat"), listing: hash("sat_listing") });
+    install.mirror = parts["mirror"].as_str().map(str::to_owned);
     if let Some(url) = parts["index"].as_str() {
         let (names, files) = (format!("{url}/simple/"), format!("{url}/files/"));
         install.index = Index { names, files, is_local: true, free: parts["free"].as_u64().unwrap() };
@@ -143,14 +165,19 @@ pub fn with_pack(world: World) -> World {
     let pack = pack().unwrap();
     let (helper, runtime) = (pack.join("exec/lemma-exec.exe"), pack.join("python"));
     install(&world, &helper, sum(&helper), &runtime, sum(&runtime.join("runtime.txt")));
+    let solver = pack.join("sat");
+    if solver.exists() {
+        install_solver(&world, Some((&solver, sum(&solver.join("sat.txt")))));
+    }
     world
 }
 
-/// Nobody works with the helper or Python any more. Windows lets nobody open a program for writing while it runs.
+/// Nobody works with the helper, Python or the solver any more. Windows lets nobody open a program for writing while it runs.
 #[track_caller]
 pub fn is_quiet() {
     let start = Instant::now();
-    for name in ["exec/lemma-exec.exe", "python/python.exe"] {
+    let all = ["exec/lemma-exec.exe", "python/python.exe", "sat/cadical.exe", "sat/cake_lpr.exe"];
+    for name in all.into_iter().filter(|name| pack().unwrap().join(name).exists()) {
         while fs::OpenOptions::new().write(true).open(pack().unwrap().join(name)).is_err() {
             assert!(start.elapsed() < Duration::from_secs(5), "{name} is still running");
             std::thread::sleep(Duration::from_millis(20));
@@ -159,7 +186,12 @@ pub fn is_quiet() {
 }
 
 pub fn is_running() -> bool {
-    fs::OpenOptions::new().write(true).open(pack().unwrap().join("python/python.exe")).is_err()
+    runs("python/python.exe")
+}
+
+/// Whether anybody works with this part of the pack.
+pub fn runs(name: &str) -> bool {
+    fs::OpenOptions::new().write(true).open(pack().unwrap().join(name)).is_err()
 }
 
 /// Waits for this, wherever its lines break.
@@ -169,7 +201,7 @@ pub fn sees(window: &mut Window, text: &str) {
     window.until(text, |window| flat(window.terminal.text()).contains(text));
 }
 
-fn id_of(world: &World) -> String {
+pub fn id_of(world: &World) -> String {
     let done = finish(&mut world.lemma(&["history"]), b"");
     done.stdout.split_whitespace().next().unwrap_or_else(|| panic!("{}", done.stderr)).to_owned()
 }
@@ -245,6 +277,35 @@ fn a_model_can_ask_only_where_somebody_has_said_so() {
     let asked = &bodies(&world)[before];
     assert_eq!(Dialect::Responses.offered(asked), 0, "{asked}");
     assert!(!world.home().join("compute").exists());
+}
+
+fn a_helper_that_somebody_has_to_themselves_is_not_missing() {
+    let pack = pack().unwrap();
+    let held = Arc::new(Mutex::new(None::<fs::File>));
+    let free = held.clone();
+    let world = scripted(move |_, results| match results {
+        [] => run("print(6 * 7)"),
+        [only] => {
+            assert_eq!((&only["status"], &only["why"]), (&json!("unavailable"), &json!("helper_busy")), "{only}");
+            // Shorter than Lemma waits.
+            let held = free.lock().unwrap().take();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(held);
+            });
+            run("print(6 * 7)")
+        }
+        [_, last] => say_so(format!("It says {}", last["stdout"])),
+        _ => panic!(),
+    });
+    let helper = world.scratch.path().join("lemma-exec.exe");
+    fs::copy(pack.join("exec/lemma-exec.exe"), &helper).unwrap();
+    let python = pack.join("python");
+    install(&world, &helper, sum(&helper), &python, sum(&python.join("runtime.txt")));
+    *held.lock().unwrap() = Some(fs::OpenOptions::new().write(true).open(&helper).unwrap());
+    let done = once(&world, &["--compute"], "count");
+    assert_eq!(done.stdout.trim(), "It says \"42\\n\"", "{}", done.stderr);
+    assert!(done.stderr.contains("to itself"), "{}", done.stderr);
 }
 
 fn another_helper_or_another_python_runs_nothing() {
@@ -413,6 +474,8 @@ fn every_provider_and_payer_gets_the_same_results() {
         payers.push((&["--auth", "chatgpt"], Dialect::Responses));
     }
     let mut seen = Vec::new();
+    // Programs in two languages and the checks of what they leave. The solver only comes with some packages.
+    let tools = 3 + usize::from(pack().unwrap().join("sat").is_dir());
     for (payer, dialect) in payers {
         let world = with_pack(scripted(|_, results| match results {
             [] => run("bad = [n for n in range(50) if (n*n + n + 41) % 41 == 0 and n]\nassert not bad, bad[0]"),
@@ -427,7 +490,7 @@ fn every_provider_and_payer_gets_the_same_results() {
         assert_eq!(requests.len(), 3, "{payer:?}");
         for request in &requests {
             assert_eq!(dialect.flaw(request), None, "{payer:?}");
-            assert_eq!(dialect.offered(&request.json()), 1, "{payer:?}");
+            assert_eq!(dialect.offered(&request.json()), tools, "{payer:?}");
         }
         let mut results = told(dialect, &requests[2].json()).1;
         // Everything but how a line of a traceback is broken is the same, and that depends on nobody who pays.
@@ -777,7 +840,7 @@ fn somebody_decides_about_each_program() {
     assert!(panel.contains("Auto") && panel.contains("Read-only"), "{panel}");
     choose(&mut window, "Ask ");
     sees(&mut window, "nothing runs without your yes");
-    assert!(window.below().contains("Ask before programs"), "{}", window.below());
+    window.until("the setting at the bottom", |window| window.below().contains("Ask before programs"));
     window.send("work it out");
     window.asks(RUN_IT);
     assert!(window.terminal.text().contains("print('first one')"), "{}", window.terminal.text());
@@ -789,7 +852,7 @@ fn somebody_decides_about_each_program() {
     });
     // Enter alone never runs anything.
     window.agree();
-    sees(&mut window, "then \"Not run. The user has seen this program and has said no.\"");
+    sees(&mut window, "then \"Not run. The user has seen this and has said no.\"");
     let seen = results(&world);
     assert_eq!(seen[0]["stdout"], "first one\n");
     assert_eq!(world.questions().len(), 3);

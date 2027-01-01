@@ -1,10 +1,14 @@
 //! `lemma packages`: the public packages that programs can use, for whoever wants to see, prepare or remove them.
 
+#[cfg(windows)]
 use std::sync::Arc;
 
-use crate::compute::{Halt, Requirement, Shelf, Step, size, unavailable};
+use crate::compute::Requirement;
+#[cfg(windows)]
+use crate::compute::{Halt, Shelf, Step, size, unavailable};
 use crate::connect::Services;
 use crate::once::note;
+#[cfg(windows)]
 use crate::os;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,11 +20,19 @@ pub enum Act {
     Remove(Option<Vec<Requirement>>),
 }
 
+fn nothing() -> i32 {
+    note("This Lemma came without the parts that run programs, so it keeps no packages.");
+    2
+}
+
+#[cfg(not(windows))]
+pub fn run(_: &Services, _: &Act) -> i32 {
+    nothing()
+}
+
+#[cfg(windows)]
 pub fn run(services: &Services, act: &Act) -> i32 {
-    let Some(install) = &services.compute else {
-        note("This Lemma came without the parts that run programs, so it keeps no packages.");
-        return 2;
-    };
+    let Some(install) = &services.compute else { return nothing() };
     let shelf = Shelf::new(Arc::clone(install), &services.home);
     match act {
         Act::Show => show(&shelf),
@@ -43,6 +55,7 @@ pub fn run(services: &Services, act: &Act) -> i32 {
     }
 }
 
+#[cfg(windows)]
 fn show(shelf: &Shelf) -> i32 {
     let kept = shelf.kept();
     let mut text: String =
@@ -54,6 +67,7 @@ fn show(shelf: &Shelf) -> i32 {
     crate::cli::print(&text)
 }
 
+#[cfg(windows)]
 fn add(shelf: &Shelf, wanted: &[Requirement]) -> i32 {
     let halt = Halt::default();
     let cancel = halt.cancel.clone();

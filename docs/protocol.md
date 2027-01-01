@@ -149,8 +149,9 @@ wait for their turn, and only one process works on it.
 | `paused` | Can go on, but only after `resume`. `code` says why |
 | `finished` | Over. `reason` says how |
 
-Reasons are `answered`, `supported` (a check has accepted the evidence), `unverified`, `partial` (a part is settled, by
-the model's own account), `blocked`, `stopped`, `limit`, `refused`, `incomplete`, `interrupted`, `failed` and `paused`.
+Reasons are `answered`, `supported` (the answer cites something that a check has accepted), `unverified`, `partial` (a
+part is settled, by the model's own account), `blocked`, `stopped`, `limit`, `refused`, `incomplete`, `interrupted`,
+`failed` and `paused`.
 The last one means that a limit or a server has ended a request that may have cost something. `code` says what, and
 there is nothing to resume unless the host has asked for `recovery`. `unverified` with the code `candidate` is a whole
 answer, such as a proof, that only the model vouches for. `blocked` with the code `reported` means that the model says

@@ -62,6 +62,9 @@ impl Window {
                 return;
             }
             self.terminal.listen(Duration::from_millis(10));
+            if let Some(gone) = self.terminal.gone().filter(|_| !condition(self)) {
+                panic!("waiting for {what}: {gone}\n{}", self.terminal.rows().join("\n"));
+            }
         }
         panic!("waiting for {what}:\n{}", self.terminal.rows().join("\n"));
     }

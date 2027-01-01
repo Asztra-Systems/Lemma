@@ -27,7 +27,7 @@ mod tls;
 const USER_AGENT: &str = concat!("lemma/", env!("CARGO_PKG_VERSION"));
 /// A model that thinks hard may be silent for minutes.
 const LONGEST_SILENCE: Duration = Duration::from_secs(600);
-/// How long a server may refuse to take the next few kilobytes.
+/// How long a server may refuse to take the next few kilobytes, or to send those of a file.
 const LONGEST_STALL: Duration = Duration::from_secs(60);
 /// How long the end of a finished response may take before its connection is given up.
 const LAST_BYTES: Duration = Duration::from_millis(100);
@@ -118,6 +118,8 @@ pub struct Response {
     pub retry_after: Option<u64>,
     /// The size of the content, if the server says so.
     pub length: Option<u64>,
+    /// Where it sends somebody who wants this. Nobody here goes there by itself.
+    pub location: Option<String>,
     /// The server says itself where the response ends. Otherwise that is wherever the connection does.
     is_framed: bool,
     exchange: Exchange,
@@ -131,6 +133,7 @@ enum Part {
         has_name: bool,
         retry_after: Option<u64>,
         length: Option<u64>,
+        location: Option<String>,
         is_framed: bool,
         at: Instant,
     },
@@ -147,9 +150,16 @@ impl Client {
         Self { idle: Arc::default(), https_only, is_direct: false }
     }
 
-    /// Goes to no proxy, whatever the environment says. An address there can come with a password.
+    /// For public files. Goes to no proxy, whatever the environment says. An address there can come with a password.
     pub fn direct(https_only: bool) -> Self {
         Self { is_direct: true, ..Self::new(https_only) }
+    }
+
+    fn settings(&self) -> ConfigBuilder<AgentScope> {
+        match settings(self.https_only) {
+            settings if self.is_direct => settings.proxy(None).timeout_per_read(Some(LONGEST_STALL)),
+            settings => settings,
+        }
     }
 
     pub fn send(&self, request: Request<'_>, deadline: Option<Instant>, cancel: &Cancel) -> Result<Response, Trouble> {
@@ -177,17 +187,13 @@ impl Client {
         let content = request.body.map(|(_, content)| content);
         let sent = content.as_ref().map_or(0, |content| content.len() as u64);
 
-        let fresh = || match settings(self.https_only) {
-            settings if self.is_direct => settings.proxy(None),
-            settings => settings,
-        };
-        let agent = lock(&self.idle).pop().unwrap_or_else(|| fresh().build().into());
+        let agent = lock(&self.idle).pop().unwrap_or_else(|| self.settings().build().into());
         let (tell, steps) = sync_channel(1);
         let mut exchange = Exchange::new(agent.clone(), steps, tell.clone(), self.idle.clone(), cancel);
         let work = move || End::of(tell, |tell| carry_out(&agent, head, content, left, tell));
         std::thread::Builder::new().spawn(work).map_err(|_| Trouble::Unreachable)?;
         match exchange.next()? {
-            Some(Part::Head { status, id, has_name, retry_after, length, is_framed, at }) => {
+            Some(Part::Head { status, id, has_name, retry_after, length, location, is_framed, at }) => {
                 let head = at.duration_since(begun);
                 let named = if id.is_some() { "known" } else { "withheld" };
                 let (begun_at, named) = (Some(begun), has_name.then_some(named));
@@ -200,7 +206,7 @@ impl Client {
                     status: Some(status),
                     ..Course::default()
                 };
-                Ok(Response { status, course, begun, id, retry_after, length, is_framed, exchange })
+                Ok(Response { status, course, begun, id, retry_after, length, location, is_framed, exchange })
             }
             _ => Err(Trouble::Broken),
         }
@@ -233,10 +239,11 @@ fn carry_out(
     let id = id.map(str::to_owned);
     let has_name = NAMES.iter().any(|name| head.headers.contains_key(*name));
     let length = text(&head.headers, "content-length").and_then(|length| length.parse().ok());
+    let location = text(&head.headers, "location").map(str::to_owned);
     let is_framed =
         [header::CONTENT_LENGTH, header::TRANSFER_ENCODING].iter().any(|name| head.headers.contains_key(name));
     let (status, at) = (head.status.as_u16(), Instant::now());
-    let mut part = Part::Head { status, id, has_name, retry_after, length, is_framed, at };
+    let mut part = Part::Head { status, id, has_name, retry_after, length, location, is_framed, at };
     let (mut body, mut buffer) = (body.into_reader(), vec![0; CHUNK_BYTES]);
     // This fails once nobody wants the rest any more.
     while tell.send(Ok(Some(part))).is_ok() {
@@ -726,6 +733,8 @@ mod tests {
         for limit in [steps.resolve, steps.connect, config.timeout_per_write(), config.timeout_per_read()] {
             assert!(limit.is_some_and(|limit| limit <= LONGEST_SILENCE), "{limit:?}");
         }
+        // Nobody has to think before the next part of a file.
+        assert_eq!(Client::direct(true).settings().build().timeout_per_read(), Some(LONGEST_STALL));
     }
 
     #[test]

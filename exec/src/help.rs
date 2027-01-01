@@ -6,6 +6,7 @@ use std::sync::mpsc::sync_channel;
 use std::thread;
 
 use crate::contain::{Out, contain};
+use crate::key::is_user_closed;
 use crate::wire::{self, Stream};
 use crate::{Event, Why};
 
@@ -20,7 +21,7 @@ pub fn help() -> i32 {
         let _ = output.lock().map(|mut to| wire::tell(&mut *to, &Event::Refused { why }));
         1
     };
-    let Ok(plan) = wire::asked(&mut input) else { return refuse(Why::Malformed) };
+    let Ok(asked) = wire::asked(&mut input) else { return refuse(Why::Malformed) };
     // The limits are Lemma's part. Without them this would start anything for anybody.
     if !crate::job::is_limited() {
         return refuse(Why::Failed);
@@ -37,7 +38,11 @@ pub fn help() -> i32 {
         return refuse(Why::Failed);
     }
     let seen = Mutex::new(seen);
-    contain(&plan, &|out| {
+    // Every other thread but this one has the token that the program will get.
+    if !thread::spawn(is_user_closed).join().unwrap_or(false) {
+        return refuse(Why::Exposed);
+    }
+    contain(&asked, &|out| {
         let Ok(mut to) = output.lock() else { return false };
         let is_shown = matches!(out, Out::Event(Event::Started { .. } | Event::Exited { .. }));
         let is_told = match out {

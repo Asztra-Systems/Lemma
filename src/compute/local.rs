@@ -1,0 +1,692 @@
+//! Work that a model asks for on this computer: whether that may happen, and who knows how.
+//!
+//! Each kind of work reads what the model has said into its own form (a [`Wish`]) and carries it out in its own file. Whether it
+//! may happen is decided here and nowhere else, once when somebody asks and once more right before it begins.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::json;
+
+use super::cpp;
+use super::depot::Depot;
+use super::ended::{End, LOST, Printed};
+use super::evidence::Whence;
+use super::lab::{Adapter, Kept, Lab, adapter};
+use super::lean;
+use super::libraries::Libraries;
+use super::packages::Shelf;
+use super::python;
+pub use super::sandbox::Install;
+use super::sandbox::{self, Place};
+use super::solver;
+use super::sources::Sources;
+use super::{
+    About, CHECK_LEAN, CPP, Halt, Output, PYTHON, SOLVE, Shown, Step, UNASKED, VERIFY, Waiting, is_own, size,
+    unavailable, undecided,
+};
+use crate::cancel::lock;
+use crate::engine::{Ask, Call, Checked, Control, Done, Permit, Reply, Tool, Tools};
+use crate::workspace::Permission;
+
+/// What one program may use besides its time and its memory. Windows keeps the first one, the others are watched, see
+/// `lemma_exec::Limits`.
+pub const PROCESSES: u32 = 4;
+pub const PRINTED: u64 = 4 << 20;
+pub const DISK: u64 = 256 << 20;
+pub const FILES: u64 = 2_000;
+
+const READ_ONLY: &str = "Not run. The user does not allow computation here. Go on without it, and say what you could not \
+    check.";
+const UNFAMILIAR: &str = "Not run. One of these packages is none of the widely used ones, and looking for it would tell pypi.org \
+    this name. Only the user can allow that, and nobody can be asked here. Use other packages, or say in your answer that \
+    `lemma packages add NAME` gets it.";
+const FOREIGN: &str = "Not run. Public source code that is not here yet is only downloaded and compiled if the user agrees, and nobody \
+    can be asked here. Use `libraries` instead, or say in your answer that `lemma tools add OWNER/NAME@TAG` gets it.";
+const MUCH: &str = "Not run. With this, programs could leave more than 1,024 MB for good, and only the user can allow that. \
+    Nobody can be asked here. Keep less, or say in your answer what is missing.";
+const REJECTED: &str = "Not run. The user has seen this and has said no.";
+pub(super) const WITHDRAWN: &str = "The user has taken back the permission.";
+const NO_CHECK: &str = "Not run. This takes a `checker` and the IDs of two kept files, `problem` and `witness`.";
+const NO_SOLVER: &str = "Not run. This Lemma has no solver for formulas.";
+
+/// What a model asks for, once it is read.
+enum Wish {
+    Python(python::Wanted),
+    Cpp(cpp::Wanted),
+    /// Lemma's own solver, and what it gets.
+    Solve(solver::Wanted),
+    Lean(lean::Wanted),
+    /// One of Lemma's own checkers, and the IDs of the two files.
+    Check(&'static Adapter, [String; 2]),
+}
+
+impl Wish {
+    /// Otherwise it says what is wrong with it.
+    fn read(call: &Call) -> Result<Self, &'static str> {
+        match &*call.name {
+            name if name == PYTHON.name => python::Wanted::read(&call.arguments).map(Self::Python),
+            name if name == CPP.name => cpp::Wanted::read(&call.arguments).map(Self::Cpp),
+            name if name == SOLVE.name => solver::Wanted::read(&call.arguments).map(Self::Solve),
+            name if name == CHECK_LEAN.name => lean::Wanted::read(&call.arguments).map(Self::Lean),
+            _ => {
+                let Check { checker, problem, witness } =
+                    serde_json::from_str(&call.arguments).map_err(|_| NO_CHECK)?;
+                Ok(Self::Check(adapter(&checker).ok_or(NO_CHECK)?, [problem, witness]))
+            }
+        }
+    }
+
+    /// Something that a model has written runs. Everything else is Lemma's own, and nobody has to look at it first.
+    fn is_program(&self) -> bool {
+        matches!(self, Self::Python(_) | Self::Cpp(_) | Self::Lean(_))
+    }
+
+    /// It only says something about what is there. Nothing depends on when that happens.
+    fn is_check(&self) -> bool {
+        matches!(self, Self::Check(..))
+    }
+
+    /// How much it may leave for good.
+    fn leaves(&self) -> u64 {
+        let outputs = match self {
+            Self::Python(wanted) => &wanted.outputs,
+            Self::Cpp(wanted) => &wanted.outputs,
+            Self::Solve(wanted) => return wanted.leaves(),
+            Self::Lean(_) | Self::Check(..) => return 0,
+        };
+        outputs.iter().map(Output::bytes).fold(0, u64::saturating_add)
+    }
+
+    /// Nothing has to come from somewhere else or be compiled before it begins.
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::Python(wanted) => wanted.packages.is_empty(),
+            Self::Cpp(_) | Self::Lean(_) => false,
+            Self::Solve(_) | Self::Check(..) => true,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Check {
+    checker: String,
+    problem: String,
+    witness: String,
+}
+
+impl About {
+    fn of(ask: &Ask<'_>) -> Self {
+        let run = ask.origin.as_ref().map(|origin| origin.run.clone()).unwrap_or_default();
+        Self { run, call: ask.call.clone(), question: ask.question, revision: ask.revision }
+    }
+}
+
+type Begins = Arc<dyn Fn(Step) + Send + Sync>;
+
+/// What is being carried out.
+#[derive(Clone)]
+struct Running {
+    halt: Halt,
+    /// Everything that it needs is here, and it goes on to its end.
+    has_begun: bool,
+    /// A model has written it.
+    is_program: bool,
+    /// See [`Work::is_agreed`].
+    is_agreed: bool,
+}
+
+pub(super) struct State {
+    permission: Permission,
+    /// Somebody wants the model to have Lean.
+    pub(super) lean: bool,
+    waiting: Option<Waiting>,
+    /// Counts once, for exactly this.
+    decision: Option<(About, bool)>,
+    running: Option<Running>,
+    /// Why nothing can run here. Nobody tries that again before Lemma starts anew.
+    trouble: Option<&'static str>,
+    /// Somebody has taken the permission back while a program was running.
+    is_withdrawn: bool,
+    /// How much programs have left for good since somebody was last asked about that, in bytes.
+    unasked: u64,
+    /// What a question is called that is saved nowhere, for the records of what it has done.
+    once: Option<String>,
+    /// The question whose first program this Lemma has seen, and whether one of them has begun.
+    pub(super) seen: Option<(String, bool)>,
+    begins: Option<Begins>,
+    pub(super) last: Option<Shown>,
+    /// What the last program that has not completed came to: how it ended, the error and what it printed.
+    pub(super) last_end: Option<String>,
+}
+
+pub struct Compute {
+    pub(super) install: Arc<Install>,
+    pub(super) shelf: Shelf,
+    pub(super) depot: Depot,
+    pub(super) libraries: Libraries,
+    pub(super) sources: Sources,
+    pub(super) lab: Lab,
+    /// Everything that programs work with is below this.
+    root: PathBuf,
+    /// Somebody is there who can decide.
+    is_attended: bool,
+    pub(super) state: Mutex<State>,
+    /// Where the programs of the current question work.
+    place: Mutex<Option<Place>>,
+}
+
+/// One call that is being carried out.
+pub(super) struct Work<'a> {
+    pub ask: &'a Ask<'a>,
+    pub control: &'a Control,
+    pub halt: Halt,
+    /// One of Lemma's own checkers looks at something. What is so does not depend on what somebody adds to the question.
+    pub is_check: bool,
+    /// Somebody has seen exactly this and has said yes to it.
+    pub is_agreed: bool,
+}
+
+impl Work<'_> {
+    /// Whether nobody has paused, stopped or changed the question since the model was allowed to do this.
+    pub fn is_wanted(&self) -> bool {
+        let grant = self.control.grant();
+        let is_outdated = grant.amended && !self.is_check;
+        !self.control.cancel().tripped() && !is_outdated && grant.still_admits(self.control.now())
+    }
+
+    /// Somebody has paused or changed the question. What has not begun by then gets another look later.
+    pub fn is_put_off(&self) -> bool {
+        let grant = self.control.grant();
+        !self.control.cancel().tripped() && (grant.paused || grant.amended && !self.is_check)
+    }
+
+    /// What is left of the time for the question. Nothing if there is no limit.
+    pub fn left(&self) -> Option<Duration> {
+        self.control.grant().deadline.map(|deadline| deadline.saturating_duration_since(self.control.now()))
+    }
+
+    /// How long something may take that could have so many seconds. Nobody gets more time than the question has.
+    pub fn wall_ms(&self, seconds: u64) -> u64 {
+        self.left().map_or(seconds * 1_000, |left| (seconds * 1_000).min(left.as_millis() as u64)).max(1)
+    }
+
+    /// The question that this belongs to.
+    pub fn run(&self) -> String {
+        self.ask.origin.as_ref().map_or_else(|| "once".into(), |origin| origin.run.clone())
+    }
+}
+
+impl Compute {
+    /// Starts and reads nothing yet.
+    pub fn new(install: Arc<Install>, home: &Path, permission: Permission) -> Self {
+        let state = State {
+            permission,
+            lean: false,
+            waiting: None,
+            decision: None,
+            running: None,
+            trouble: None,
+            is_withdrawn: false,
+            unasked: 0,
+            once: None,
+            seen: None,
+            begins: None,
+            last: None,
+            last_end: None,
+        };
+        let (shelf, depot) = (Shelf::new(install.clone(), home), Depot::new(install.clone(), home));
+        let (lab, libraries) = (Lab::new(install.clone(), home), Libraries::new(install.clone(), home));
+        let sources = Sources::new(install.clone(), home);
+        let (root, state) = (home.join("compute"), Mutex::new(state));
+        Self { install, shelf, depot, libraries, sources, lab, root, is_attended: true, state, place: Mutex::default() }
+    }
+
+    /// For a Lemma that cannot ask anybody.
+    pub fn unattended(self) -> Self {
+        Self { is_attended: false, ..self }
+    }
+
+    pub fn permission(&self) -> Permission {
+        lock(&self.state).permission
+    }
+
+    /// From here on this is allowed. Whatever somebody has decided before does not count any more. This also ends what is running,
+    /// unless it could begin just like that now or somebody has agreed to it.
+    pub fn allow(&self, permission: Permission) {
+        let mut state = lock(&self.state);
+        state.permission = permission;
+        (state.waiting, state.decision) = (None, None);
+        let is_over = |running: &&Running| match permission {
+            Permission::Auto => false,
+            Permission::Ask => running.is_program && !running.is_agreed,
+            Permission::ReadOnly => true,
+        };
+        if let Some(running) = state.running.as_ref().filter(is_over) {
+            running.halt.cancel.trip();
+            state.is_withdrawn = true;
+        }
+    }
+
+    /// Whatever somebody has decided or was asked before does not count any more.
+    pub fn forget(&self) {
+        let mut state = lock(&self.state);
+        (state.waiting, state.decision) = (None, None);
+    }
+
+    /// What is running may go on until then at most.
+    pub fn shorten(&self, deadline: Option<Instant>) {
+        if let (Some(running), Some(deadline)) = (&lock(&self.state).running, deadline) {
+            running.halt.stop_at(deadline);
+        }
+    }
+
+    /// Why nothing can run here, whatever is allowed.
+    pub fn trouble(&self) -> Option<&'static str> {
+        let trouble = lock(&self.state).trouble;
+        trouble.or_else(|| self.install.missing())
+    }
+
+    /// Whether this Lemma came with a solver for formulas.
+    fn has_solver(&self) -> bool {
+        self.install.sat.as_ref().is_some_and(|sat| sat.are_there())
+    }
+
+    /// Lets whoever changes what is allowed end this as well. Returns whether it may begin.
+    pub(super) fn begins_alone(&self, halt: &Halt, is_program: bool) -> bool {
+        let mut state = lock(&self.state);
+        let may = match state.permission {
+            Permission::Auto => true,
+            Permission::Ask => !is_program,
+            Permission::ReadOnly => false,
+        };
+        if may {
+            state.running = Some(Running { halt: halt.clone(), has_begun: true, is_program, is_agreed: false });
+            state.is_withdrawn = false;
+        }
+        may
+    }
+
+    pub(super) fn ends_alone(&self) {
+        lock(&self.state).running = None;
+    }
+
+    /// Nothing else runs if this is a reason for that.
+    pub(super) fn heed(&self, code: &'static str) {
+        if lasts(code) {
+            lock(&self.state).trouble = Some(code);
+        }
+    }
+
+    /// The same if one of Lemma's own checkers could not be ended for certain.
+    pub(super) fn heed_checker(&self, why: &str) {
+        if why == "cleanup" {
+            self.heed("cleanup");
+        }
+    }
+
+    /// The program that somebody has to decide about. It is handed out once.
+    pub fn take_waiting(&self) -> Option<Waiting> {
+        lock(&self.state).waiting.take()
+    }
+
+    /// Lets this very program run once, or not at all.
+    pub fn decide(&self, waiting: Waiting, yes: bool) {
+        lock(&self.state).decision = Some((waiting.about, yes));
+    }
+
+    /// Somebody pauses or changes the question. A program goes on to its end, but nobody has to wait for what one would only
+    /// need. Returns whether one has begun, or nothing if there is none.
+    pub fn make_way(&self) -> Option<bool> {
+        let state = lock(&self.state);
+        let running = state.running.as_ref()?;
+        if !running.has_begun {
+            running.halt.cancel.trip();
+        }
+        Some(running.has_begun)
+    }
+
+    /// From here on it goes on to its end, whoever pauses the question.
+    pub(super) fn begun(&self) {
+        lock(&self.state).running.iter_mut().for_each(|running| running.has_begun = true);
+    }
+
+    pub(super) fn is_withdrawn(&self) -> bool {
+        lock(&self.state).is_withdrawn
+    }
+
+    /// Says when something begins that takes time, and how far a download has come.
+    pub fn on_begin(&self, begins: Option<Begins>) {
+        lock(&self.state).begins = begins;
+    }
+
+    pub(super) fn tell(&self, step: Step) {
+        let begins = lock(&self.state).begins.clone();
+        if let Some(begins) = begins {
+            begins(step);
+        }
+    }
+
+    pub fn last(&self) -> Option<Shown> {
+        lock(&self.state).last.clone()
+    }
+
+    /// Where in the saved conversations this belongs. A question that is saved nowhere still gets a name, so that somebody can
+    /// see later which of its programs belong together.
+    pub(super) fn whence(&self, work: &Work<'_>) -> Whence {
+        let ask = work.ask;
+        let (conversation, run) = match &ask.origin {
+            Some(origin) => (Some(origin.conversation.clone()), Some(origin.run.clone())),
+            None => {
+                let once = &mut lock(&self.state).once;
+                *once = once.take().or_else(|| crate::vault::opaque().ok());
+                (None, once.clone())
+            }
+        };
+        Whence { conversation, run, question: ask.question, revision: ask.revision, operation: ask.operation }
+    }
+
+    /// This much more is there for good now, unless somebody has agreed to exactly that.
+    pub(super) fn count(&self, work: &Work<'_>, kept: &[Kept]) {
+        if work.is_agreed {
+            return;
+        }
+        let bytes: u64 = kept.iter().map(|one| one.bytes).sum();
+        let unasked = &mut lock(&self.state).unasked;
+        *unasked = unasked.saturating_add(bytes);
+    }
+
+    /// What a program reads of the kept files, and what it will add to them.
+    pub(super) fn files(&self, inputs: &[String], outputs: &[Output]) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !inputs.is_empty() {
+            let inputs = self.lab.describe(inputs).join(", ");
+            notes.push(format!("It reads what Lemma has kept: {inputs}. What it prints of that goes to the model."));
+        }
+        if !outputs.is_empty() {
+            let names = outputs.iter().map(|one| format!("{} of up to {} MB", one.name, one.megabytes));
+            let names = names.collect::<Vec<_>>().join(", ");
+            notes.push(format!("Lemma keeps what it leaves for good, until you remove it: {names}."));
+            notes.extend(self.unasked().filter(|_| self.permission() == Permission::Auto));
+        }
+        notes
+    }
+
+    /// What was left for good that nobody was asked about.
+    pub(super) fn unasked(&self) -> Option<String> {
+        let unasked = lock(&self.state).unasked;
+        (unasked > 0).then(|| {
+            format!(
+                "Programs have left {} without a question before this. Lemma asks before that can become more than {} MB.",
+                size(unasked),
+                UNASKED >> 20
+            )
+        })
+    }
+
+    /// Removes the files of the question that is over, and what a Lemma has left that could not do this any more.
+    pub fn clear(&self) {
+        *lock(&self.place) = None;
+        lock(&self.state).once = None;
+        sandbox::sweep_all(&self.root);
+        self.lab.sweep();
+    }
+
+    /// Lets this work in the folder of its question. Returns nothing if there is no place for that.
+    pub(super) fn at_place<T>(&self, run: &str, work: impl FnOnce(&mut Place) -> T) -> Option<T> {
+        let mut held = lock(&self.place);
+        if held.as_ref().is_none_or(|place| !place.is_for(run)) {
+            // What belongs to an earlier question goes first.
+            *held = None;
+            lock(&self.state).last_end = None;
+            *held = Place::new(&self.root, run).ok();
+        }
+        held.as_mut().map(work)
+    }
+
+    /// The names that nobody but the user may say to somebody else.
+    fn unfamiliar(&self, wish: &Wish) -> Vec<String> {
+        match wish {
+            Wish::Python(wanted) => self.shelf.unfamiliar(&wanted.packages),
+            Wish::Cpp(wanted) => {
+                wanted.sources.iter().filter(|one| !self.sources.has(one)).map(ToString::to_string).collect()
+            }
+            Wish::Solve(_) | Wish::Lean(_) | Wish::Check(..) => Vec::new(),
+        }
+    }
+
+    fn permits(&self, state: &State, ask: &Ask<'_>) -> Permit {
+        if state.permission == Permission::ReadOnly {
+            return Permit::Refuse(READ_ONLY);
+        }
+        if let Some(code) = state.trouble.or_else(|| self.install.missing()) {
+            return Permit::Refuse(unavailable(code));
+        }
+        let wish = match Wish::read(ask.call) {
+            Ok(wish) => wish,
+            Err(why) => return Permit::Refuse(why),
+        };
+        if matches!(wish, Wish::Solve(_)) && !self.has_solver() {
+            return Permit::Refuse(NO_SOLVER);
+        }
+        if matches!(wish, Wish::Lean(_)) && !(state.lean && self.has_lean()) {
+            return Permit::Refuse(lean::OFF);
+        }
+        let is_much = wish.leaves() > 0 && state.unasked.saturating_add(wish.leaves()) > UNASKED;
+        let is_free = state.permission == Permission::Auto || !wish.is_program();
+        if is_free && !is_much && self.unfamiliar(&wish).is_empty() {
+            return Permit::Allow;
+        }
+        match &state.decision {
+            Some((about, true)) if *about == About::of(ask) => Permit::Allow,
+            Some((about, false)) if *about == About::of(ask) => Permit::Refuse(REJECTED),
+            _ if !self.is_attended && is_much => Permit::Refuse(MUCH),
+            _ if !self.is_attended => Permit::Refuse(if matches!(wish, Wish::Cpp(_)) { FOREIGN } else { UNFAMILIAR }),
+            _ => Permit::Wait,
+        }
+    }
+
+    /// Lets one of Lemma's own checkers look at kept files. Returns nothing if somebody has put that off.
+    fn verify(&self, work: &Work<'_>, adapter: &Adapter, ids: &[String; 2]) -> Option<Done> {
+        self.tell(Step::Checking);
+        let nothing = |outcome: &str, code: &str, about: String| {
+            let event = json!({"event": "tool", "tool": VERIFY.name, "outcome": outcome, "why": code}).to_string();
+            let output = json!({"status": outcome, "why": code, "about": about}).to_string();
+            Done::Served(Reply { event, output, failed: true, is_work: false, is_known: false })
+        };
+        match self.lab.check(adapter, ids, &self.whence(work), false, &work.halt) {
+            Err(trouble) if trouble.code == "stopped" && work.is_put_off() => None,
+            Ok((verdict, _)) if verdict.why.as_deref() == Some("cancelled") && self.is_withdrawn() => {
+                Some(nothing("inconclusive", "permission_withdrawn", format!("{WITHDRAWN} Nothing follows from this.")))
+            }
+            Err(trouble) => {
+                self.heed(trouble.code);
+                let about = format!("{} {}", unavailable(trouble.code), trouble.more).trim_end().to_owned();
+                Some(nothing("unavailable", trouble.code, about))
+            }
+            Ok((verdict, _)) if verdict.verdict == "inconclusive" => {
+                let why = verdict.why.unwrap_or_default();
+                self.heed_checker(&why);
+                Some(nothing(
+                    "inconclusive",
+                    &why,
+                    format!("{} Nothing follows from this, in either direction.", undecided(&why)),
+                ))
+            }
+            Ok((verdict, is_new)) => {
+                let accepted = verdict.verdict == "accepted";
+                let why = verdict.why.unwrap_or_default();
+                let output = match accepted {
+                    true => json!({"status": "accepted", "evidence": verdict.id, "claim": verdict.claim,
+                        "not_checked": verdict.assumes, "about": "Cite this evidence only for this claim."}),
+                    false => json!({"status": "rejected", "claim": verdict.claim, "why": why}),
+                };
+                let summary = if accepted { verdict.claim } else { format!("{} Not so: {why}.", verdict.claim) };
+                let (evidence, output) = (accepted.then_some(verdict.id), output.to_string());
+                let (failed, is_known) = (false, !is_new);
+                Some(Done::Checked(None, Checked { accepted, evidence, summary, output, failed, is_known }))
+            }
+        }
+    }
+}
+
+/// Whether nothing else can run either, for this reason.
+pub fn lasts(why: &str) -> bool {
+    matches!(
+        why,
+        "elevated"
+            | "helper_missing"
+            | "helper_modified"
+            | "helper_incompatible"
+            | "runtime_missing"
+            | "runtime_modified"
+            | "sandbox_unavailable"
+            | "isolation_unavailable"
+            | "policy_unsupported"
+            | "cleanup"
+    )
+}
+
+impl Tools for Compute {
+    fn tools(&self) -> Vec<Tool> {
+        let is_offered = self.permission() != Permission::ReadOnly && self.trouble().is_none();
+        let solver = Some(SOLVE).filter(|_| self.has_solver());
+        let lean = Some(CHECK_LEAN).filter(|_| self.wants_lean() && self.has_lean());
+        let all = [Some(PYTHON), Some(CPP), Some(VERIFY), solver, lean];
+        if is_offered { all.into_iter().flatten().collect() } else { Vec::new() }
+    }
+
+    fn permit(&self, ask: &Ask<'_>) -> Permit {
+        self.permits(&lock(&self.state), ask)
+    }
+
+    fn knows(&self, name: &str) -> bool {
+        is_own(name)
+    }
+
+    /// A program or a solver takes the user's time and leaves files behind, and nobody knows whether it does the same twice. A
+    /// checker does, and what it has said is there if it is asked again.
+    fn has_effects(&self, name: &str) -> bool {
+        name != VERIFY.name
+    }
+
+    fn carry_out(&self, ask: &Ask<'_>, control: &Control) -> Done {
+        let Ok(wish) = Wish::read(ask.call) else { return Done::Never };
+        let mut work = Work { ask, control, halt: Halt::default(), is_check: wish.is_check(), is_agreed: false };
+        {
+            // Whoever changes what is allowed comes before this, or finds something to stop.
+            let mut state = lock(&self.state);
+            // The same for whoever has changed something about the question.
+            if !work.is_wanted() || self.permits(&state, ask) != Permit::Allow {
+                return Done::Never;
+            }
+            if !wish.is_check() {
+                work.is_agreed = state.decision.take() == Some((About::of(ask), true));
+                if work.is_agreed {
+                    // Somebody has just seen how much there will be.
+                    state.unasked = 0;
+                }
+                if ask.operation == 1 {
+                    // Whatever comes next about this question, there was nothing before it.
+                    state.seen = Some((work.run(), false));
+                }
+            }
+            let (halt, has_begun, is_program) = (work.halt.clone(), wish.is_ready(), wish.is_program());
+            state.running = Some(Running { halt, has_begun, is_program, is_agreed: work.is_agreed });
+            state.is_withdrawn = false;
+        }
+        if let Some(end) = work.left().and_then(|left| Instant::now().checked_add(left)) {
+            work.halt.stop_at(end);
+        }
+        let halt = work.halt.clone();
+        let _wake = control.cancel().on_trip(move || halt.cancel.trip());
+        // Nothing comes back if it has not begun and somebody has to look at it again.
+        let done = match &wish {
+            Wish::Python(wanted) => self.python(&work, wanted).map(Done::Served),
+            Wish::Cpp(wanted) => self.cpp(&work, wanted).map(Done::Served),
+            Wish::Solve(wanted) => self.solve(&work, wanted),
+            Wish::Lean(wanted) => self.lean(&work, wanted),
+            Wish::Check(adapter, ids) => self.verify(&work, adapter, ids),
+        };
+        lock(&self.state).running = None;
+        done.unwrap_or(Done::Never)
+    }
+
+    /// Whatever was running then has ended with Lemma. Whoever looks for its result finds none, and nothing runs again.
+    fn settle(&self, ask: &Ask<'_>, _: &Control) -> Done {
+        let kept = ask.origin.as_ref().map(|origin| self.lab.lose(&origin.run, ask.operation)).unwrap_or_default();
+        let (tool, code) = match Wish::read(ask.call) {
+            Ok(Wish::Python(wanted)) => (PYTHON.name, wanted.code),
+            Ok(Wish::Cpp(wanted)) => (CPP.name, wanted.code()),
+            _ if ask.call.name == SOLVE.name => return Self::lost_solver(kept),
+            Ok(Wish::Lean(wanted)) => (CHECK_LEAN.name, wanted.code()),
+            _ => (PYTHON.name, String::new()),
+        };
+        let about = if kept.is_empty() { LOST.to_owned() } else { format!("{LOST} What is in `kept` is there.") };
+        Done::Served(self.served(
+            tool,
+            &code,
+            End::new("lost", about, Duration::ZERO),
+            Printed { kept, ..Printed::default() },
+        ))
+    }
+
+    fn ask(&self, ask: &Ask<'_>, _: &VecDeque<Call>) -> Option<String> {
+        let waiting = match Wish::read(ask.call).ok()? {
+            Wish::Python(wanted) => self.show_python(About::of(ask), wanted),
+            Wish::Cpp(wanted) => self.show_cpp(About::of(ask), &wanted),
+            Wish::Solve(wanted) => self.show_solver(About::of(ask), &wanted),
+            Wish::Lean(wanted) => self.show_lean(About::of(ask), &wanted),
+            Wish::Check(..) => return None,
+        };
+        lock(&self.state).waiting = Some(waiting);
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use lemma_exec::supervise::Helper;
+
+    use super::*;
+    use crate::engine::Limits;
+    use crate::turn::Grant;
+
+    /// Between the moment in which the model is allowed to do something and the one in which it begins, somebody can still
+    /// change their mind.
+    #[test]
+    fn nothing_begins_once_somebody_has_paused_stopped_or_changed_the_question() {
+        let home = std::env::temp_dir().join(format!("lemma-compute-{}", std::process::id()));
+        let (helper, runtime) = (home.join("helper.exe"), home.join("python"));
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(&helper, "").unwrap();
+        fs::write(runtime.join("runtime.txt"), "").unwrap();
+        let install = Install::new(Helper { path: helper, hash: [0; 32] }, runtime, [0; 32]);
+        let compute = Compute::new(Arc::new(install), &home, Permission::Auto);
+        let arguments = json!({"code": "print(1)", "seconds": 60}).to_string();
+        let call = Call { id: "c1".into(), name: PYTHON.name.into(), arguments };
+        let grant = Grant::new(false, 5, None);
+        let ask = Ask { call: &call, operation: 1, request: 1, origin: None, question: 0, revision: 0, grant };
+        let changes: [fn(&Control); 4] = [
+            |_| {},
+            Control::pause,
+            |control| control.cancel().trip(),
+            |control| assert!(control.amend("Only for even n.")),
+        ];
+        let left = changes.map(|change| {
+            let control = Control::new(false, Limits { requests: 5, time: None, cost: None });
+            change(&control);
+            matches!(compute.carry_out(&ask, &control), Done::Never)
+        });
+        drop(compute);
+        fs::remove_dir_all(&home).unwrap();
+        // The first one gets as far as the look at the parts, which are not the right ones.
+        assert_eq!(left, [false, true, true, true]);
+    }
+}

@@ -358,12 +358,12 @@ impl Checker for Ring {
         let field = |name: &str| candidate[name].as_i64().filter(|_| is_complete);
         let (Some(a), Some(b)) = (field("a"), field("b")) else {
             let (summary, output) = ("the candidate could not be read".into(), r#"{"accepted":false}"#.into());
-            return Checked { accepted: false, evidence: None, summary, output, failed: true };
+            return Checked { accepted: false, evidence: None, summary, output, failed: true, is_known: false };
         };
         let accepted = a == 0 && b != 0;
         let evidence = accepted.then(|| format!("qx2-square-zero({a},{b})"));
         let summary = format!("the square of {a} + {b}x is {} + {}x", a * a, 2 * a * b);
         let output = json!({"accepted": accepted, "square": [a * a, 2 * a * b], "evidence": evidence}).to_string();
-        Checked { accepted, evidence, summary, output, failed: false }
+        Checked { accepted, evidence, summary, output, failed: false, is_known: false }
     }
 }

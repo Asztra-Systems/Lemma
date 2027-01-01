@@ -35,6 +35,9 @@ pub struct Settings {
     /// What a model may do by itself in the terminal, see [`Settings::permission`]. Missing as long as nobody has said so.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "allowed")]
     pub permission: Option<String>,
+    /// Whether a model can use Lean in the terminal, see [`Settings::lean`].
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "word")]
+    pub lean: Option<String>,
 }
 
 /// The words for what a model may do by itself, from the most to the least.
@@ -148,6 +151,11 @@ impl Settings {
     pub fn permission(&self) -> Permission {
         let known = |word: &str| PERMISSIONS.iter().find(|(known, _)| *known == word).map(|(_, one)| *one);
         self.permission.as_deref().map_or(Permission::Auto, |word| known(word).unwrap_or(Permission::ReadOnly))
+    }
+
+    /// Whether a model can use Lean if that is here. Only somebody who has said so gets that.
+    pub fn lean(&self) -> bool {
+        self.lean.as_deref() == Some("on")
     }
 
     /// What was chosen for this way to pay.
@@ -297,6 +305,15 @@ mod tests {
         fs::write(path(&home), "{").unwrap();
         assert_eq!(load(&home).permission(), Permission::ReadOnly, "nobody can tell what this has said");
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn lean_is_off_unless_somebody_has_said_so() {
+        let of = |text: &str| serde_json::from_str::<Settings>(text).unwrap_or_default().lean();
+        assert!(of(r#"{"lean": "on"}"#));
+        for text in ["{}", r#"{"lean": "off"}"#, r#"{"lean": "On"}"#, r#"{"lean": true}"#, r#"{"lean": null}"#] {
+            assert!(!of(text), "{text}");
+        }
     }
 
     #[test]

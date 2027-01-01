@@ -220,7 +220,14 @@ impl Checker for Local {
     }
 
     fn check(&self, _: &str) -> Checked {
-        Checked { accepted: false, evidence: None, summary: String::new(), output: "no".into(), failed: false }
+        Checked {
+            accepted: false,
+            evidence: None,
+            summary: String::new(),
+            output: "no".into(),
+            failed: false,
+            is_known: false,
+        }
     }
 }
 

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::compute::PYTHON;
+use crate::compute;
 use crate::engine::{Conversation, Item, PERSIST_ON, REPORT, Tool, Usage, allows_web};
 use crate::web::{self, Research, Source};
 use crate::workspace;
@@ -294,7 +294,8 @@ pub fn roll<E>(
     let is_served = |tool: &Tool| task.served.iter().any(|served| served.name == tool.name);
     // What a host has offered once can be over by now, and here it is not a part of the history any more.
     let is_needed = |tool: &Tool| {
-        ![REPORT.name, NOTE.name, RECALL.name, PYTHON.name].contains(&tool.name)
+        ![REPORT.name, NOTE.name, RECALL.name].contains(&tool.name)
+            && !compute::is_own(tool.name)
             && (is_served(tool) || workspace::spec(tool.name).is_none())
     };
     let tools: Vec<Tool> = conversation
@@ -764,6 +765,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::compute::{PYTHON, VERIFY};
 
     #[test]
     fn a_record_says_that_documents_can_have_changed() {
@@ -924,10 +926,11 @@ mod tests {
 
     /// The tool as an earlier version has described it ends with its window.
     #[test]
-    fn a_new_window_has_the_tool_for_programs_as_it_is_now() {
-        for served in [vec![PYTHON], vec![]] {
+    fn a_new_window_has_the_tools_for_programs_as_they_are_now() {
+        for (own, is_served) in [(PYTHON, true), (PYTHON, false), (VERIFY, true), (VERIFY, false)] {
+            let served = is_served.then_some(own).into_iter().collect::<Vec<_>>();
             let mut conversation = Conversation::default();
-            conversation.items.push(Item::Offer(Tool { about: "as it was", ..PYTHON }));
+            conversation.items.push(Item::Offer(Tool { about: "as it was", ..own }));
             conversation.items.push(Item::User("Is it so?".into()));
             let (question, served) = (conversation.last(), &*served);
             let task =
@@ -936,7 +939,7 @@ mod tests {
             roll::<()>(&mut conversation, &task, &room, false, &|_, _| Ok(Vec::new())).unwrap();
             served.iter().for_each(|tool| conversation.offer(*tool));
             let offers = conversation.active().iter().filter_map(|item| match item {
-                Item::Offer(tool) if tool.name == PYTHON.name => Some(tool.about),
+                Item::Offer(tool) if tool.name == own.name => Some(tool.about),
                 _ => None,
             });
             assert_eq!(offers.collect::<Vec<_>>(), served.iter().map(|tool| tool.about).collect::<Vec<_>>());

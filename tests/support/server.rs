@@ -133,6 +133,12 @@ impl Reply<'_> {
         self.write(bytes);
     }
 
+    /// The rest of a file, for somebody who has the beginning.
+    pub fn rest(&mut self, all: usize, bytes: &[u8]) {
+        self.write(format!("HTTP/1.1 206 Scripted\r\ncontent-length: {all}\r\n\r\n").as_bytes());
+        self.write(bytes);
+    }
+
     pub fn more(&mut self, bytes: &[u8]) {
         self.write(bytes);
     }

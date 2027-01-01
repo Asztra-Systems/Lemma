@@ -80,7 +80,7 @@ fn a_person_a_pipe_and_a_host_get_the_same_run() {
         let ending = match end["reason"].as_str().unwrap() {
             "answered" => "",
             "unverified" => "Not verified: the check rejected this attempt.",
-            "supported" => "Supported: the answer cites an accepted check.",
+            "supported" => "The answer cites an accepted check.",
             other => panic!("{other}"),
         };
         let count = |what: &str| end[what].as_u64().unwrap_or(1);

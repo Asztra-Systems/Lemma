@@ -22,6 +22,9 @@ pub const TESTS: &[(&str, fn())] = tests![
     what_has_no_answer_yet_can_be_read,
     a_question_without_an_answer_holds_what_was_queued,
     what_is_written_at_the_last_moment_is_neither_lost_nor_doubled,
+    what_is_written_before_a_question_begins_waits_for_it_or_comes_back,
+    what_is_written_while_an_answer_is_saved_follows_it_or_is_held,
+    what_comes_back_together_is_in_its_order,
     an_addition_at_the_last_moment_is_neither_lost_nor_doubled,
     a_message_that_is_moved_at_the_last_moment_is_sent_once,
     a_model_cannot_do_anything_to_the_terminal,
@@ -445,16 +448,22 @@ fn at_the_last_moment(mut write: impl FnMut(&mut Window, &str)) -> Vec<(usize, u
         std::thread::sleep(Duration::from_millis(round * 6));
         let text = format!("then {round}");
         write(&mut window, &text);
-        // Whatever is going on ends, and then every message has its place.
+        // Whatever is going on ends, and then every message has its place. On a busy computer the window can still look as it did
+        // before the question.
+        let question = format!("question {round}");
         window.until("the end", |window| {
-            let is_quiet = window.place().is_some() && window.below().contains("Persist off");
+            let has_begun = world.questions().last().is_some_and(|last| said(last).contains(&question));
+            let is_quiet = has_begun && window.place().is_some() && window.below().contains("Persist off");
             is_quiet && !window.above().contains("queued  ")
         });
         window.terminal.listen(Duration::from_millis(120));
         window.until("the end", |window| window.below().contains("Persist off"));
         returned.push(usize::from(window.written().trim() == text));
-        window.interrupt();
-        window.until("nothing", |window| window.place().is_some() && window.written().trim().is_empty());
+        // With nothing there, nobody could see when Windows has reported this, and it would hit the next question.
+        if !window.written().trim().is_empty() {
+            window.interrupt();
+            window.until("nothing", |window| window.place().is_some() && window.written().trim().is_empty());
+        }
         window.terminal.listen(Duration::from_millis(30));
     }
     window.send("the end");
@@ -472,6 +481,110 @@ fn what_is_written_at_the_last_moment_is_neither_lost_nor_doubled() {
         window.terminal.press(&enter());
     });
     assert!(ends.iter().all(|(sent, returned)| sent + returned == 1), "{ends:?}");
+}
+
+/// The same moment with nothing left to chance: the store keeps the question from beginning, and nobody has got it yet.
+fn what_is_written_before_a_question_begins_waits_for_it_or_comes_back() {
+    for is_interrupted in [false, true] {
+        let world = World::new(model);
+        let mut window = at(&world);
+        window.send("before");
+        window.shows("You said before.");
+        window.until("the end", |window| window.below().contains("Persist off"));
+        let database = super::saved::database(&world);
+        database.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        window.send("question");
+        window.shows("› question");
+        window.send("then");
+        if is_interrupted {
+            window.terminal.interrupt();
+            // It has not become a part of anything, so it is here again before anybody can say what comes of the question.
+            window.until("it again", |window| window.written() == "then");
+        }
+        assert_eq!(world.questions().len(), 1);
+        database.execute_batch("COMMIT").unwrap();
+        if is_interrupted {
+            window.shows("Stopped.");
+            window.until("the end", |window| window.below().contains("Persist off"));
+            assert_eq!((world.questions().len(), &*window.written()), (1, "then"), "{}", window.terminal.text());
+            window.terminal.press(&enter());
+        }
+        window.shows("You said then.");
+        let all = said(world.questions().last().unwrap());
+        assert_eq!(all, ["before", "question", "then"]);
+        assert_eq!(world.questions().len(), if is_interrupted { 2 } else { 3 });
+        window.until("nothing", |window| window.written().is_empty());
+        window.leave();
+    }
+}
+
+/// All of the answer is here, and the store keeps it from being finished.
+fn what_is_written_while_an_answer_is_saved_follows_it_or_is_held() {
+    for is_interrupted in [false, true] {
+        let (world, gate) = holding(|text| text == "hold");
+        let mut window = at(&world);
+        window.send("hold");
+        gate.reached(1);
+        let database = super::saved::database(&world);
+        database.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        gate.open();
+        window.shows("You said hold.");
+        window.send("then");
+        window.shows("queued  then");
+        if is_interrupted {
+            window.terminal.interrupt();
+            window.shows("Stopping");
+        }
+        database.execute_batch("COMMIT").unwrap();
+        if is_interrupted {
+            window.shows("Not sent: then");
+            window.until("the end", |window| window.below().contains("Persist off"));
+            assert_eq!((world.questions().len(), &*window.written()), (1, ""), "{}", window.terminal.text());
+            window.send("/resume");
+        }
+        window.shows("You said then.");
+        let asked: Vec<_> = world.questions().iter().map(|question| said(question).pop().unwrap()).collect();
+        assert_eq!(asked, ["hold", "then"]);
+        window.leave();
+    }
+}
+
+/// Several messages can wait for a question that never begins. A command would only be a part of a message then.
+fn what_comes_back_together_is_in_its_order() {
+    for (texts, together) in [
+        (&["one", "two", "three"][..], "one\ntwo\nthree"),
+        (&["/web off", "one", "/usage", "two"], "one\ntwo"),
+        (&["/web off", "/usage"], "/web off"),
+    ] {
+        let world = World::new(model);
+        let mut window = at(&world);
+        window.send("before");
+        window.shows("You said before.");
+        window.until("the end", |window| window.below().contains("Persist off"));
+        let database = super::saved::database(&world);
+        database.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        window.send("question");
+        window.shows("› question");
+        for text in texts {
+            window.send(text);
+        }
+        window.terminal.interrupt();
+        // Nothing takes any of it from here on, so it is as it stays as soon as the last of it is here.
+        window.until("all of it", |window| {
+            let written = window.written();
+            together.lines().all(|text| written.contains(text))
+        });
+        database.execute_batch("COMMIT").unwrap();
+        window.shows("Stopped.");
+        assert_eq!((&*window.written(), world.questions().len()), (together, 1));
+        window.terminal.press(&enter());
+        if !together.starts_with('/') {
+            window.shows("You said one");
+            assert_eq!(said(world.questions().last().unwrap()), ["before", "question", together]);
+        }
+        window.until("nothing", |window| window.place().is_some() && window.written().trim().is_empty());
+        window.leave();
+    }
 }
 
 fn an_addition_at_the_last_moment_is_neither_lost_nor_doubled() {
@@ -684,6 +797,8 @@ fn what_could_not_be_saved_is_still_there() {
     gate.open();
     assert_eq!(count(queued), Ok(1), "{}", window.terminal.text());
     window.interrupt();
+    // Windows reports this on a thread of its own, and whatever is typed before that would go as well.
+    window.until("nothing", |window| window.place().is_some() && window.written().is_empty());
     // Before that, the command would be about the question that is just ending.
     window.shows("Type /resume to send it after all");
     window.send("/resume");
@@ -816,6 +931,7 @@ fn a_selection_stays_with_its_message() {
     gate.open();
     window.until("the next question", |window| !window.above().contains("queued  second"));
     assert!(window.above().contains("› queued  third"), "{}", window.above());
+    gate.open();
     window.until("the end", |window| window.terminal.text().contains("You said fourth."));
     let asked: Vec<_> = world.questions().iter().map(|question| said(question).pop().unwrap()).collect();
     assert_eq!(asked, ["first", "second", "third", "fourth"]);
@@ -884,6 +1000,8 @@ fn a_store_that_is_busy_sends_nothing_twice() {
     gate.open();
     // What may be saved does not come back here, or it would be sent from both places.
     assert!(!window.written().contains("one") && !window.written().contains("two"), "{}", window.written());
+    // Only then is this about what waits, and no longer about the question that has ended.
+    window.shows("/resume sends what was held");
     window.send("/resume");
     window.shows("You said two.");
     let asked: Vec<_> = world.questions().iter().map(|question| said(question).pop().unwrap()).collect();

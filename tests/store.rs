@@ -96,7 +96,7 @@ impl Checker for Good {
         let accepted = arguments == "good";
         let evidence = accepted.then(|| "ev-good".to_owned());
         let (summary, output) = (format!("it is {arguments}"), format!("accepted={accepted}"));
-        Checked { accepted, evidence, summary, output, failed: false }
+        Checked { accepted, evidence, summary, output, failed: false, is_known: false }
     }
 }
 
@@ -283,14 +283,15 @@ fn a_run_goes_on_wherever_it_was_cut_off() {
     assert_eq!((expected.requests, expected.checks, expected.attempts), (4, 2, 2));
     let (spent, shown) = (whole.spent(&saved, None), whole.shown(&run));
     let (mut resumed, mut unresolved) = (0, 0);
-    // One question, four requests, two checks: this is everything that is ever kept.
-    for life in 0..11 {
+    // One question, four requests, two checks, and the answer once more before what it cites is looked at: this is everything
+    // that is ever kept.
+    for life in 0..12 {
         let mut world = World::new(ring());
         let mut store = world.open();
         let (saved, run, owned, history, work) = world.accept(&mut store, None, "question", true).unwrap();
         let cut = world.work(store, owned, history, work, true, Vec::new(), life);
         let (sent, checks) = (world.script.seen.len(), world.checker.0.load(Ordering::SeqCst));
-        assert!(cut.is_lost || life == 10, "{life}: {cut:?}");
+        assert!(cut.is_lost || life == 11, "{life}: {cut:?}");
 
         let mut store = world.open();
         recover(&mut store, &saved).unwrap();
@@ -321,11 +322,11 @@ fn a_run_goes_on_wherever_it_was_cut_off() {
                 assert_eq!((spent.unresolved, spent.unknown, spent.requests), (1, 1, sent as i64), "{life}");
                 assert_eq!(store.delete(&saved, false), Err("request_unresolved"));
             }
-            (Status::Finished, None) => assert_eq!((life, sent), (10, 4)),
+            (Status::Finished, None) => assert_eq!((life, sent), (11, 4)),
             other => panic!("{life}: {other:?}"),
         }
     }
-    assert_eq!((resumed, unresolved), (6, 4));
+    assert_eq!((resumed, unresolved), (7, 4));
 }
 
 fn store_run(world: &World, run: &Run) -> Run {

@@ -663,6 +663,8 @@ pub struct Checked {
     pub output: String,
     /// Nothing could be checked, for example because the arguments make no sense.
     pub failed: bool,
+    /// Somebody has asked for exactly this before, at the same point.
+    pub is_known: bool,
 }
 
 /// Something local that a model can ask for.
@@ -683,7 +685,8 @@ pub trait Checker: Send + Sync {
 
 /// How a call has ended.
 pub enum Done {
-    Checked(Checked),
+    /// With what has come before the check, if that was more than a look at something. It is told like a [`Reply::event`].
+    Checked(Option<String>, Checked),
     /// A host has shown or done something. That proves nothing.
     Served(Reply),
     /// It has not begun, and it will not.
@@ -734,6 +737,13 @@ pub trait Tools: Send + Sync {
         None
     }
 
+    /// What was accepted under this name, as far as that is certain now, because an answer cites it. Whoever only knows it from
+    /// what is saved checks it again first, and that can take long. Otherwise this says why it does not count, as JSON for
+    /// whoever looks on.
+    fn stands(&self, cited: &Cited<'_>, _: &Control) -> Result<String, String> {
+        Ok(cited.claim.to_owned())
+    }
+
     /// Whether anybody else can have changed what the model has seen.
     fn is_shared(&self) -> bool {
         false
@@ -773,7 +783,7 @@ impl<T: Checker> Tools for T {
     }
 
     fn carry_out(&self, ask: &Ask<'_>, _: &Control) -> Done {
-        Done::Checked(self.check(&ask.call.arguments))
+        Done::Checked(None, self.check(&ask.call.arguments))
     }
 }
 
@@ -794,6 +804,24 @@ pub struct Ask<'a> {
     pub revision: u32,
     /// What the user allows at this moment.
     pub grant: Grant,
+}
+
+/// An accepted check that an answer cites, with what the question has on record about it.
+pub struct Cited<'a> {
+    pub id: &'a str,
+    pub claim: &'a str,
+    /// See [`Ask`].
+    pub operation: u32,
+    pub origin: Option<Origin>,
+    pub question: u64,
+    pub revision: u32,
+}
+
+impl Cited<'_> {
+    /// Whether these are the words that the model has read. A long claim is only kept up to a point.
+    pub fn is_said_with(&self, claim: &str) -> bool {
+        claim == self.claim || shortened(claim) == self.claim
+    }
 }
 
 /// Where in the saved conversations a run belongs, and who pays for it.
@@ -904,6 +932,9 @@ pub struct Outcome {
     pub code: Option<Cow<'static, str>>,
     pub detail: Option<String>,
     pub evidence: Option<String>,
+    /// What the checks have found that the answer cites, for whoever reads it. It is about the question, so no report and no
+    /// host gets it from here.
+    pub claims: Option<String>,
     /// How many additions to the question nobody has dealt with.
     pub unaddressed: u32,
     /// The last request has cost more than what was reserved for it.
@@ -1094,6 +1125,46 @@ impl Work {
         let (origin, grant) = (journal.and_then(Journal::origin), control.grant());
         let (operation, request) = (self.operations, self.turn.requests);
         Ask { call, operation, request, origin, question: self.question, revision: self.amendments, grant }
+    }
+
+    /// What a check has accepted under this name, for whoever reads it.
+    fn claim(&self, id: &str) -> Option<&str> {
+        let finding = self.findings.iter().rev().find(|finding| finding.evidence.as_deref() == Some(id));
+        finding.map(|finding| &*finding.summary)
+    }
+
+    /// What an answer is called in the end. A check that it cites can be from another process, and all that is left of it is what
+    /// is saved. That counts only if it is made again now and says the same. Nobody is told of a check without hearing what it
+    /// was about.
+    fn stand(
+        &mut self,
+        reason: Reason,
+        tools: Option<&dyn Tools>,
+        origin: Option<&Origin>,
+        control: &Control,
+        emit: &mut dyn FnMut(Event<'_>),
+    ) -> Reason {
+        if !matches!(reason, Reason::Supported | Reason::Unverified | Reason::Partial) {
+            return reason;
+        }
+        let all: Vec<_> = self.turn.cited_in(&self.answer).map(str::to_owned).collect();
+        for id in &all {
+            let is_so = self.claim(id).zip(tools).is_some_and(|(claim, tools)| {
+                let (operation, question, revision) = (self.operations, self.question, self.amendments);
+                let cited = Cited { id, claim, operation, origin: origin.cloned(), question, revision };
+                match tools.stands(&cited, control) {
+                    Ok(now) => cited.is_said_with(&now),
+                    Err(why) => {
+                        emit(Event::Hosted(&why));
+                        false
+                    }
+                }
+            });
+            if !is_so {
+                self.turn.disown(id, &self.answer);
+            }
+        }
+        if reason == Reason::Supported { self.turn.deserved() } else { reason }
     }
 
     /// The same call as it was made before.
@@ -1703,6 +1774,17 @@ pub fn go_on(
         let (next, amendments) = control.admit(&mut work.turn);
         match next {
             Next::Finish(reason) => {
+                // To make a check again can take long. Whoever goes on after this process has died does not have to ask for this
+                // answer once more.
+                if matches!(reason, Reason::Supported | Reason::Unverified | Reason::Partial)
+                    && work.turn.cited_in(&work.answer).next().is_some()
+                    && let Err(failure) = keep(conversation, &work, &mut settled, None, None)
+                {
+                    is_open = recovers && failure.reason == Reason::Paused;
+                    break (failure.reason, Some(failure.code));
+                }
+                let origin = journal.and_then(Journal::origin);
+                let reason = work.stand(reason, checker, origin.as_ref(), control, emit);
                 // Words that are complete stay an answer, even if there was to be another one.
                 let is_answer = matches!(reason, Reason::Answered | Reason::Supported | Reason::Unverified);
                 if work.said && reason != Reason::Stopped || is_answer {
@@ -1807,8 +1889,8 @@ pub fn go_on(
                     work.handled.retain(|call| !may_repeat(call) || has_result(conversation, &call.id));
                 }
                 // If the earlier window was not all here, nobody has seen these in it. The user can also have allowed more.
-                if let Some(note) = crate::compute::untold(conversation.active(), &served) {
-                    conversation.note(note);
+                for note in crate::compute::untold(conversation.active(), &served) {
+                    conversation.note(&note);
                 }
                 for tool in served {
                     conversation.offer(tool);
@@ -2269,15 +2351,24 @@ pub fn go_on(
                                     }
                                     drop(admission);
                                     match checker.carry_out(&work.ask(&call, journal, control), control) {
-                                        Done::Checked(result) => {
+                                        Done::Checked(event, result) => {
                                             work.begun = None;
+                                            event.iter().for_each(|event| emit(Event::Hosted(event)));
                                             work.turn.record(result.accepted, result.evidence.as_deref());
                                             emit(Event::Check { call: &call.id, name: &call.name, result: &result });
                                             let tried = tried(&call);
                                             conversation.result(call.id, result.output, result.failed);
                                             let evidence = result.evidence.filter(|_| result.accepted);
-                                            if !result.failed {
+                                            if result.is_known {
+                                                work.turn.is_old_news();
+                                            } else if !result.failed {
                                                 work.turn.advance();
+                                            }
+                                            // Lemma can have died after somebody had written the verdict down, and before this.
+                                            let is_noted = evidence.is_some()
+                                                && work.findings.iter().any(|finding| finding.evidence == evidence);
+                                            if !result.failed && !(result.is_known && (is_noted || evidence.is_none()))
+                                            {
                                                 let (item, summary) = (conversation.last(), shortened(&result.summary));
                                                 let accepted = result.accepted;
                                                 work.find(Finding { item, tried, summary, accepted, evidence });
@@ -2356,7 +2447,8 @@ pub fn go_on(
 /// Takes in what a host has done with a call.
 fn serve(conversation: &mut Conversation, work: &mut Work, call: Call, served: Reply, emit: &mut dyn FnMut(Event<'_>)) {
     // Whoever tries the same again and again learns nothing, and neither does whoever tries what does not work.
-    let is_same = |item: &Item, id: &str| matches!(item, Item::Result { call, output, .. } if call == id && *output == served.output);
+    let new = nameless(&served.output);
+    let is_same = |item: &Item, id: &str| matches!(item, Item::Result { call, output, .. } if call == id && nameless(output) == new);
     let is_known = |earlier: &Call| conversation.active().iter().any(|item| is_same(item, &earlier.id));
     if !served.failed && !served.is_known && !work.earlier(&call).any(is_known) {
         work.turn.learn();
@@ -2366,6 +2458,22 @@ fn serve(conversation: &mut Conversation, work: &mut Work, call: Call, served: R
     }
     emit(Event::Hosted(&served.event));
     conversation.result(call.id, served.output, served.failed);
+}
+
+/// What a tool has said, without the IDs of what was kept: the same file gets another one every time.
+fn nameless(output: &str) -> Cow<'_, str> {
+    const MARK: &str = "\"art-";
+    if !output.contains(MARK) {
+        return output.into();
+    }
+    let mut parts = output.split(MARK);
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part.bytes().take_while(u8::is_ascii_hexdigit).count();
+        text.push_str(MARK);
+        text.push_str(&part[end..]);
+    }
+    text.into()
 }
 
 /// How the work has ended.
@@ -2431,6 +2539,13 @@ fn finish(
     work.draft = work.draft.filter(|_| !is_final);
     let (requests, checks, attempts) = work.counts();
     let evidence = work.turn.evidence(reason);
+    // An accepted check is about what it has looked at, and an answer can say much more than that. One about a part of the
+    // question can cite a check as well.
+    let has_answer = matches!(reason, Reason::Supported | Reason::Unverified | Reason::Partial);
+    let claims = has_answer.then(|| {
+        let claims = work.turn.cited_in(&work.answer).filter_map(|id| work.claim(id));
+        claims.collect::<Vec<_>>().join(" ")
+    });
     let (answer, unaddressed) = (work.answer.clone(), work.unaddressed(conversation).len() as u32);
     Outcome {
         reason,
@@ -2438,6 +2553,7 @@ fn finish(
         code,
         detail,
         evidence,
+        claims: claims.filter(|claims| !claims.is_empty()),
         unaddressed,
         is_overrun: work.is_overrun,
         is_unresolved: work.is_unresolved,
@@ -2621,9 +2737,14 @@ fn left_out_note(items: &[u64]) -> String {
     )
 }
 
-/// Enough of a summary to recognize it.
+/// Enough of a summary to recognize it. A statement can have thousands of characters, and whoever reads only this has to see that
+/// there is more.
 fn shortened(summary: &str) -> String {
-    summary[..summary.floor_char_boundary(300)].to_owned()
+    let words = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    match words.floor_char_boundary(600) {
+        end if end < words.len() => format!("{} [cut here, the record of the check has all of it]", &words[..end]),
+        _ => words,
+    }
 }
 
 fn another_attempt(turn: &Turn, grant: &Grant, ending: &str, now: Instant, last_check: Option<&str>) -> String {
@@ -2653,6 +2774,15 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     type Reply = Box<dyn FnOnce(&Cancel, &mut dyn FnMut(Show<'_>)) -> Result<Sample, Failure> + Send>;
+
+    #[test]
+    fn whoever_reads_the_beginning_of_a_long_claim_sees_that_there_is_more() {
+        assert_eq!(shortened("a  =\n b"), "a = b");
+        let long = format!("n = 0{} or true", " ".repeat(600));
+        assert_eq!(shortened(&long), "n = 0 or true");
+        let long = "ä".repeat(400);
+        assert_eq!(shortened(&long), format!("{} [cut here, the record of the check has all of it]", "ä".repeat(300)));
+    }
 
     /// Replays fixed responses and records what each request contained.
     #[derive(Default)]
@@ -2729,7 +2859,7 @@ mod tests {
             let accepted = arguments == "good";
             let evidence = accepted.then(|| "ev(good)".to_owned());
             let output = format!("accepted={accepted}");
-            Checked { accepted, evidence, summary: arguments.into(), output, failed: false }
+            Checked { accepted, evidence, summary: arguments.into(), output, failed: false, is_known: false }
         }
     }
 
@@ -2782,6 +2912,8 @@ mod tests {
         let ran = drive(&mut conversation, &mut provider, &control(false));
         assert_eq!(ran.outcome.reason, Reason::Supported);
         assert_eq!(ran.outcome.evidence.as_deref(), Some("ev(good)"));
+        // The second one goes to hosts and into reports.
+        assert_eq!((ran.outcome.claims.as_deref(), ran.outcome.detail.as_deref()), (Some("good"), None));
         assert_eq!((ran.outcome.requests, ran.outcome.checks, ran.checks), (2, 1, 1));
         assert_eq!(ran.events, ["check c1 true", "text See ev(good)."]);
         let results = provider.seen[1].iter().filter(|item| item.contains("accepted=true")).count();
@@ -3092,7 +3224,7 @@ mod tests {
         }
 
         fn carry_out(&self, _: &Ask<'_>, _: &Control) -> Done {
-            Done::Checked(Good::default().check("bad"))
+            Done::Checked(None, Good::default().check("bad"))
         }
 
         fn is_shared(&self) -> bool {
@@ -3146,6 +3278,97 @@ mod tests {
             assert_eq!(looks, if is_called_off { 2 } else { 1 }, "{steps:?}");
             assert!(steps.contains(&"permit"));
         }
+    }
+
+    /// What was accepted before this process began, as far as somebody can say something about it now.
+    struct Later(Result<String, String>, Mutex<Vec<String>>);
+
+    impl Tools for Later {
+        fn tools(&self) -> Vec<Tool> {
+            vec![Tool { name: "check", about: "", schema: "{}" }]
+        }
+
+        fn permit(&self, _: &Ask<'_>) -> Permit {
+            Permit::Allow
+        }
+
+        fn knows(&self, name: &str) -> bool {
+            name == "check"
+        }
+
+        fn has_effects(&self, _: &str) -> bool {
+            false
+        }
+
+        fn carry_out(&self, ask: &Ask<'_>, _: &Control) -> Done {
+            Done::Checked(None, Good::default().check(&ask.call.arguments))
+        }
+
+        fn stands(&self, cited: &Cited<'_>, _: &Control) -> Result<String, String> {
+            lock(&self.1).push(format!("{} {}", cited.id, cited.claim));
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn what_is_only_saved_supports_an_answer_once_it_is_confirmed() {
+        let gone = || Err("gone".to_owned());
+        for (now, answer, last, expected) in [
+            (Ok("good".to_owned()), "See ev(good).", None, (Reason::Supported, Some("good"))),
+            (Ok("better".to_owned()), "See ev(good).", None, (Reason::Answered, None)),
+            (gone(), "See ev(good).", None, (Reason::Answered, None)),
+            // Then the last check decides, as for every answer that cites none.
+            (gone(), "See ev(good).", Some("bad"), (Reason::Unverified, None)),
+            (gone(), "It holds.", None, (Reason::Answered, None)),
+        ] {
+            let (tools, journal, mut conversation) =
+                (Later(now.clone(), Mutex::default()), Left::default(), Conversation::default());
+            let first = Arc::new(control(false));
+            let held = first.clone();
+            let mut provider = Replay::default().call("c1", "good").then(move |_, _| {
+                held.pause();
+                Ok(asking("c2", "good"))
+            });
+            let job = Job { provider: &mut provider, checker: Some(&tools), control: &first, journal: Some(&journal) };
+            assert_eq!(run(&mut conversation, "question".into(), job, &mut |_| {}).reason, Reason::Paused);
+            let work = serde_json::from_str(&lock(&journal.0)).unwrap();
+            let mut provider = last.into_iter().fold(Replay::default(), |provider, last| provider.call("c3", last));
+            provider = provider.say(answer);
+            let mut told = Vec::new();
+            let control = control(false);
+            let job =
+                Job { provider: &mut provider, checker: Some(&tools), control: &control, journal: Some(&journal) };
+            let outcome = go_on(&mut conversation, work, job, &mut |event| {
+                if let Event::Hosted(text) = event {
+                    told.push(text.to_owned());
+                }
+            });
+            assert_eq!((outcome.reason, outcome.claims.as_deref()), expected, "{now:?} {last:?}");
+            assert_eq!(outcome.evidence.is_some(), outcome.reason == Reason::Supported);
+            let is_asked = answer.contains("ev(good)");
+            assert_eq!(*lock(&tools.1), vec!["ev(good) good"; usize::from(is_asked)]);
+            assert_eq!(told, vec!["gone"; usize::from(is_asked && now.is_err())]);
+        }
+    }
+
+    /// Of very many checks the first ones are forgotten. Then nobody can say what one of them was about.
+    #[test]
+    fn nobody_is_told_of_a_check_without_what_it_was_about() {
+        let finding =
+            |id: &str| Finding { item: 1, tried: 0, summary: id.into(), accepted: true, evidence: Some(id.into()) };
+        let (mut work, tools) = (Work::default(), Good::default());
+        for at in 1..=101 {
+            let id = format!("ev-{at}");
+            work.turn.record(true, Some(&id));
+            work.find(finding(&id));
+        }
+        for (answer, reason) in [("See ev-1.", Reason::Answered), ("See ev-1 and ev-2.", Reason::Supported)] {
+            work.answer = answer.into();
+            let step = Step::Sampled { text: answer, calls: false, report: None, is_idle: false };
+            work.turn.take(step, false);
+            assert_eq!(work.stand(Reason::Supported, Some(&tools), None, &control(false), &mut |_| {}), reason);
+        }
+        assert_eq!(work.turn.evidence(Reason::Supported).as_deref(), Some("ev-2"));
     }
 
     /// Forgets everything, but a run that has it can wait for somebody.
@@ -3253,7 +3476,14 @@ mod tests {
             }
             fn check(&self, _: &str) -> Checked {
                 self.1.fetch_add(1, Ordering::SeqCst);
-                Checked { accepted: true, evidence: None, summary: String::new(), output: "ran".into(), failed: false }
+                Checked {
+                    accepted: true,
+                    evidence: None,
+                    summary: String::new(),
+                    output: "ran".into(),
+                    failed: false,
+                    is_known: false,
+                }
             }
             fn permit(&self, _: &Ask<'_>) -> Permit {
                 *lock(&self.0)
@@ -3316,7 +3546,14 @@ mod tests {
             }
             fn check(&self, _: &str) -> Checked {
                 self.1.fetch_add(1, Ordering::SeqCst);
-                Checked { accepted: true, evidence: None, summary: String::new(), output: "ran".into(), failed: false }
+                Checked {
+                    accepted: true,
+                    evidence: None,
+                    summary: String::new(),
+                    output: "ran".into(),
+                    failed: false,
+                    is_known: false,
+                }
             }
             fn permit(&self, _: &Ask<'_>) -> Permit {
                 // The user says something while somebody thinks about this.
@@ -3640,7 +3877,7 @@ mod tests {
             fn check(&self, _: &str) -> Checked {
                 self.0.stop();
                 let (summary, output) = (String::new(), "ran".into());
-                Checked { accepted: false, evidence: None, summary, output, failed: false }
+                Checked { accepted: false, evidence: None, summary, output, failed: false, is_known: false }
             }
         }
         let control = Arc::new(control(false));

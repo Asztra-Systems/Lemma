@@ -21,7 +21,7 @@ pub enum Fault {
 
 #[derive(Clone)]
 struct Held {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     metadata: Option<String>,
     fault: Option<Fault>,
 }
@@ -73,14 +73,14 @@ impl Index {
             Some(name) if !name.starts_with('.') => (format!("{about}/{name}"), (*text).to_owned()),
             _ => ((*name).to_owned(), (*text).to_owned()),
         }));
-        let held = Held { bytes: zip(&all), metadata: Some(metadata), fault: None };
+        let held = Held { bytes: zip(&all).into(), metadata: Some(metadata), fault: None };
         self.files.lock().unwrap().insert(format!("{own}-{version}-py3-none-any.whl"), held);
         self
     }
 
     /// Adds any other file.
     pub fn put(&self, file: &str, bytes: Vec<u8>) {
-        self.files.lock().unwrap().insert(file.into(), Held { bytes, metadata: None, fault: None });
+        self.files.lock().unwrap().insert(file.into(), Held { bytes: bytes.into(), metadata: None, fault: None });
     }
 
     /// From now on this path has this page, or the address of another one.

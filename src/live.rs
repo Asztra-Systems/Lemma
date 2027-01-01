@@ -124,8 +124,12 @@ pub enum Phase {
     Choosing,
     Getting(String, u64, Option<u64>),
     Unpacking,
-    /// A program is running on this computer.
-    Computing,
+    /// So many files of some public source code are compiled, of so many.
+    Building(String, usize, usize),
+    /// A program in this language is compiled.
+    Compiling(&'static str),
+    /// A program in this language is running on this computer.
+    Computing(&'static str),
 }
 
 /// What somebody may do in a panel.
@@ -180,6 +184,8 @@ struct Face {
     /// Which of these is there now, and what was there before that. A queued message that is there again counts as the
     /// one after the last.
     recalled: Option<(usize, String)>,
+    /// What has come back to the place to write last. It is there for as long as nobody has changed it.
+    returned: String,
     /// What was there before somebody took a message out of the queue to change it. It comes back once that is sent.
     aside: String,
     queue: Vec<Message>,
@@ -202,6 +208,8 @@ struct Face {
     /// How much has been added since the last picture.
     unseen: usize,
     is_changed: bool,
+    /// The seconds that the picture says something has taken.
+    shown: u64,
     /// Somebody wants to see everything again.
     is_dirty: bool,
     is_over: bool,
@@ -297,7 +305,7 @@ impl Live {
             let due = {
                 let face = lock(&self.face);
                 let soonest = painted.map_or(now, |painted| painted + FRAME).max(settled.unwrap_or(now));
-                if face.is_changed || settled.is_some() { Some(soonest) } else { face.due(now) }
+                if face.is_changed || settled.is_some() { Some(soonest) } else { face.due() }
             };
             if due.is_some_and(|due| due <= now) {
                 settled = None;
@@ -591,6 +599,11 @@ impl Live {
         });
     }
 
+    /// The panel is about what is right above it, so nothing of that may be covered.
+    pub fn uncover(&self) {
+        self.panel(|dialog| dialog.is_beside = true);
+    }
+
     pub fn has_panel(&self) -> bool {
         lock(&self.face).dialog.is_some()
     }
@@ -662,6 +675,7 @@ impl Face {
             editor: Editor::default(),
             earlier: VecDeque::new(),
             recalled: None,
+            returned: String::new(),
             aside: String::new(),
             queue: Vec::new(),
             selected: None,
@@ -675,6 +689,7 @@ impl Face {
             dialog: None,
             unseen: 0,
             is_changed: true,
+            shown: 0,
             is_dirty: false,
             is_over: false,
             is_closed: false,
@@ -682,16 +697,14 @@ impl Face {
     }
 
     /// When the picture changes by itself.
-    fn due(&self, now: Instant) -> Option<Instant> {
-        let tick = self.run.as_ref().map(|run| {
-            let seconds = now.saturating_duration_since(run.begun).as_secs();
-            run.begun + Duration::from_secs(seconds + 1)
-        });
+    fn due(&self) -> Option<Instant> {
+        let tick = self.run.as_ref().map(|run| run.begun + Duration::from_secs(self.shown + 1));
         tick.into_iter().chain(self.remark.as_ref().map(|(_, until)| *until)).min()
     }
 
     fn paint(&mut self, now: Instant) -> String {
         (self.unseen, self.is_changed) = (0, false);
+        self.shown = self.run.as_ref().map_or(0, |run| now.saturating_duration_since(run.begun).as_secs());
         self.remark = self.remark.take().filter(|(_, until)| *until > now);
         if self.is_over {
             return self.canvas.close();
@@ -841,7 +854,9 @@ impl Face {
             Phase::Getting(what, done, None) => &format!("Downloading {what}, {done} MB"),
             Phase::Getting(what, done, Some(all)) => &format!("Downloading {what}, {done} of {all} MB"),
             Phase::Unpacking => "Unpacking",
-            Phase::Computing => "Running Python",
+            Phase::Building(what, done, all) => &format!("Compiling {what}, {done} of {all} files"),
+            Phase::Compiling(language) => &format!("Compiling {language}"),
+            Phase::Computing(language) => &format!("Running {language}"),
         };
         let mut parts = vec![duration(seconds)];
         // An ordinary answer has no budget that anybody would have to watch.
@@ -954,11 +969,12 @@ impl Face {
             .collect();
         // Whoever has to choose needs the choices most.
         let left = (self.canvas.height() - 1).saturating_sub(above.len() + 1 + rows.len() + end.len());
-        if body.len() + choices.len() <= left {
+        let place = left.saturating_sub(choices.len());
+        if body.len() <= place {
             above.extend(body);
-        } else if choices.is_empty() {
+        } else if choices.is_empty() || place > 0 {
             // Nobody should agree to something without knowing that there is more to read.
-            above.extend(body.into_iter().take(left.saturating_sub(1)));
+            above.extend(body.into_iter().take(place.saturating_sub(1)));
             above.push(format!("  {}", look.accent(&fit("A larger window shows more.", room, look))));
         }
         above.push(String::new());
@@ -987,12 +1003,22 @@ impl Face {
     fn give_back(&mut self, text: String) {
         let there = self.draft();
         (self.selected, self.is_meant) = (None, false);
+        // Several can come back one after the other. They are older than what is being written, and stay in their order. A
+        // command would only be a part of a message then, so it is left out.
+        let earlier = std::mem::take(&mut self.returned);
+        let is_command = crate::chat::words(&earlier).is_empty();
+        let rest = there.strip_prefix(&*earlier);
+        let rest = rest.filter(|rest| rest.is_empty() || !is_command && rest.starts_with('\n'));
         // A command would only be a part of a message there.
-        self.editor.set(match crate::chat::words(&text) {
-            _ if there.trim().is_empty() => text,
-            "" => there,
-            words => format!("{words}\n{there}"),
-        });
+        let (returned, all) = match (crate::chat::words(&text), rest) {
+            _ if there.trim().is_empty() => (text.clone(), text),
+            ("", _) => (earlier, there),
+            (words, Some(_)) if is_command => (words.to_owned(), words.to_owned()),
+            (words, Some(rest)) => (format!("{earlier}\n{words}"), format!("{earlier}\n{words}{rest}")),
+            (words, None) => (words.to_owned(), format!("{words}\n{there}")),
+        };
+        self.returned = returned;
+        self.editor.set(all);
     }
 
     fn remember(&mut self, text: String) {

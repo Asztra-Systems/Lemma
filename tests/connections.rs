@@ -28,19 +28,31 @@ use support::tls::Trap;
 use support::vault::Open;
 use support::{Host, Scratch, finish, text};
 
+#[cfg(windows)]
+#[path = "connections/account.rs"]
+mod account;
 #[path = "connections/actions.rs"]
 mod actions;
+#[cfg(windows)]
+#[path = "connections/artifacts.rs"]
+mod artifacts;
 #[cfg(windows)]
 #[path = "connections/claude.rs"]
 mod claude;
 #[cfg(windows)]
 #[path = "connections/compute.rs"]
 mod compute;
+#[cfg(windows)]
+#[path = "connections/cpp.rs"]
+mod cpp;
 #[path = "connections/diagnostics.rs"]
 mod diagnostics;
 #[cfg(windows)]
 #[path = "connections/dialogs.rs"]
 mod dialogs;
+#[cfg(windows)]
+#[path = "connections/evidence.rs"]
+mod evidence;
 #[cfg(windows)]
 #[path = "connections/executable.rs"]
 mod executable;
@@ -50,6 +62,12 @@ mod experiments;
 mod failures;
 #[path = "connections/hosts.rs"]
 mod hosts;
+#[cfg(windows)]
+#[path = "connections/lean.rs"]
+mod lean;
+#[cfg(windows)]
+#[path = "connections/libraries.rs"]
+mod libraries;
 #[path = "connections/native.rs"]
 mod native;
 #[cfg(windows)]
@@ -76,10 +94,28 @@ mod ring;
 #[path = "connections/safeguard.rs"]
 mod safeguard;
 #[cfg(windows)]
+#[path = "connections/sat.rs"]
+mod sat;
+#[cfg(windows)]
 #[path = "connections/saved.rs"]
 mod saved;
+#[cfg(windows)]
+#[path = "connections/seams.rs"]
+mod seams;
+#[cfg(windows)]
+#[path = "connections/second.rs"]
+mod second;
+#[cfg(windows)]
+#[path = "connections/sources.rs"]
+mod sources;
+#[cfg(windows)]
+#[path = "connections/statements.rs"]
+mod statements;
 #[path = "connections/thoughts.rs"]
 mod thoughts;
+#[cfg(windows)]
+#[path = "connections/together.rs"]
+mod together;
 #[path = "connections/web.rs"]
 mod web;
 #[path = "connections/workspace.rs"]
@@ -146,16 +182,59 @@ fn run_tests() -> i32 {
     tests.extend(compute::TESTS);
     #[cfg(windows)]
     match compute::pack() {
-        Some(_) => tests.extend(compute::REAL.iter().chain(packages::REAL)),
+        Some(_) => {
+            tests.extend(compute::REAL.iter().chain(packages::REAL).chain(artifacts::REAL).chain(evidence::REAL));
+            tests.extend(account::REAL);
+        }
         None => {
-            let count = compute::REAL.len() + packages::REAL.len();
+            let count = compute::REAL.len() + packages::REAL.len() + artifacts::REAL.len() + evidence::REAL.len();
+            let count = count + account::REAL.len();
             println!("{count} tests need programs that really run, see compute.rs");
         }
+    }
+    #[cfg(windows)]
+    match compute::pack().filter(|pack| pack.join("sat").exists()) {
+        Some(_) => tests.extend(sat::REAL),
+        None => println!("{} tests need a package with the solver, see sat.rs", sat::REAL.len()),
     }
     #[cfg(windows)]
     match packages::real_packages().and(compute::pack()) {
         Some(_) => tests.extend(packages::SCIENCE),
         None => println!("{} tests need the real packages, see packages.rs", packages::SCIENCE.len()),
+    }
+    #[cfg(windows)]
+    match cpp::real_tools().and(compute::pack()) {
+        Some(_) => tests.extend(cpp::REAL.iter().chain(libraries::REAL).chain(sources::REAL).chain(account::COMPILED)),
+        None => println!(
+            "{} tests need the C++ compiler, see cpp.rs",
+            cpp::REAL.len() + libraries::REAL.len() + sources::REAL.len() + account::COMPILED.len()
+        ),
+    }
+    #[cfg(windows)]
+    match cpp::real_tools().and(compute::pack()).filter(|pack| pack.join("sat").exists()) {
+        Some(_) => tests.extend([together::REAL, seams::REAL, second::REAL].concat()),
+        None => {
+            let count = together::REAL.len() + seams::REAL.len();
+            println!("{count} tests need the solver and the compiler, see together.rs");
+        }
+    }
+    #[cfg(windows)]
+    match lean::real_lean().and(compute::pack()) {
+        Some(_) => tests.extend(lean::REAL.iter().chain(statements::REAL).chain(second::LEAN)),
+        None => {
+            let count = lean::REAL.len() + statements::REAL.len();
+            println!("{count} tests need Lean and files of Mathlib, see lean.rs");
+        }
+    }
+    #[cfg(windows)]
+    if compute::pack().is_some() && std::env::var_os("LEMMA_LARGE").is_some() {
+        tests.extend(artifacts::LARGE);
+        if compute::pack().is_some_and(|pack| pack.join("sat").exists()) {
+            tests.extend(sat::LARGE);
+        }
+        if lean::real_lean().is_some() {
+            tests.extend(lean::LARGE.iter().chain(statements::LARGE));
+        }
     }
     fixture::run(&tests)
 }

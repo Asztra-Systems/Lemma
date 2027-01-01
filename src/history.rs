@@ -1,5 +1,6 @@
 //! Looking at saved conversations and deleting them. Nothing here ever asks a model or anybody else.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -9,8 +10,11 @@ use crate::compute;
 use crate::connect::{Payer, Services};
 use crate::once::note;
 use crate::provider::Vendor;
+#[cfg(windows)]
+use crate::records;
 use crate::screen::{self, Place};
 use crate::store::{self, Refusal, Saved, Shown, Store};
+use crate::turn::{Reason, cites};
 use crate::web::{Act, Stage, What};
 
 /// How many conversations a list shows unless somebody wants all of them.
@@ -44,6 +48,7 @@ struct Seen {
     attempt: u32,
     text: String,
     how: String,
+    evidence: Option<String>,
     reason: String,
     code: Option<String>,
     detail: Option<String>,
@@ -60,6 +65,8 @@ struct Seen {
 pub fn parts(events: &[Shown], vendor: Option<Vendor>) -> Vec<Part> {
     // Why the question that was asked last has come to a stop. If nobody goes on with it, it ends for the same reason.
     let mut paused = None;
+    // What was accepted for this question, and the answer so far. Only together do they say what "supported" means.
+    let (mut accepted, mut answer) = (Vec::<(String, String)>::new(), String::new());
     let read = |shown: &Shown| {
         let seen: Seen = serde_json::from_str(&shown.body).unwrap_or_default();
         let end = (seen.reason.clone(), seen.code.clone());
@@ -69,6 +76,13 @@ pub fn parts(events: &[Shown], vendor: Option<Vendor>) -> Vec<Part> {
             _ => paused.clone(),
         };
         let is_known = seen.event == "finished" && was_paused == Some(end);
+        match &*seen.event {
+            "accepted" => (accepted, answer) = (Vec::new(), String::new()),
+            "attempt" => answer.clear(),
+            "text" => answer += &seen.delta,
+            "check" if seen.accepted => accepted.extend(seen.evidence.clone().map(|id| (id, seen.summary.clone()))),
+            _ => {}
+        }
         Some(match &*seen.event {
             "accepted" => Part::Asked(seen.prompt),
             "text" => Part::Text(seen.delta),
@@ -88,6 +102,13 @@ pub fn parts(events: &[Shown], vendor: Option<Vendor>) -> Vec<Part> {
                 let reason = store::reason(&seen.reason, seen.code.as_deref())?;
                 let (code, detail) = (seen.code.as_deref(), seen.detail.as_deref());
                 let ended = screen::ended(reason, code, detail, vendor, Place::Menu).filter(|_| !is_known);
+                let is_cited = |(id, _): &&(String, String)| reason == Reason::Supported && cites(&answer, id);
+                let claims: BTreeMap<_, _> = accepted.iter().filter(is_cited).cloned().collect();
+                let claims = claims.into_values().collect::<Vec<_>>().join(" ");
+                let ended = ended.map(|ended| match &*claims {
+                    "" => ended,
+                    claims => format!("{ended} {}", screen::nothing_else(claims)),
+                });
                 Part::Note(screen::with_open(ended, seen.unaddressed)?)
             }
             _ => return None,
@@ -97,7 +118,7 @@ pub fn parts(events: &[Shown], vendor: Option<Vendor>) -> Vec<Part> {
 }
 
 pub fn checked(accepted: bool, summary: &str) -> String {
-    format!("{}: {summary}", if accepted { "accepted" } else { "rejected" })
+    format!("{}: {}", if accepted { "accepted" } else { "rejected" }, screen::flat(summary))
 }
 
 /// What the model says about an addition. That is all there is, so nobody should take it for more.
@@ -184,17 +205,40 @@ pub fn show(services: &Services, demo: bool, id: &str) -> i32 {
 
 /// `lemma delete ID`. The account or key does not have to be there any more, and it stays where it is.
 pub fn delete(services: &Services, demo: bool, id: &str, insist: bool) -> i32 {
+    let home = &services.home;
     let delete = || -> Result<String, Refusal> {
-        let mut store = open(&services.home, demo)?;
+        let mut store = match open(home, demo) {
+            // A Lemma that knew nothing of kept files can have deleted it, and then these are all that is left.
+            Err("unknown_conversation") if insist && forget(home, id)? => return Ok(leftover(id)),
+            store => store?,
+        };
         // Whether somebody else has left something undone there is nobody's business.
-        let saved = if insist { store.find(id)? } else { ours(services, &store, demo, id)? };
+        let saved = match if insist { store.find(id) } else { ours(services, &store, demo, id) } {
+            Err("unknown_conversation") if insist && forget(home, id)? => return Ok(leftover(id)),
+            saved => saved?,
+        };
         let held = store.hold(&saved.id)?;
+        if !insist && holds(home, &saved.id)? {
+            return Err("has_artifacts");
+        }
         store.recover(&saved, &held)?;
+        store.is_deletable(&saved, insist)?;
+        // These go first. Without the conversation nobody could say what they belong to.
+        let kept = forget(home, &saved.id);
+        if let (Err(code), false) = (&kept, insist) {
+            return Err(code);
+        }
         let mut text = format!("Deleted {id}. No account or key was touched.\n");
         let left = store.delete(&saved, insist)?;
         if left > 0 {
             let verb = if left == 1 { "stays" } else { "stay" };
             text += &format!("{} without a known end {verb} on record.\n", screen::count(left, "request"));
+        }
+        if let Err(code) = kept {
+            let why = screen::failure(code, None, None, Place::Menu);
+            text += &format!(
+                "What its programs have left could not be removed. {why} After that, `lemma delete {id} --anyway` removes it.\n"
+            );
         }
         for copy in store.copies() {
             let copy = screen::escape(&copy.display().to_string());
@@ -210,6 +254,13 @@ pub fn delete(services: &Services, demo: bool, id: &str, insist: bool) -> i32 {
             );
             1
         }
+        Err("has_artifacts") => {
+            note(&format!(
+                "Programs have left files in this conversation, or something was checked. `lemma export {id}` keeps a copy of \
+                    all that in a new folder, and `lemma delete {id} --anyway` deletes it with the conversation."
+            ));
+            1
+        }
         Err("payer_changed") => {
             note(
                 "This conversation belongs to an account or key that is not connected. `lemma delete --anyway` deletes \
@@ -219,6 +270,33 @@ pub fn delete(services: &Services, demo: bool, id: &str, insist: bool) -> i32 {
         }
         done => finish(done),
     }
+}
+
+fn leftover(id: &str) -> String {
+    format!("The conversation {id} was deleted before. Now what its programs had left is gone as well.\n")
+}
+
+/// Whether programs have left something in a conversation that nobody could make again.
+#[cfg(windows)]
+fn holds(home: &Path, id: &str) -> Result<bool, Refusal> {
+    records::holds(home, id)
+}
+
+#[cfg(not(windows))]
+fn holds(_: &Path, _: &str) -> Result<bool, Refusal> {
+    Ok(false)
+}
+
+/// Removes what programs have left in a conversation, with all records of them. Returns whether there was anything.
+#[cfg(windows)]
+fn forget(home: &Path, id: &str) -> Result<bool, Refusal> {
+    // Records without a conversation have no ID that somebody could name here.
+    if id.is_empty() { Ok(false) } else { records::delete(home, id) }
+}
+
+#[cfg(not(windows))]
+fn forget(_: &Path, _: &str) -> Result<bool, Refusal> {
+    Ok(false)
 }
 
 fn open(home: &Path, demo: bool) -> Result<Store, Refusal> {
@@ -268,7 +346,36 @@ pub fn ago(milliseconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn a_supported_answer_says_what_was_checked_also_later() {
+        let shown = |body: serde_json::Value| Shown { run: "a".into(), seq: 1, body: body.to_string() };
+        let check = |id: &str, says: &str| json!({"event": "check", "accepted": true, "summary": says, "evidence": id});
+        let one = "ev-0123456789ab";
+        let mut events = vec![
+            json!({"event": "accepted", "prompt": "Is it so?"}),
+            check(one, "a is\n\nev-0123456789ac  b"),
+            check("ev-0123456789ad", "nobody asks about this"),
+            json!({"event": "text", "delta": "Yes, see ev-01234"}),
+            json!({"event": "text", "delta": "56789ab."}),
+            json!({"event": "finished", "reason": "supported"}),
+        ];
+        let last = |events: &[serde_json::Value]| {
+            let events: Vec<_> = events.iter().cloned().map(shown).collect();
+            parts(&events, None).pop()
+        };
+        let supported = "The answer cites an accepted check.";
+        let says = format!(
+            "{supported} Only this was checked, and not whether the answer follows from it: a is ev-0123456789ac b"
+        );
+        assert_eq!(last(&events), Some(Part::Note(says)));
+        // What was checked for an earlier question is not about this one.
+        events.insert(3, json!({"event": "accepted", "prompt": "And that?"}));
+        assert_eq!(last(&events), Some(Part::Note(supported.into())));
+    }
 
     #[test]
     fn a_time_needs_no_time_zone() {

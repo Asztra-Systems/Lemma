@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use crate::key::Key;
 use crate::{Event, PROTOCOL, Plan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,12 +94,20 @@ pub fn is_greeted(from: &mut impl Read) -> io::Result<bool> {
     }
 }
 
-pub fn ask(to: &mut impl Write, plan: &Plan) -> io::Result<()> {
-    put(to, PLAN, &serde_json::to_vec(plan)?)
+/// What the helper gets: the plan, and the keys to its places.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asked {
+    pub plan: Plan,
+    pub keys: Vec<Key>,
+}
+
+pub fn ask(to: &mut impl Write, asked: &Asked) -> io::Result<()> {
+    put(to, PLAN, &serde_json::to_vec(asked)?)
 }
 
 #[cfg(any(feature = "mxc", test))]
-pub fn asked(from: &mut impl Read) -> io::Result<Plan> {
+pub fn asked(from: &mut impl Read) -> io::Result<Asked> {
     match take(from)? {
         Some((PLAN, body)) => read(&body),
         _ => Err(io::ErrorKind::InvalidData.into()),

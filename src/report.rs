@@ -233,12 +233,16 @@ impl Report {
     /// The same for a person, without what each request has used.
     fn words(&self, outcome: &Outcome, total: Duration, is_delivered: bool) -> String {
         let code = outcome.code.as_deref();
+        let is_checked = outcome.claims.is_some();
         let worth = match outcome.reason {
             Reason::Supported => {
                 "The answer cites evidence that a check has accepted. Nothing here has checked the rest."
             }
             Reason::Unverified if code != Some("candidate") => "A check has rejected this.",
             _ if !self.has_text => "There is no answer.",
+            Reason::Unverified | Reason::Partial if is_checked => {
+                "It cites evidence that a check has accepted. Nothing here has checked the rest."
+            }
             Reason::Answered | Reason::Unverified => "Nothing here has checked it.",
             Reason::Partial => "The model says that a part is settled. Nothing here has checked it.",
             _ => "What there is of an answer may be incomplete, and nothing here has checked it.",

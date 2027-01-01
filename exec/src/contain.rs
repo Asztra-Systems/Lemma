@@ -10,17 +10,22 @@ use mxc_sdk::v1::{
 };
 
 use crate::job::{Process, line, system};
-use crate::{Event, Plan, Why};
+use crate::wire::Asked;
+use crate::{Event, Why};
 
 pub enum Out<'a> {
     Event(Event),
     Text { is_error: bool, bytes: &'a [u8] },
 }
 
-/// Everything that is not named here is denied: no network in any direction, no windows, no clipboard, no capability.
-fn request(plan: &Plan) -> ContainerRequest {
+/// Everything that is not named here is denied: no network in any direction, no windows, no clipboard, and no capability but the
+/// keys to its own places, which mean nothing to Windows.
+fn request(asked: &Asked) -> ContainerRequest {
+    let Asked { plan, keys } = asked;
     let words: Vec<String> = std::iter::once(&plan.program).chain(&plan.arguments).cloned().collect();
     let scratch = plan.directory.clone();
+    let mut container = ProcessContainerConfig::default();
+    container.capabilities.extend(keys.iter().map(|key| key.capability()));
     ContainerRequest {
         working_directory: Some(scratch.clone()),
         // Without this list the SDK hands over all variables of the user, with every key in them.
@@ -46,20 +51,20 @@ fn request(plan: &Plan) -> ContainerRequest {
             ..Default::default()
         }),
         ui: Some(UiPolicy { disable: true, ..Default::default() }),
-        containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
+        containment: Containment::ProcessContainer(container),
         ..ContainerRequest::new(line(&words))
     }
 }
 
 /// Builds the sandbox, runs the program in it and takes everything away again. Tells what happens as it happens. Once
 /// nobody wants to know any more, the program has to go.
-pub fn contain(plan: &Plan, say: &(dyn Fn(Out<'_>) -> bool + Sync)) {
+pub fn contain(asked: &Asked, say: &(dyn Fn(Out<'_>) -> bool + Sync)) {
     let tell = |event| say(Out::Event(event));
-    if !plan.is_valid() {
+    if !asked.plan.is_valid() || asked.keys.is_empty() {
         tell(Event::Refused { why: Why::Malformed });
         return;
     }
-    let request = request(plan);
+    let request = request(asked);
     let why = match v1::probe(Some(&request)) {
         Ok(probe) if probe.error.is_none() && probe.tier.is_some() => None,
         Ok(probe) if probe.probes.base_container_api_present => Some(Why::Unsupported),

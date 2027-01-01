@@ -10,11 +10,21 @@ api-ms-win-core-com-l1-1-0.dll and not from ole32.dll, which only passes such ca
 a desktop. That is the name of one library in the list of what the file imports. No code was changed.
 exec/package.ps1 in the source of Lemma does it, and has the hash of the file before and after.
 
-Lib\sitecustomize.py, windowless, runtime.txt and known-packages.txt are not part of Python. Lemma has added them, under its
-own terms. The four files in windowless are one library of Lemma, built from exec/windowless.rs. They have names of libraries
+Lib\sitecustomize.py, windowless, runtime.txt, known-packages.txt and known-mathlib.txt are not part of Python. Lemma has added
+them, under its own terms. The four files in windowless are one library of Lemma, built from exec/windowless.rs. They have names of libraries
 of Windows and nothing of what is in those. Every function in them fails, so that packages load that could also show windows.
-known-packages.txt has the names of the 15,000 packages that were downloaded most from PyPI in the month before
-2026-12-01, as counted by https://hugovk.github.io/top-pypi-packages/.
+known-mathlib.txt has the names, sizes and hashes of the files that Mathlib v4.37.1 consists of, and nothing of what is in them.
+
+known-packages.txt is made from this dataset:
+
+  Hugo van Kemenade, Cal Paterson, Agriya Khetarpal, Malcolm Smith, Martin Thoma, Mike Fiedler, Richard Si, Stan Ulbrych
+  and Zsolt Dollenstein: hugovk/top-pypi-packages, Release 2026.12, 2026-12-01. https://doi.org/10.5281/zenodo.24709135
+  https://hugovk.dev/top-pypi-packages
+  Creative Commons Attribution 4.0 International (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/
+
+It has the 15,000 packages that were downloaded most from PyPI in the month before. Lemma has changed it: only the names are
+left, sorted by the alphabet, without the numbers of downloads. Its authors have nothing to do with Lemma and do not recommend
+it. The dataset comes without any warranty, see section 5 of these terms.
 
 LICENSE.txt has the terms of CPython itself, of bzip2 and of Zstandard. vcruntime140.dll and vcruntime140_1.dll are
 Distributable Code of Microsoft. LICENSE.txt says what that means for whoever passes them on, and Microsoft's own terms

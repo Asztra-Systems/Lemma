@@ -580,6 +580,7 @@ fn a_check_is_the_only_support_there_is() {
         assert!(done.stderr.contains("Outcome: supported. The answer cites evidence that"), "{}", done.stderr);
         let report = read(&world, "r.json");
         assert_eq!((&report["reason"], &report["is_supported"]), (&json!("supported"), &json!(true)));
+        assert_eq!(report["detail"], json!(null), "it says what was checked, and that is about the question");
         assert_eq!(report["checks"], json!({"accepted": 1, "rejected": 1}), "{report}");
         assert_eq!((&report["auth"], &report["asked"]["model"]), (&Value::Null, &Value::Null));
     }

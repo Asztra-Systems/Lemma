@@ -10,8 +10,12 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
+};
+use windows_sys::Win32::Security::{
+    ACL_REVISION, DACL_SECURITY_INFORMATION, InitializeAcl, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 
@@ -74,6 +78,22 @@ pub fn real(directory: &Path) -> io::Result<PathBuf> {
     whole(&options.access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(directory)?)
 }
 
+/// What Windows calls a file or a directory itself. It keeps this wherever it goes, and as long as it is there nothing else has it.
+pub(crate) fn number(path: &Path) -> io::Result<[u8; 24]> {
+    let mut options = fs::OpenOptions::new();
+    let file = options.access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    let mut about: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let (into, size) = ((&raw mut about).cast(), size_of::<FILE_ID_INFO>() as u32);
+    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo, into, size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The drive, and the number that the file has there.
+    let mut number = [0; 24];
+    number[..8].copy_from_slice(&about.VolumeSerialNumber.to_le_bytes());
+    number[8..].copy_from_slice(&about.FileId.Identifier);
+    Ok(number)
+}
+
 /// SHA-256 of what is left of a file, or of whatever else somebody can read.
 pub fn sum(file: &mut impl Read) -> io::Result<[u8; 32]> {
     struct Hash(BCRYPT_HASH_HANDLE);
@@ -127,13 +147,16 @@ impl Lock {
     }
 }
 
-/// Removes the directories in here that nobody has a lock for. Nobody comes back to them.
-pub fn sweep(root: &Path, locks: &Path) {
+/// Removes the directories in here that nobody has a lock for. Nobody comes back to them. Returns the others.
+pub fn sweep(root: &Path, locks: &Path) -> Vec<PathBuf> {
+    let mut alive = Vec::new();
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-        if let Ok(_lock) = Lock::new(locks, &entry.file_name().to_string_lossy()) {
-            let _ = fs::remove_dir_all(entry.path());
+        match Lock::new(locks, &entry.file_name().to_string_lossy()) {
+            Ok(_lock) => drop(fs::remove_dir_all(entry.path())),
+            Err(_) => alive.push(entry.path()),
         }
     }
+    alive
 }
 
 /// Removes a directory that a program has just worked in. Links in there are taken away, not followed.
@@ -161,6 +184,148 @@ pub fn read(path: &Path, most: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(most + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > most { Err(odd()) } else { Ok(bytes) }
+}
+
+/// Moves a file that a program has made to a place where no program can write, and says what is in it. Call this only once
+/// nothing runs any more. Nobody can change it between this look at it and its new place: the file stays open, and this fails
+/// if anybody else can write to it. If the same content is there already, that stays. The new place is `content` in a
+/// directory below `root` with the name of the hash. Whoever has written down that it is there closes it, see [`seal`].
+pub fn publish(path: &Path, most: u64, root: &Path) -> io::Result<([u8; 32], u64)> {
+    let odd = || io::Error::from(io::ErrorKind::InvalidData);
+    // A copy of a file that nobody may change is one as well.
+    let _ = protect(path, false);
+    let mut options = fs::OpenOptions::new();
+    options.access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | WRITE_DAC).share_mode(FILE_SHARE_READ);
+    let mut file = options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let found = file.metadata()?;
+    let mut more: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let is_known = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut more) } != 0;
+    let is_plain =
+        found.is_file() && found.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) == 0;
+    if !is_plain
+        || !is_known
+        || more.nNumberOfLinks != 1
+        || streams(path.as_os_str()).is_none_or(|(count, _)| count != 1)
+    {
+        return Err(odd());
+    }
+    let size = found.len();
+    if size > most {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let hash = sum(&mut file)?;
+    if file.stream_position()? != size {
+        return Err(odd());
+    }
+    file.sync_all()?;
+    let place = root.join(hash.map(|byte| format!("{byte:02x}")).concat());
+    let to = place.join(CONTENT);
+    let mut tries = 0;
+    loop {
+        let moved = match plain(&to) {
+            Ok(mut there) => {
+                if there.metadata()?.len() == size && sum(&mut there)? == hash {
+                    drop(file);
+                    fs::remove_file(path)?;
+                    return Ok((hash, size));
+                }
+                // It was damaged, and this is what it should be. To read it again and again would take for ever.
+                drop(there);
+                for _ in 0..1_000 {
+                    if forget(&place).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                forget(&place)?;
+                Ok(false)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&place).and_then(|()| rename(&file, &to)).map(|()| true)
+            }
+            Err(error) => Err(error),
+        };
+        match moved {
+            Ok(true) => break,
+            Err(error) if tries == 1_000 => return Err(error),
+            // Somebody else is putting the same content there or takes it away right now.
+            Ok(false) | Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+        tries += 1;
+    }
+    inherit(&file)?;
+    // Its new name has to last as well.
+    file.sync_all()?;
+    Ok((hash, size))
+}
+
+/// The name of the only file in a directory that [`publish`] makes.
+pub const CONTENT: &str = "content";
+
+fn protect(file: &Path, is_closed: bool) -> io::Result<()> {
+    let mut permissions = fs::symlink_metadata(file)?.permissions();
+    if permissions.readonly() != is_closed {
+        permissions.set_readonly(is_closed);
+        fs::set_permissions(file, permissions)?;
+    }
+    Ok(())
+}
+
+/// Says of such a directory whether somebody has written down that it is there. Windows then lets nobody change the content by
+/// mistake, and whoever finds it without a record knows that the record was lost and not the other way round.
+pub fn seal(place: &Path, is_known: bool) -> io::Result<()> {
+    protect(&place.join(CONTENT), is_known)
+}
+
+/// Nothing if there is no content.
+pub fn is_sealed(place: &Path) -> Option<bool> {
+    fs::symlink_metadata(place.join(CONTENT)).ok().map(|found| found.permissions().readonly())
+}
+
+/// Removes the content of such a directory.
+pub fn forget(place: &Path) -> io::Result<()> {
+    let _ = seal(place, false);
+    match fs::remove_file(place.join(CONTENT)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    // Somebody can work in this directory or have put something there. Without the content it does no harm.
+    let _ = fs::remove_dir(place);
+    Ok(())
+}
+
+/// From now on its directory says who may open it. What was allowed to a sandbox where it was made is over.
+fn inherit(file: &File) -> io::Result<()> {
+    let mut list = [0_u32; 2];
+    // Nothing of its own. Windows adds what comes from the directory.
+    let is_made = unsafe { InitializeAcl(list.as_mut_ptr().cast(), size_of_val(&list) as u32, ACL_REVISION) } != 0;
+    let information = DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION;
+    let status = unsafe {
+        SetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            information,
+            null_mut(),
+            null_mut(),
+            list.as_ptr().cast(),
+            null(),
+        )
+    };
+    if is_made && status == 0 { Ok(()) } else { Err(io::ErrorKind::PermissionDenied.into()) }
+}
+
+fn rename(file: &File, to: &Path) -> io::Result<()> {
+    let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+    let start = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let mut about = vec![0_u64; (start + name.len() * 2 + 2).div_ceil(8)];
+    let info = about.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let size = start + name.len() * 2 + 2;
+    let is_done = unsafe {
+        (*info).FileNameLength = name.len() as u32 * 2;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast(), name.len());
+        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info.cast(), size as u32)
+    };
+    if is_done != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// How many streams it has and how long they are together. Nothing if that is not known.
@@ -264,6 +429,79 @@ mod tests {
     }
 
     #[test]
+    fn what_is_published_is_what_was_looked_at() {
+        let under = directory("publish");
+        let (made, objects) = (under.join("made"), under.join("objects"));
+        let of = |most| publish(&made, most, &objects).map_err(|error| error.kind());
+        fs::write(&made, "abc").unwrap();
+        assert_eq!(of(2), Err(io::ErrorKind::FileTooLarge));
+        let writer = fs::OpenOptions::new().append(true).open(&made).unwrap();
+        assert!(of(3).is_err(), "somebody can still write to it");
+        drop(writer);
+        fs::hard_link(&made, under.join("other")).unwrap();
+        assert_eq!(of(3), Err(io::ErrorKind::InvalidData), "it has another name");
+        fs::remove_file(under.join("other")).unwrap();
+        fs::write(under.join("made:more"), "x").unwrap();
+        assert_eq!(of(3), Err(io::ErrorKind::InvalidData), "a hidden stream");
+        assert_eq!(fs::read_dir(&objects).map(Iterator::count).unwrap_or(0), 0);
+        fs::remove_file(&made).unwrap();
+        fs::write(&made, "abc").unwrap();
+        let (hash, size) = of(3).unwrap();
+        let place = objects.join(hash.map(|byte| format!("{byte:02x}")).concat());
+        assert!(size == 3 && !made.exists() && fs::read_to_string(place.join(CONTENT)).unwrap() == "abc");
+        assert_eq!(is_sealed(&place), Some(false));
+        seal(&place, true).unwrap();
+        assert!(fs::write(place.join(CONTENT), "abd").is_err() && is_sealed(&place) == Some(true));
+        // Where it was made, every sandbox can be allowed to write. That does not go along.
+        let has_sandboxes = |place: &Path| {
+            let done =
+                std::process::Command::new("icacls").arg(place).args(["/findsid", "*S-1-15-2-1"]).output().unwrap();
+            String::from_utf8_lossy(&done.stdout).contains(place.to_str().unwrap())
+        };
+        let open = under.join("open");
+        fs::create_dir(&open).unwrap();
+        let allowed =
+            std::process::Command::new("icacls").arg(&open).args(["/grant", "*S-1-15-2-1:(OI)(CI)(M)"]).output();
+        assert!(allowed.unwrap().status.success());
+        fs::write(open.join("b"), "abcd").unwrap();
+        assert!(has_sandboxes(&open.join("b")));
+        let (other, _) = publish(&open.join("b"), 4, &objects).unwrap();
+        assert!(!has_sandboxes(&objects.join(other.map(|byte| format!("{byte:02x}")).concat()).join(CONTENT)));
+        // Several can have made the same at once.
+        std::thread::scope(|scope| {
+            for at in 0..8 {
+                let (made, objects) = (under.join(format!("same{at}")), &objects);
+                fs::write(&made, "same").unwrap();
+                scope.spawn(move || assert_eq!(publish(&made, 4, objects).unwrap().1, 4));
+            }
+        });
+        // The same again is the same file.
+        fs::write(&made, "abc").unwrap();
+        assert_eq!((of(3), made.exists()), (Ok((hash, 3)), false));
+        // A copy of a kept file is closed as well, like the one that it was made of.
+        fs::copy(place.join(CONTENT), &made).unwrap();
+        assert!(fs::metadata(&made).unwrap().permissions().readonly());
+        assert_eq!((of(3), made.exists()), (Ok((hash, 3)), false));
+        // One that was damaged is replaced by what it should be.
+        forget(&place).unwrap();
+        fs::create_dir(&place).unwrap();
+        fs::write(place.join(CONTENT), "abd").unwrap();
+        fs::write(&made, "abc").unwrap();
+        assert_eq!(of(3), Ok((hash, 3)));
+        assert_eq!(fs::read_to_string(place.join(CONTENT)).unwrap(), "abc");
+        fs::write(&made, "").unwrap();
+        assert_eq!(of(0).unwrap().1, 0);
+        // Somebody has put something else there. That is not ours, and the rest is gone.
+        fs::write(place.join("note"), "x").unwrap();
+        forget(&place).unwrap();
+        assert!(place.join("note").exists() && is_sealed(&place).is_none());
+        fs::remove_file(place.join("note")).unwrap();
+        forget(&place).unwrap();
+        assert!(!place.exists());
+        remove(&under);
+    }
+
+    #[test]
     fn nothing_hides_from_being_measured() {
         let under = directory("measure");
         let of = || measure([&*under].into_iter(), 1_000, 100);
@@ -310,10 +548,10 @@ mod tests {
         }
         let lock = Lock::new(&locks, "a").unwrap();
         assert!(Lock::new(&locks, "a").is_err());
-        sweep(&runs, &locks);
+        assert_eq!(sweep(&runs, &locks), [runs.join("a")]);
         assert!(runs.join("a").exists() && !runs.join("b").exists());
         drop(lock);
-        sweep(&runs, &locks);
+        assert!(sweep(&runs, &locks).is_empty());
         assert!(!runs.join("a").exists());
         remove(&under);
     }

@@ -8,6 +8,7 @@ use crate::attempt::AttemptFile;
 use crate::compute::{self, Compute, Kit, Step};
 use crate::connect::{Auth, Connection};
 use crate::engine::{self, Control, Conversation, Event, Job, Limits, Mode, Tools, Work};
+use crate::history;
 use crate::os;
 use crate::report::Report;
 use crate::screen::{self, Escaper, Place};
@@ -46,8 +47,13 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
     let job = Job { provider: &mut *connection.provider, checker: Some(&kit), control: &control, journal: None };
     if let Some(compute) = &once.compute {
         // That a program runs shows once it has ended. A download is something that takes its time, and it is not on this
-        // computer.
-        let tell = |step: Step| step.words().filter(|_| step != Step::Running).iter().for_each(|words| note(words));
+        // computer. A search can take an hour.
+        let is_short = |step: &Step| match step {
+            Step::Compiling(_) => true,
+            Step::Running(what) => *what != compute::CADICAL,
+            _ => false,
+        };
+        let tell = move |step: Step| step.words().filter(|_| !is_short(&step)).iter().for_each(|words| note(words));
         compute.on_begin(Some(Arc::new(tell)));
     }
     let mut conversation = Conversation::default();
@@ -198,7 +204,7 @@ impl Answer {
                 None => return self.print(text),
             },
             Event::Check { result, .. } => {
-                note(&format!("{}: {}", if result.accepted { "accepted" } else { "rejected" }, result.summary));
+                note(&history::checked(result.accepted, &result.summary));
             }
             // Nothing can add to the only question there is.
             Event::Amended(_) | Event::Left(_) | Event::Addressed { .. } | Event::Drafted(_) | Event::Settled(..) => {}

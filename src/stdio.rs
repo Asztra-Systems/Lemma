@@ -751,6 +751,7 @@ impl Session {
             code: Some("internal".into()),
             detail: None,
             evidence: None,
+            claims: None,
             unaddressed: 0,
             is_overrun: false,
             is_unresolved: false,

@@ -8,7 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/Asztra-Systems/Lemma"
 readme = "README.md"
 publish = false
-include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/src/**/*.py", "/tests/**/*.rs", "/tests/**/*.py", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/docs/report.md", "/THIRD-PARTY-NOTICES.txt"]
+include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/src/**/*.lean", "/src/**/*.py", "/src/**/*.cpp", "/src/**/*.h", "/src/**/*.txt", "/tests/**/*.rs", "/tests/**/*.py", "/tests/**/*.c", "/tests/**/*.cpp", "/tests/**/*.hpp", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/docs/report.md", "/THIRD-PARTY-NOTICES.txt"]
 
 [workspace]
 members = ["exec"]
@@ -16,17 +16,17 @@ members = ["exec"]
 [features]
 default = ["chatgpt"]
 # Sign in with a ChatGPT plan. Standalone builds only.
-chatgpt = ["dep:aws-lc-rs", "dep:base64", "dep:percent-encoding"]
+chatgpt = ["dep:base64", "dep:percent-encoding"]
 # A scripted provider for trying Lemma without an account. Never part of a release.
 demo = []
 
 [dependencies]
-aws-lc-rs = { version = "1", default-features = false, optional = true }
+aws-lc-rs = { version = "1", default-features = false }
 base64 = { version = "0.23", optional = true }
 # Switched off for the whole build: no dependency may write a header or an address to a log.
 log = { version = "0.4", features = ["max_level_off"] }
 percent-encoding = { version = "2", optional = true }
-rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "fallible_uint"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -70,7 +70,6 @@ name = "chatgpt"
 required-features = ["chatgpt"]
 
 [dev-dependencies]
-aws-lc-rs = { version = "1", default-features = false }
 vt100 = "0.18"
 
 [target.'cfg(windows)'.dev-dependencies]

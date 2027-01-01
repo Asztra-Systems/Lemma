@@ -71,7 +71,14 @@ impl Checker for Slow {
         self.2.fetch_add(1, SeqCst);
         let accepted = arguments.contains("good");
         let evidence = accepted.then(|| "ev-good".to_owned());
-        Checked { accepted, evidence, output: format!("{accepted}"), summary: "a check".into(), failed: false }
+        Checked {
+            accepted,
+            evidence,
+            output: format!("{accepted}"),
+            summary: "a check".into(),
+            failed: false,
+            is_known: false,
+        }
     }
 }
 

@@ -213,7 +213,10 @@ pub struct Turn {
     worth: Option<Reason>,
     /// A report that arrived before its answer.
     report: Option<Report>,
-    /// The previous attempt's answer and the number of checks run by then.
+    /// How many of the checks have only said what was known before.
+    #[serde(default)]
+    known: u32,
+    /// The previous attempt's answer and the number of checks with news by then.
     previous: Option<(u64, u32)>,
     #[serde(default)]
     idle: Idle,
@@ -228,6 +231,11 @@ impl Turn {
         if accepted && let Some(id) = evidence {
             self.accepted.push(id.to_owned());
         }
+    }
+
+    /// The check that was recorded last has said nothing new.
+    pub fn is_old_news(&mut self) {
+        self.known += 1;
     }
 
     pub fn idle(&self) -> Idle {
@@ -271,6 +279,32 @@ impl Turn {
     /// The evidence behind an answer that was supported.
     pub fn evidence(&self, reason: Reason) -> Option<String> {
         self.cited.clone().filter(|_| reason == Reason::Supported)
+    }
+
+    /// All evidence that a text cites, as far as it was accepted for this question.
+    pub fn cited_in<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a str> {
+        let mut seen = Vec::new();
+        self.accepted.iter().map(|id| &**id).filter(move |id| {
+            let is_new = !seen.contains(id) && cites(text, id);
+            seen.extend(is_new.then_some(*id));
+            is_new
+        })
+    }
+
+    /// What was accepted under this name does not count any more for the last answer, or for another one.
+    pub fn disown(&mut self, id: &str, answer: &str) {
+        self.accepted.retain(|one| one != id);
+        let cited = self.cited_in(answer).next().map(str::to_owned);
+        self.cited = cited;
+    }
+
+    /// What the last answer is worth, as far as checks say something about that.
+    pub fn deserved(&self) -> Reason {
+        match self.cited {
+            Some(_) => Reason::Supported,
+            None if self.rejected => Reason::Unverified,
+            None => Reason::Answered,
+        }
     }
 
     /// Whether the model itself has said this about its last answer, and not a check or anybody here.
@@ -411,13 +445,8 @@ impl Turn {
     /// Checks decide what an answer is worth. Whether it answers the whole question is something only the model can
     /// say. If it says that something is missing, that counts in any case.
     fn judge(&mut self, text: &str, report: Option<Report>, persist: bool) -> Want {
-        let cited = self.accepted.iter().find(|id| cites(text, id)).cloned();
-        let worth = match cited {
-            Some(_) => Reason::Supported,
-            None if self.rejected => Reason::Unverified,
-            None => Reason::Answered,
-        };
-        self.cited = cited;
+        self.cited = self.accepted.iter().find(|id| cites(text, id)).cloned();
+        let worth = self.deserved();
         self.claim = report;
         match report {
             Some(Report::Blocked) => Want::Finish(Reason::Blocked),
@@ -437,13 +466,13 @@ impl Turn {
         let hash = text
             .bytes()
             .fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
-        let attempt = Some((hash, self.checks));
+        let attempt = Some((hash, self.checks.saturating_sub(self.known)));
         std::mem::replace(&mut self.previous, attempt) == attempt
     }
 }
 
 /// Whether a text names this evidence, and not just something with a longer name.
-fn cites(text: &str, id: &str) -> bool {
+pub fn cites(text: &str, id: &str) -> bool {
     let goes_on = |character: char| character.is_alphanumeric() || matches!(character, '-' | '_');
     !id.is_empty()
         && text

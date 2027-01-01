@@ -160,13 +160,13 @@ impl Checker for Lever {
         let pull = serde_json::from_str::<Pull>(arguments).ok().filter(|pull| pull.revision == revision());
         let Some(pull) = pull else {
             let (summary, output) = ("nothing was changed".to_owned(), "Nothing was changed.".to_owned());
-            return Checked { accepted: false, evidence: None, summary, output, failed: true };
+            return Checked { accepted: false, evidence: None, summary, output, failed: true, is_known: false };
         };
         fs::write(beside("lever"), format!("{} {}", pull.revision + 1, pull.value)).unwrap();
         happened("pull");
         gate("pulled");
         let summary = format!("the lever is at {}", pull.value);
-        Checked { accepted: true, evidence: None, output: summary.clone(), summary, failed: false }
+        Checked { accepted: true, evidence: None, output: summary.clone(), summary, failed: false, is_known: false }
     }
 }
 

@@ -2,7 +2,8 @@
 //!
 //! There are two processes. Lemma decides on a [`Plan`], holds a job around everything ([`supervise`]) and believes only what
 //! it can see. The helper `lemma-exec` is the only one with Microsoft's MXC SDK, and it builds the sandbox (`contain`). Lemma
-//! can end the work and count what is left without asking the helper. Nothing in here can run a program without a sandbox,
+//! can end the work and count what is left without asking the helper. What a program can open at all is in [`mod@key`]. Nothing in
+//! here can run a program without a sandbox,
 //! except for [`consult`], which is only for a part of Lemma itself.
 #![cfg(windows)]
 
@@ -11,6 +12,7 @@ mod contain;
 #[cfg(feature = "mxc")]
 pub mod help;
 mod job;
+mod key;
 pub mod place;
 pub mod supervise;
 mod wire;
@@ -22,7 +24,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 /// Raised whenever a request or an answer changes its meaning. Both sides have to have the same.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 
 /// Everything that one execution may do. There is no field for a network, a window, a variable or a capability.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +89,8 @@ pub struct Outcome {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub processes: u32,
+    /// Some of them were still at work when the program ended by itself, and were ended then.
+    pub has_left_others: bool,
     pub peak_memory: u64,
     pub cpu_ms: u64,
     pub disk: u64,
@@ -116,6 +120,8 @@ pub enum Event {
 #[serde(rename_all = "snake_case")]
 pub enum Why {
     Unavailable,
+    /// A program could open what belongs to the user.
+    Exposed,
     Unsupported,
     Malformed,
     Failed,
@@ -125,6 +131,7 @@ impl Why {
     pub fn word(self) -> &'static str {
         match self {
             Self::Unavailable => "sandbox_unavailable",
+            Self::Exposed => "isolation_unavailable",
             Self::Unsupported => "policy_unsupported",
             Self::Malformed => "request_malformed",
             Self::Failed => "sandbox_failed",
@@ -176,9 +183,9 @@ impl Plan {
                 })
             })
             && self.writable.contains(&self.directory)
-            && self.arguments.len() <= 32
+            && self.arguments.len() <= 64
             && self.arguments.iter().all(|argument| !argument.contains('\0'))
-            && self.arguments.iter().map(String::len).sum::<usize>() <= 8_000
+            && self.arguments.iter().map(String::len).sum::<usize>() <= 16_000
             && (1..=3_600_000).contains(&limits.wall_ms)
             && (1..=3_600_000).contains(&limits.cpu_ms)
             && ((16 << 20)..=(8 << 30)).contains(&limits.memory)
@@ -244,7 +251,8 @@ mod tests {
                 plan.readable.push(r"C:\ασ".into());
                 plan.writable.push(r"C:\ΑΣ\a".into());
             }),
-            ("many words", |plan| plan.arguments.push("a".repeat(8_000))),
+            ("much to say", |plan| plan.arguments = vec!["a".repeat(8_000), "a".repeat(8_001)]),
+            ("many words", |plan| plan.arguments = vec!["a".into(); 65]),
             ("a directory elsewhere", |plan| plan.directory = r"C:\x\in".into()),
             ("a zero", |plan| plan.arguments.push("a\0b".into())),
             ("no time", |plan| plan.limits.wall_ms = 0),

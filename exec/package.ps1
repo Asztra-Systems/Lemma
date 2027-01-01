@@ -1,17 +1,23 @@
 # Builds the Lemma that can compute: lemma.exe, its helper and its Python, in a new folder.
 #
-#   exec\package.ps1 -Python <the archive named below> -Out <new folder> [-KeyOnly] [-Profile release|dev]
+#   exec\package.ps1 -Python <the archive named below> -Out <new folder> [-Sat <folder>] [-KeyOnly]
+#       [-Profile release|dev]
 #
 # The three belong together. lemma.exe contains the SHA-256 of the helper and of the list of all files of Python, and it starts
 # nothing else. So they are built in this order, and a part of another build does not work with it. Cargo would give both
 # programs the same features, and then lemma.exe would contain the SDK of the sandbox, so there are two calls of it.
+#
+# -Sat is a folder that sat.ps1 has made. It belongs to them in the same way. Without it lemma.exe has no solver for
+# formulas.
 param(
     [Parameter(Mandatory)] [string] $Python,
     [Parameter(Mandatory)] [string] $Out,
+    [string] $Sat,
     [switch] $KeyOnly,
     [ValidateSet('release', 'dev')] [string] $Profile = 'release'
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'list.ps1')
 
 # https://github.com/astral-sh/python-build-standalone/releases/download/20261215/ and this name.
 $name = 'cpython-3.14.11+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz'
@@ -30,7 +36,6 @@ $ctypes = @{
     From = 'ole32.dll'; To = 'api-ms-win-core-com-l1-1-0.dll'
 }
 
-function Get-Sum([string] $path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() }
 # Has a program take the functions that it wants from one library from another one. Only this name in it changes: the new one goes
 # to the unused end of its read-only data.
 function Set-Library([string] $path, [string] $from, [string] $to) {
@@ -64,15 +69,23 @@ function Invoke-Cargo([string[]] $words) {
     & cargo @words
     if ($LASTEXITCODE -ne 0) { throw 'Cargo has failed.' }
 }
+function Assert-Sat([string] $folder) {
+    $list = Get-List $folder
+    if ($list -cne [IO.File]::ReadAllText("$PSScriptRoot\sat\sat.txt")) { throw "This is not what sat.ps1 makes:`n$list" }
+}
 
 if ((Get-Sum $Python) -ne $known) { throw "This is not $name." }
+if ($Sat) {
+    $Sat = (Resolve-Path -LiteralPath $Sat).Path.TrimEnd('\')
+    Assert-Sat $Sat
+}
 if (Test-Path -LiteralPath $Out) { throw 'The folder has to be a new one.' }
 $out = (New-Item -ItemType Directory $Out).FullName
 $archive = (Resolve-Path -LiteralPath $Python).Path
 $source = Split-Path $PSScriptRoot
 $triple = 'x86_64-pc-windows-msvc'
-$names = 'LEMMA_EXEC_SHA256', 'LEMMA_RUNTIME_SHA256', 'CARGO_ENCODED_RUSTFLAGS', 'CFLAGS_x86_64_pc_windows_msvc',
-    'CC_SHELL_ESCAPED_FLAGS'
+$names = 'LEMMA_EXEC_SHA256', 'LEMMA_RUNTIME_SHA256', 'LEMMA_SAT_SHA256', 'CARGO_ENCODED_RUSTFLAGS',
+    'CFLAGS_x86_64_pc_windows_msvc', 'CC_SHELL_ESCAPED_FLAGS'
 $before = $names | ForEach-Object { [Environment]::GetEnvironmentVariable($_) }
 Push-Location $source   # Cargo reads .cargo\config.toml from here, and the helper does not build without that
 try {
@@ -121,15 +134,21 @@ try {
     'gdi32', 'shell32', 'ole32' | ForEach-Object { Copy-Item -LiteralPath $built (Join-Path $windowless "$_.dll") }
     # Their names tell nobody anything, so Lemma looks them up without a question.
     Copy-Item -LiteralPath 'exec\known-packages.txt' $runtime
+    # What Mathlib consists of, for whoever wants some of it. This is a list and nothing of it.
+    Copy-Item -LiteralPath 'exec\known-mathlib.txt' $runtime
     # The archive has only a part of the terms of what is inside Python.
     Copy-Item -LiteralPath 'exec\PYTHON-NOTICES.txt' (Join-Path $runtime 'THIRD-PARTY-NOTICES.txt')
-    # In the same order wherever this runs.
-    $files = [string[]] (Get-ChildItem -Recurse -Force -File $runtime | ForEach-Object { $_.FullName })
-    [Array]::Sort($files, [StringComparer]::Ordinal)
-    $lines = $files | ForEach-Object {
-        '{0} {1} {2}' -f (Get-Sum $_), (Get-Item -Force -LiteralPath $_).Length, $_.Substring($runtime.Length + 1).Replace('\', '/')
+    [IO.File]::WriteAllText((Join-Path $runtime 'runtime.txt'), (Get-List $runtime))
+
+    $env:LEMMA_SAT_SHA256 = $null
+    if ($Sat) {
+        $solver = Join-Path $out 'sat'
+        Copy-Item -Recurse -LiteralPath $Sat $solver
+        # What counts is what has arrived.
+        Assert-Sat $solver
+        Copy-Item -LiteralPath 'exec\sat\sat.txt' $solver
+        $env:LEMMA_SAT_SHA256 = Get-Sum (Join-Path $solver 'sat.txt')
     }
-    [IO.File]::WriteAllText((Join-Path $runtime 'runtime.txt'), ($lines -join "`n") + "`n")
 
     Invoke-Cargo (@('build') + $where + @('-p', 'lemma-exec', '--features', 'mxc', '--bin', 'lemma-exec'))
     $beside = (New-Item -ItemType Directory (Join-Path $out 'exec')).FullName
@@ -143,8 +162,10 @@ try {
     Invoke-Cargo $words
     foreach ($program in 'lemma.exe', 'lemma-exec.exe') {
         $inside = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $from $program)))
-        foreach ($sum in $env:LEMMA_EXEC_SHA256, $env:LEMMA_RUNTIME_SHA256) {
-            if ($program -eq 'lemma.exe' -and -not $inside.Contains($sum)) { throw 'lemma.exe does not know its other parts.' }
+        foreach ($sum in $env:LEMMA_EXEC_SHA256, $env:LEMMA_RUNTIME_SHA256, $env:LEMMA_SAT_SHA256) {
+            if ($program -eq 'lemma.exe' -and $sum -and -not $inside.Contains($sum)) {
+                throw 'lemma.exe does not know its other parts.'
+            }
         }
         # Narrow and wide, with either slash.
         $plain = $inside.Replace([string] [char] 0, '').Replace('/', '\')
@@ -155,9 +176,10 @@ try {
         }
     }
     Copy-Item -LiteralPath (Join-Path $from 'lemma.exe') $out
-    'LICENSE', 'THIRD-PARTY-NOTICES.txt' | ForEach-Object { Copy-Item -LiteralPath $_ $out }
+    'LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.txt' | ForEach-Object { Copy-Item -LiteralPath $_ $out }
     Copy-Item -LiteralPath 'exec\THIRD-PARTY-NOTICES.txt' $beside
-    [ordered]@{ helper = $env:LEMMA_EXEC_SHA256; runtime = $env:LEMMA_RUNTIME_SHA256 } | ConvertTo-Json -Compress
+    [ordered]@{ helper = $env:LEMMA_EXEC_SHA256; runtime = $env:LEMMA_RUNTIME_SHA256; sat = $env:LEMMA_SAT_SHA256 } |
+        ConvertTo-Json -Compress
 } finally {
     for ($i = 0; $i -lt $names.Count; $i++) { [Environment]::SetEnvironmentVariable($names[$i], $before[$i]) }
     Pop-Location

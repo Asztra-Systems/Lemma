@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 /// Fails a hung test. Tests depend on time only where the pace of a person or a terminal is what they are about.
-pub const PATIENCE: Duration = Duration::from_secs(30);
+/// Unpacking a compiler takes half a minute on a computer that has a lot to do.
+pub const PATIENCE: Duration = Duration::from_secs(120);
 
 /// An empty directory below `target`, removed again on drop.
 pub struct Scratch(PathBuf);

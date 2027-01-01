@@ -65,7 +65,7 @@ fn with(packages: &[&str], code: &str) -> Next {
 const KNOWN: &str = "absent alike base early late nowhere numpy other scikit-tool scipy secret sktool tool";
 
 /// Has the children of this world get their packages from here.
-fn from(world: World, index: &Index, free: u64) -> World {
+pub fn from(world: World, index: &Index, free: u64) -> World {
     let path = world.scratch.path().join("compute.json");
     let mut parts: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     (parts["index"], parts["free"]) = (index.url().into(), free.into());
@@ -738,13 +738,18 @@ fn whoever_pauses_or_adds_something_does_not_wait_for_a_download() {
     index.add("tool", "1.0", &[], &[("tool.py", "def name(): return 'whole'\n")]);
     for (command, said, then) in [
         ("/pause", "looked for again once this goes on", "Paused"),
-        ("/now and for x = 7?", "Added to this question", "The user has added something"),
+        ("/now and for x = 7?", "Added to this question", "Without it, then."),
         // Ctrl+Enter, once it is in the queue.
-        ("and for x = 7?", "Added to this question", "The user has added something"),
+        ("and for x = 7?", "Added to this question", "Without it, then."),
     ] {
         let gate = Gate::new();
         index.fail("tool-1.0-py3-none-any.whl", Some(Fault::Hold(gate.clone())));
-        let world = asks_once(&index, &["tool"], SAY);
+        let next = |question: &str, results: &[Value]| match (question, results) {
+            ("use it", []) => with(&["tool"], SAY),
+            ("use it", [one, ..]) => say_so(one.to_string()),
+            _ => say_so("Without it, then."),
+        };
+        let world = from(with_pack(scripted(next)), &index, 0);
         let mut window = at(&world);
         window.send("use it");
         gate.reached(1);
@@ -767,6 +772,9 @@ fn whoever_pauses_or_adds_something_does_not_wait_for_a_download() {
             window.shows("whole");
             let seen = &results(&world)[0];
             assert!(seen["status"] == "completed" && seen["files"].is_null(), "{seen}");
+        } else {
+            let told = super::compute::bodies(&world).pop().unwrap().to_string();
+            assert!(told.contains("The user has added something to the question since you asked for this"), "{told}");
         }
         window.leave();
     }

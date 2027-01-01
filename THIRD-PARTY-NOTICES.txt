@@ -3,6 +3,11 @@ Third-party notices
 The Lemma executable for Windows contains the software listed here. Lemma itself is licensed under the
 Apache License 2.0, see LICENSE.
 
+lemma.exe is also linked with the static C runtime of Visual C++, see the end of exec\THIRD-PARTY-NOTICES.txt. A package
+that can run programs has more beside lemma.exe, and each of these folders has notices of its own: exec has the program that
+isolates others, python has Python, and sat, which not every package has, a solver and a checker. They belong to exactly this
+lemma.exe. Pass all of it on as a whole, and start nothing in there yourself.
+
 Used under the Apache License 2.0. Its text is in LICENSE.
 
   base64                       https://github.com/marshallpierce/rust-base64

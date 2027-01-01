@@ -1,9 +1,16 @@
 //! What a program wants besides Python, and what can become of that before it begins.
 
 use std::fmt;
+use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use serde::Deserialize;
+
+#[cfg(windows)]
+use super::sandbox::{Desk, Stop};
+#[cfg(windows)]
+use crate::cancel::OnTrip;
 use crate::cancel::{Cancel, lock};
 
 /// So many packages one program can name. They bring others with them.
@@ -57,6 +64,15 @@ impl Requirement {
         all.sort();
         all.dedup();
         (texts.len() <= MOST).then_some(all)
+    }
+
+    /// The same for libraries, some of which have a plus in their names. Whoever leaves that out writes a `p` for it.
+    pub fn read_libraries(texts: &[String]) -> Option<Vec<Self>> {
+        let plain = |text: &String| {
+            let end = text.find(['=', '<', '>', '!', '~']).unwrap_or(text.len());
+            text[..end].replace('+', "p") + &text[end..]
+        };
+        Self::read_all(&texts.iter().map(plain).collect::<Vec<_>>())
     }
 
     /// Any version will do.
@@ -123,17 +139,104 @@ pub fn is_version(text: &str) -> bool {
         && words.all(|word| WORDS.contains(&&*word.to_ascii_lowercase()))
 }
 
-/// Ends the way to a program, from anywhere.
+/// So much may one program leave at most, in all.
+#[cfg(any(windows, test))]
+pub const LARGEST: u64 = 8 << 30;
+
+/// A file that a program will leave for later, and how large it may get.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Output {
+    pub name: String,
+    pub megabytes: u64,
+}
+
+impl Output {
+    pub fn bytes(&self) -> u64 {
+        self.megabytes.saturating_mul(1 << 20)
+    }
+}
+
+/// Whether a program may use and leave these: few, with harmless names, each once, and not too much in all.
+#[cfg(any(windows, test))]
+pub fn is_sound(inputs: &[String], outputs: &[Output]) -> bool {
+    const MOST: usize = 16;
+    let mut names: Vec<_> = outputs.iter().map(|output| output.name.to_ascii_lowercase()).collect();
+    names.sort_unstable();
+    inputs.len() <= MOST
+        && inputs.iter().all(|id| is_id(id))
+        && names.len() <= MOST
+        && names.windows(2).all(|two| two[0] != two[1])
+        && outputs.iter().all(|output| is_name(&output.name) && (1..=LARGEST >> 20).contains(&output.megabytes))
+        && outputs.iter().map(Output::bytes).sum::<u64>() <= LARGEST
+}
+
+/// Whether this can be the ID of a kept file. Whoever has to decide about it sees it, so it is nothing else.
+#[cfg(any(windows, test))]
+pub fn is_id(text: &str) -> bool {
+    text.strip_prefix("art-")
+        .is_some_and(|rest| rest.len() == 12 && rest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Whether a model may call a file like this. It ends up in a path here, and later on other computers.
+#[cfg(any(windows, test))]
+pub fn is_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let is_device = matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL")
+        || stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|end: char| end.is_ascii_digit());
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && !name.ends_with('.')
+        && !is_device
+}
+
+/// Ends a piece of work from anywhere: the way to a program, the program, and whatever comes after it.
 #[derive(Clone, Default)]
 pub struct Halt {
     pub cancel: Cancel,
     latest: Arc<Mutex<Option<Instant>>>,
+    /// What runs for it. Whoever has ended by now does not mind.
+    #[cfg(windows)]
+    running: Arc<Mutex<Vec<Stop>>>,
 }
 
 impl Halt {
+    /// Over as soon as this is.
+    pub fn with(cancel: &Cancel) -> Self {
+        Self { cancel: cancel.clone(), ..Self::default() }
+    }
+
+    /// One that ends with this one, and that can be ended before without this one, as long as the second part of this is there.
+    #[cfg(windows)]
+    pub fn child(&self) -> (Self, OnTrip) {
+        let child = Self { cancel: Cancel::default(), ..self.clone() };
+        let cancel = child.cancel.clone();
+        (child, self.cancel.on_trip(move || cancel.trip()))
+    }
+
     pub fn stop_at(&self, at: Instant) {
-        let mut latest = lock(&self.latest);
-        *latest = Some(latest.map_or(at, |earlier| earlier.min(at)));
+        {
+            let mut latest = lock(&self.latest);
+            *latest = Some(latest.map_or(at, |earlier| earlier.min(at)));
+        }
+        #[cfg(windows)]
+        lock(&self.running).iter().for_each(|stop| stop.stop_at(at));
+    }
+
+    /// Where the next thing is watched from that runs in a sandbox. It ends with this, also if somebody says so later.
+    #[cfg(windows)]
+    pub fn desk(&self) -> (Desk, OnTrip) {
+        let desk = Desk::new();
+        let stop = desk.stop();
+        // Whoever comes with an earlier end finds it here, or has said so by now.
+        lock(&self.running).push(stop.clone());
+        if let Some(at) = self.sooner(None) {
+            stop.stop_at(at);
+        }
+        (desk, self.cancel.on_trip(move || stop.stop()))
     }
 
     pub fn is_over(&self) -> bool {
@@ -144,43 +247,91 @@ impl Halt {
         if self.is_over() { Err(Trouble::new("stopped")) } else { Ok(()) }
     }
 
+    /// The same to read, for as long as this is not over.
+    pub fn over<R: Read>(&self, from: R) -> impl Read {
+        Over(from, self.clone())
+    }
+
+    /// The same to write.
+    #[cfg(windows)]
+    pub fn under<W: Write>(&self, to: W) -> impl Write {
+        Over(to, self.clone())
+    }
+
     /// When it ends in any case, if that comes before this.
     pub fn sooner(&self, other: Option<Instant>) -> Option<Instant> {
         [*lock(&self.latest), other].into_iter().flatten().min()
     }
 }
 
+struct Over<R>(R, Halt);
+
+impl<R: Read> Read for Over<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // Nobody takes this for something to try again, as `Interrupted` would be.
+        if self.1.is_over() { Err(io::ErrorKind::TimedOut.into()) } else { self.0.read(buffer) }
+    }
+}
+
+impl<W: Write> Write for Over<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.1.is_over() { Err(io::ErrorKind::TimedOut.into()) } else { self.0.write(bytes) }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// What goes on before a program has ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// pip chooses versions.
-    Choosing,
+    /// Versions are chosen that go together. Where they come from.
+    Choosing(&'static str),
     Getting {
+        /// With its version.
         name: String,
-        version: String,
+        from: &'static str,
         done: u64,
         all: Option<u64>,
     },
     Unpacking,
-    Running,
+    /// So many files of some public source code are compiled, of so many.
+    Building {
+        name: String,
+        done: usize,
+        all: usize,
+    },
+    /// A program in this language is compiled.
+    Compiling(&'static str),
+    /// A program in this language.
+    Running(&'static str),
+    /// One of Lemma's own checkers looks at files.
+    Checking,
 }
 
 impl Step {
     /// What to say about it where nobody can see how it goes on.
     pub fn words(&self) -> Option<String> {
         match self {
-            Self::Choosing => Some("Looking for packages at pypi.org. Ctrl+C stops.".into()),
-            Self::Getting { name, version, done: 0, all } => {
+            Self::Choosing(from) => Some(format!("Looking for packages at {from}. Ctrl+C stops.")),
+            Self::Getting { name, from, done: 0, all } => {
                 let size = all.map(|bytes| format!(", {}", super::size(bytes))).unwrap_or_default();
-                Some(format!("Downloading {name} {version} from pypi.org{size}."))
+                Some(format!("Downloading {name} from {from}{size}."))
             }
-            Self::Getting { .. } | Self::Unpacking => None,
-            Self::Running => Some("Running Python. Ctrl+C stops.".into()),
+            Self::Building { name, done: 0, all } => {
+                let files = if *all == 1 { "one file".into() } else { format!("{all} files") };
+                Some(format!("Compiling the source code of {name}, {files}. Ctrl+C stops."))
+            }
+            Self::Getting { .. } | Self::Unpacking | Self::Building { .. } => None,
+            Self::Compiling(language) => Some(format!("Compiling {language}. Ctrl+C stops.")),
+            Self::Running(language) => Some(format!("Running {language}. Ctrl+C stops.")),
+            Self::Checking => Some("Checking. Ctrl+C stops.".into()),
         }
     }
 }
 
-/// Why packages are not here.
+/// Why something could not begin.
 #[derive(Debug)]
 pub struct Trouble {
     pub code: &'static str,
@@ -202,16 +353,40 @@ impl Trouble {
     pub fn quoting(self, said: impl Into<String>) -> Self {
         Self { said: said.into(), ..self }
     }
-
-    /// The same can work if somebody tries again at once.
-    pub fn is_passing(&self) -> bool {
-        matches!(self.code, "packages_offline" | "packages_damaged")
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_harmless_on_every_computer() {
+        for name in ["proof.lrat", "a", "K_3-3.json", "com.txt", "x.tar.gz"] {
+            assert!(is_name(name), "{name}");
+        }
+        for name in
+            ["", ".x", "-x", "a/b", r"a\b", "a:b", "nul", "NUL.txt", "com1", "a.", "a b", "ä", "..", &"a".repeat(65)]
+        {
+            assert!(!is_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_a_program_wants_to_keep_has_limits() {
+        let output = |name: &str, megabytes: u64| Output { name: name.into(), megabytes };
+        assert!(is_sound(&[], &[output("a.json", 1), output("b", 8191)]));
+        for outputs in [
+            vec![output("a", 1), output("A", 1)],
+            vec![output("a/b", 1)],
+            vec![output("a", 0)],
+            vec![output("a", u64::MAX)],
+            vec![output("a", 8192), output("b", 1)],
+            (0..17).map(|at| output(&format!("f{at}"), 1)).collect(),
+        ] {
+            assert!(!is_sound(&[], &outputs), "{outputs:?}");
+        }
+        assert!(!is_sound(&vec![String::new(); 17], &[]));
+    }
 
     #[test]
     fn only_a_name_and_versions_are_a_requirement() {

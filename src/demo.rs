@@ -137,6 +137,7 @@ impl Checker for SquareZero {
                     output: json!({"accepted": true, "square": [0, 0], "evidence": evidence}).to_string(),
                     evidence: Some(evidence),
                     failed: false,
+                    is_known: false,
                 }
             }
             Some((c, d)) => {
@@ -148,7 +149,7 @@ impl Checker for SquareZero {
 
 fn rejected(summary: String, square: Value) -> Checked {
     let output = json!({"accepted": false, "square": square, "reason": summary}).to_string();
-    Checked { accepted: false, evidence: None, summary, output, failed: false }
+    Checked { accepted: false, evidence: None, summary, output, failed: false, is_known: false }
 }
 
 fn element(a: i64, b: i64) -> String {

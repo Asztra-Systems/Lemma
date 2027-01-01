@@ -1,6 +1,13 @@
 # What ends up in a package is the same on every computer.
 exec/*.txt text eol=lf
+exec/sat/* text eol=lf
 src/compute/*.py text eol=lf
+src/compute/cpp/* text eol=lf
+src/compute/libraries/*.txt text eol=lf
+src/compute/evidence/*.py text eol=lf
+src/compute/lean/*.lean text eol=lf
+src/compute/lean/*.py text eol=lf
+src/compute/evidence/*.sql text eol=lf
 src/store/*.sql text eol=lf
 exec/*.py text eol=lf
 /LICENSE text eol=lf

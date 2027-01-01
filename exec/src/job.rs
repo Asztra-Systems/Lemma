@@ -14,15 +14,14 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenIsAppContainer,
-};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 
 use crate::Limits;
+use crate::key::{Guise, token_of};
 
 pub struct Job {
     handle: OwnedHandle,
@@ -49,13 +48,15 @@ pub struct Account {
 
 /// PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON
 const PREFER_SYSTEM32: u64 = 1 << 60;
+/// PROCESS_CREATION_MITIGATION_POLICY2_FSCTL_SYSTEM_CALL_DISABLE_ALWAYS_ON
+const NO_FILE_SYSTEM_CONTROL: u64 = 1 << 56;
 
 /// Whether there is no process of that number any more.
 fn is_nobody(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
 }
 
-fn check(result: i32) -> io::Result<()> {
+pub(crate) fn check(result: i32) -> io::Result<()> {
     if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
@@ -104,28 +105,20 @@ impl Job {
         check(unsafe { AssignProcessToJobObject(self.raw(), process.as_raw_handle()) })
     }
 
-    /// The process that somebody else has named, if it is in this job, in a sandbox of Windows and the right program.
-    pub fn confirm(&self, pid: u32, program: &str) -> io::Result<Process> {
+    /// The process that somebody else has named, if it is in this job, in a sandbox of Windows with nothing but its keys and
+    /// the right program.
+    pub fn confirm(&self, pid: u32, program: &str, guise: &Guise) -> io::Result<Process> {
         let process = Process::watch(pid)?;
         let handle = process.0.as_raw_handle();
         let mut is_inside = 0;
         check(unsafe { IsProcessInJob(handle, self.raw(), &mut is_inside) })?;
-        let mut token = null_mut();
-        check(unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut token) })?;
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        let (mut is_contained, mut size) = (0_u32, 0);
-        let into = (&raw mut is_contained).cast();
-        check(unsafe { GetTokenInformation(token.as_raw_handle(), TokenIsAppContainer, into, 4, &mut size) })?;
-        let mut name = [0_u16; 2_000];
-        let mut length = name.len() as u32;
-        let is_it = match check(unsafe {
-            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut length)
-        }) {
-            Ok(()) => String::from_utf16_lossy(&name[..length as usize]).eq_ignore_ascii_case(program),
+        let is_contained = guise.is_on(token_of(handle, TOKEN_QUERY)?.as_raw_handle())?;
+        let is_it = match process.name() {
+            Ok(name) => name.eq_ignore_ascii_case(program),
             // Who has ended already has no name any more. What it was in can still be asked.
             Err(_) => process.has_ended_within(Duration::from_secs(1)),
         };
-        if is_inside != 0 && is_contained != 0 && is_it {
+        if is_inside != 0 && is_contained && is_it {
             // It can lock everybody out from now on, and whoever holds it then is the only one who sees it go.
             let same = Process(process.0.try_clone()?);
             if let Ok(mut left) = self.left.lock() {
@@ -159,6 +152,33 @@ impl Job {
         }
     }
 
+    /// The same, until the list is complete. It is, but for a moment in which somebody ends.
+    pub fn remember_all(&self) {
+        for _ in 0..50 {
+            self.remember();
+            if self.left.lock().is_ok_and(|left| !left.is_unknown) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whether anybody but the helper still works in there, as far as it was remembered. The console that Windows gives to a
+    /// program outlives it by a moment and does nothing.
+    pub fn has_others(&self, helper: u32) -> bool {
+        let console = format!("{}\\System32\\conhost.exe", system());
+        // One that is just ending has no name any more, and is not over either.
+        let works = |process: &Process| match process.name() {
+            _ if process.has_ended_within(Duration::ZERO) => false,
+            Ok(name) => !name.eq_ignore_ascii_case(&console),
+            Err(_) => !process.has_ended_within(Duration::from_secs(1)),
+        };
+        let Ok(left) = self.left.lock() else { return true };
+        left.is_unknown
+            || left.processes.iter().any(|(pid, process)| *pid != helper && works(process))
+            || left.closed.iter().any(|pid| !Process::watch(*pid).is_err_and(|error| is_nobody(&error)))
+    }
+
     pub fn end(&self) -> io::Result<()> {
         // First nobody new, so that the list is complete.
         let mut set: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
@@ -171,13 +191,7 @@ impl Job {
             unsafe { SetInformationJobObject(self.raw(), JobObjectExtendedLimitInformation, from, size) };
         }
         // Afterwards the job lists nobody, so this is the time to get a complete list.
-        for _ in 0..50 {
-            self.remember();
-            if self.left.lock().is_ok_and(|left| !left.is_unknown) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        self.remember_all();
         check(unsafe { TerminateJobObject(self.raw(), 0xE000_0001) })
     }
 
@@ -236,8 +250,15 @@ impl Job {
         true
     }
 
-    /// Starts a program inside the job. It is never outside, and it gets these two streams and no other handle.
-    pub fn start(&self, program: &Path, line: &str, variables: &[(&str, String)]) -> io::Result<Child> {
+    /// Starts a program inside the job. It is never outside, and it gets these two streams and no other handle. Without a guise
+    /// it is the user.
+    pub fn start(
+        &self,
+        program: &Path,
+        line: &str,
+        variables: &[(&str, String)],
+        guise: Option<&Guise>,
+    ) -> io::Result<Child> {
         let wide = |text: &std::ffi::OsStr| text.encode_wide().chain([0]).collect::<Vec<u16>>();
         let (their_in, our_in) = pipe(true)?;
         let (our_out, their_out) = pipe(false)?;
@@ -254,15 +275,18 @@ impl Job {
         check(unsafe { InitializeProcThreadAttributeList(list, 3, 0, &mut size) })?;
         let jobs = [self.raw()];
         let streams = [their_in.as_raw_handle(), their_out.as_raw_handle()];
-        // It has all rights of the user before there is a sandbox. A library beside it must not come before that of Windows.
-        // What it starts inherits this: the runtime gets the libraries of Windows as well, where Windows has them.
-        let libraries = PREFER_SYSTEM32;
+        // It can do more than a program before there is a sandbox. A library beside it must not come before that of Windows.
+        // What it starts inherits this: the runtime gets the libraries of Windows as well, where Windows has them. Nor can a
+        // program give a file of its own a mark with which nobody can open or delete it any more.
+        let policies = [PREFER_SYSTEM32, NO_FILE_SYSTEM_CONTROL];
         let attribute = |kind: u32, values: *const c_void, size: usize| {
             check(unsafe { UpdateProcThreadAttribute(list, 0, kind as usize, values, size, null_mut(), null()) })
         };
         let set = attribute(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs.as_ptr().cast(), size_of_val(&jobs))
             .and_then(|()| attribute(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, streams.as_ptr().cast(), size_of_val(&streams)))
-            .and_then(|()| attribute(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, (&raw const libraries).cast(), 8));
+            .and_then(|()| {
+                attribute(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, policies.as_ptr().cast(), size_of_val(&policies))
+            });
 
         let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -274,39 +298,37 @@ impl Job {
         let mut made: PROCESS_INFORMATION = unsafe { zeroed() };
         let (name, mut line) = (wide(program.as_os_str()), wide(line.as_ref()));
         let home = program.parent().map(|home| wide(home.as_os_str()));
+        let (name, line) = (name.as_ptr(), line.as_mut_ptr());
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | CREATE_SUSPENDED;
+        let (block, home) = (block.as_ptr().cast(), home.as_ref().map_or(null(), |home| home.as_ptr()));
+        let (about, into) = (&raw const startup.StartupInfo, &raw mut made);
         let started = set.and_then(|()| {
-            check(unsafe {
-                CreateProcessW(
-                    name.as_ptr(),
-                    line.as_mut_ptr(),
-                    null(),
-                    null(),
-                    1,
-                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
-                    block.as_ptr().cast(),
-                    home.as_ref().map_or(null(), |home| home.as_ptr()),
-                    &startup.StartupInfo,
-                    &mut made,
-                )
+            check(match guise {
+                None => unsafe { CreateProcessW(name, line, null(), null(), 1, flags, block, home, about, into) },
+                Some(guise) => unsafe {
+                    let token = guise.token.as_raw_handle();
+                    CreateProcessAsUserW(token, name, line, null(), null(), 1, flags, block, home, about, into)
+                },
             })
         });
         unsafe { DeleteProcThreadAttributeList(list) };
         started?;
-        drop(unsafe { OwnedHandle::from_raw_handle(made.hThread) });
-        Ok(Child {
-            process: Process(unsafe { OwnedHandle::from_raw_handle(made.hProcess) }),
-            #[cfg(test)]
-            pid: made.dwProcessId,
-            input: our_in.into(),
-            output: our_out.into(),
-        })
+        let process = Process(unsafe { OwnedHandle::from_raw_handle(made.hProcess) });
+        let thread = unsafe { OwnedHandle::from_raw_handle(made.hThread) };
+        // It has not done anything yet. If it cannot go on, the job ends it.
+        if let Some(guise) = guise {
+            check(unsafe { SetThreadToken(&thread.as_raw_handle(), guise.first.as_raw_handle()) })?;
+        }
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Child { process, pid: made.dwProcessId, input: our_in.into(), output: our_out.into() })
     }
 }
 
 pub struct Child {
     process: Process,
-    #[cfg(test)]
-    pid: u32,
+    pub pid: u32,
     pub input: File,
     pub output: File,
 }
@@ -323,7 +345,7 @@ pub fn consult(
     let limits = Limits { wall_ms: 0, cpu_ms: 600_000, memory: 1 << 30, processes: 1, output: SAID, disk: 0, files: 0 };
     let job = Job::new(&limits, 0, 0)?;
     let words: Vec<String> = std::iter::once(program.to_string_lossy().into_owned()).chain(words.to_vec()).collect();
-    let Child { process, input, mut output, .. } = job.start(program, &line(&words), variables)?;
+    let Child { process, input, mut output, .. } = job.start(program, &line(&words), variables, None)?;
     drop(input);
     let (code, said) = std::thread::scope(|scope| {
         let said = scope.spawn(move || {
@@ -360,6 +382,15 @@ impl Process {
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(process) }))
     }
 
+    /// Where its program is.
+    fn name(&self) -> io::Result<String> {
+        let mut name = [0_u16; 2_000];
+        let mut length = name.len() as u32;
+        let into = name.as_mut_ptr();
+        check(unsafe { QueryFullProcessImageNameW(self.0.as_raw_handle(), PROCESS_NAME_WIN32, into, &mut length) })?;
+        Ok(String::from_utf16_lossy(&name[..length as usize]))
+    }
+
     /// Only once it has ended.
     pub fn code(&self) -> io::Result<i32> {
         let mut code = 0;
@@ -374,11 +405,7 @@ impl Process {
 
 /// Whether this process has the rights of an administrator. If nobody can tell, it has.
 pub fn is_elevated() -> bool {
-    let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return true;
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let Ok(token) = token_of(unsafe { GetCurrentProcess() }, TOKEN_QUERY) else { return true };
     let (mut elevation, mut size) = (TOKEN_ELEVATION { TokenIsElevated: 1 }, 0);
     let into = (&raw mut elevation).cast();
     let length = size_of::<TOKEN_ELEVATION>() as u32;
@@ -467,6 +494,7 @@ mod tests {
                         Path::new(&ping),
                         &line(&[ping.clone(), "-n".into(), "30".into(), "127.0.0.1".into()]),
                         &variables,
+                        None,
                     )
                     .unwrap()
                 })
@@ -478,13 +506,32 @@ mod tests {
     }
 
     #[test]
+    fn only_somebody_who_could_still_do_something_is_another_one() {
+        let job = Job::new(&limits(), 0, 0).unwrap();
+        let start = |name: &str, more: &[&str]| {
+            let program = format!(r"{}\System32\{name}.exe", system());
+            let words: Vec<_> = [&*program].iter().chain(more).map(|word| (*word).to_owned()).collect();
+            job.start(Path::new(&program), &line(&words), &[("SYSTEMROOT", system())], None).unwrap()
+        };
+        let helper = start("ping", &["-n", "30", "127.0.0.1"]);
+        job.remember_all();
+        assert!(!job.has_others(helper.pid));
+        let other = start("ping", &["-n", "30", "127.0.0.1"]);
+        job.remember_all();
+        assert!(job.has_others(helper.pid));
+        job.end().unwrap();
+        assert!(job.is_empty_within(Duration::from_secs(5)) && other.process.has_ended_within(Duration::ZERO));
+        assert!(!job.has_others(helper.pid));
+    }
+
+    #[test]
     fn somebody_who_is_ended_from_within_is_still_waited_for() {
         for _ in 0..20 {
             // As the SDK does it, with a job of its own inside ours.
             let (outer, inner) = (Job::new(&limits(), 0, 0).unwrap(), Job::new(&limits(), 0, 0).unwrap());
             let ping = format!(r"{}\System32\ping.exe", system());
             let words = [ping.clone(), "-n".into(), "30".into(), "127.0.0.1".into()];
-            let child = outer.start(Path::new(&ping), &line(&words), &[("SYSTEMROOT", system())]).unwrap();
+            let child = outer.start(Path::new(&ping), &line(&words), &[("SYSTEMROOT", system())], None).unwrap();
             inner.take(child.pid).unwrap();
             outer.remember();
             inner.end().unwrap();

@@ -204,6 +204,35 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// Writes out what a terminal shows as nothing at all, so that a program is what it looks like.
+pub fn visible(text: &str) -> String {
+    let is_unseen = |character: char| {
+        matches!(character, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            | '\u{2028}' | '\u{2029}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    let mut shown = String::new();
+    for character in text.chars() {
+        match is_unseen(character) {
+            true => shown.extend(character.escape_unicode()),
+            false => shown.push(character),
+        }
+    }
+    shown
+}
+
+/// All of it in one line, for what others have written and Lemma says in a line of its own. With line breaks of theirs it could look
+/// like several.
+pub fn flat(text: &str) -> String {
+    visible(&escape(&text.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+
+/// What an accepted check says about an answer that cites it. An answer can say much more than that.
+pub fn nothing_else(claims: &str) -> String {
+    format!("Only this was checked, and not whether the answer follows from it: {}", flat(claims))
+}
+
 /// Whether this can stand in a line with others exactly as it is.
 pub fn is_label(text: &str) -> bool {
     (1..=40).contains(&text.trim().width()) && !text.contains(['\n', '\t']) && escape(text) == text
@@ -212,6 +241,9 @@ pub fn is_label(text: &str) -> bool {
 /// What to tell a person about how a run ended. A plain answer needs no comment.
 pub fn ending(outcome: &Outcome, vendor: Option<Vendor>, place: Place) -> Option<String> {
     let mut ended = ended(outcome.reason, outcome.code.as_deref(), outcome.detail.as_deref(), vendor, place);
+    if let (Some(ended), Some(claims)) = (&mut ended, &outcome.claims) {
+        *ended += &format!(" {}", nothing_else(claims));
+    }
     if let Some(overrun) = overrun(outcome) {
         // The limit itself does not have to be reached then.
         let earlier = ended.filter(|_| outcome.reason != Reason::Limit(Bound::Cost)).map(|ended| ended + " ");
@@ -256,10 +288,8 @@ pub fn ended(
     let code = || code.unwrap_or("unknown");
     Some(match reason {
         Reason::Answered => return None,
-        Reason::Supported => "Supported: the answer cites an accepted check.".into(),
-        Reason::Unverified if code() == "candidate" => {
-            "Not verified: a candidate that nothing here has checked.".into()
-        }
+        Reason::Supported => "The answer cites an accepted check.".into(),
+        Reason::Unverified if code() == "candidate" => "Not verified: the model itself calls this a candidate.".into(),
         Reason::Unverified => "Not verified: the check rejected this attempt.".into(),
         Reason::Partial => "Partly settled: the model says that the rest is still open.".into(),
         Reason::Blocked if code() == "reported" => {
@@ -771,6 +801,23 @@ fn meaning(code: &str) -> Option<Meaning> {
         ),
         "conversation_busy" => ("Another Lemma window has this conversation open.", None),
         "unknown_conversation" => ("There is no such conversation. `lemma history` lists them.", None),
+        "evidence_busy" => ("Another Lemma is busy with the kept files. Try it again later.", None),
+        "evidence_unreadable" => (
+            "Nobody can say what programs have left, because this Windows does not let Lemma read the folder `artifacts`.",
+            None,
+        ),
+        "evidence_newer" => {
+            ("A newer Lemma has changed the records of the kept files. This one cannot read them.", None)
+        }
+        "evidence_missing" => (
+            "There are kept files, but evidence.db with their records is gone from the folder `artifacts` of Lemma.",
+            None,
+        ),
+        "evidence_deep" => ("The way to the folder of Lemma is too long for kept files.", None),
+        "evidence_full" => ("There is no more room for the records of the kept files.", None),
+        "evidence_damaged" | "evidence_unavailable" => {
+            ("The records of the kept files cannot be read or written.", None)
+        }
         "payer_changed" => {
             ("This conversation belongs to an account or key that is not connected, so it stays closed.", None)
         }
@@ -1086,6 +1133,7 @@ mod tests {
             code,
             detail: None,
             evidence: None,
+            claims: None,
             unaddressed: 0,
             is_overrun: false,
             is_unresolved: false,
@@ -1387,5 +1435,12 @@ mod tests {
             escaper.push(piece, &mut out);
         }
         assert_eq!(out, "a\nb\\rc");
+    }
+
+    #[test]
+    fn nothing_in_a_program_is_invisible() {
+        assert_eq!(visible("x = 'ℚ ∂'\n\ty\n"), "x = 'ℚ ∂'\n\ty\n");
+        let hidden = "a\u{200b}b\u{feff}c\u{3164}d\u{e0041}e\u{202e}f";
+        assert_eq!(visible(hidden), r"a\u{200b}b\u{feff}c\u{3164}d\u{e0041}e\u{202e}f");
     }
 }

@@ -33,12 +33,13 @@ zero.
 | `answer` | `whole` if the last reply was complete and an answer. `part` if it broke off, only said what comes next, or came from a model that declined. `none` without any words. A whole answer can still settle only a part of the question, or be wrong |
 | `waits` | Whether `/resume` can still go on with the question. `null` for `lemma run` |
 | `is_delivered` | Standard output has taken all of it, or there was nothing to take. `null` for a conversation |
-| `is_supported` | The answer cites evidence that a check has accepted |
+| `is_supported` | The answer cites evidence that a check has accepted. That is about what the check has looked at, and not about the rest of the answer |
 | `ms` | Milliseconds until the `first_text` came from the provider, and in `total`. With `--persist` or `--native-persist` standard output gets nothing before the end |
+| `web` | Only if the model could search the web or has done so: what was `asked` for, `live` or `cached`, and what it has `looked` at, as numbers and without a word of it: `searches`, their `queries`, `pages`, `finds` within a page, what of these `failed`, and `others` |
 | `requests`, `attempts` | How many there were, with those that were turned away or never left. After `/resume` this counts the whole question, and so do `idle` and `dollars` |
 | `earlier_requests` | How many of them are from before this line. Everything else counts only the others |
 | `calls` | What the model has called: `notes`, `reports` on where it stands, `recalls` of earlier items, `checks`, `others`. Without the calls of replies that were not complete |
-| `checks` | How many checks have `accepted` something. The others count as `rejected`, also if they could not run |
+| `checks` | How many checks have `accepted` something. The others count as `rejected`, also if they could not run or had no result |
 | `idle` | Replies that got no further: how many had nothing but `notes` or a report that nobody can read, how many came `in_a_row` in the end and at `most_in_a_row`, and how often the next request went without tools because of that, as `withheld` |
 | `condensed` | How often the conversation became too long and went on with a record of itself |
 | `tokens` | Sums over all requests, see below |
@@ -70,6 +71,7 @@ and `effort` that the provider names for a complete response, and:
 | `http_status` | `null` if nothing has come |
 | `request_id` | `known` if `trace` has that name, `withheld` if it does not look like one, `null` if there was none |
 | `tools` | `auto` if the model could call the tools that the request has offered, `none` if this request forbade it, `null` if there were none |
+| `web` | What the request has `allowed` of the web, and what the model has `looked` at then. `null` if it was off |
 | `usage` | What the provider has said about `tokens`: `complete`, `partial` if some numbers are missing, `malformed` if something about it makes no sense, `missing` if there is nothing. `null` if the request was turned away or never left |
 | `bytes` | The size of the request |
 | `new_window` | Whether the conversation had become too long, so that this request began with a record of it |

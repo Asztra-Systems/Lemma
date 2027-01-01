@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::anthropic::is_workspace;
 use crate::attempt::AttemptFile;
 use crate::chat;
-use crate::compute::{self, Compute, Requirement};
+use crate::compute::{Compute, Requirement};
 #[cfg(feature = "demo")]
 use crate::connect::Pick;
 use crate::connect::{self, Auth, Connection, Services, Wish};
@@ -20,14 +20,15 @@ use crate::key;
 use crate::once::{self, Once, note};
 use crate::price;
 use crate::provider::{EFFORTS, Vendor};
+use crate::records;
 use crate::report::{Log, Plan, Report};
 use crate::screen::{self, Place};
 use crate::settings::{self, Preset, duration};
 use crate::shelf;
 use crate::stdio::{self, Host};
 use crate::store::{self, Store};
+use crate::tools;
 use crate::web::Web;
-use crate::workspace::Permission;
 
 #[cfg(feature = "chatgpt")]
 const PAYERS: &str = "  --auth chatgpt|api-key      Choose who pays, among what is already set up\n";
@@ -77,6 +78,8 @@ enum Command {
         act: key::Act,
     },
     Packages(shelf::Act),
+    Tools(tools::Act),
+    Records(records::Act),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -102,6 +105,8 @@ struct Options {
     web: Web,
     /// The model may run programs. Only for whoever says so, for the same reason and because nobody is there to ask.
     compute: bool,
+    /// It may use Lean for that as well.
+    lean: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -155,6 +160,8 @@ pub fn run(arguments: impl Iterator<Item = OsString>, services: fn() -> io::Resu
         Command::Serve { demo, profile, vendor } => serve(demo, profile, vendor, services),
         Command::Key { profile, vendor, act } => with(services, |services| key::run(&services, &profile, vendor, act)),
         Command::Packages(act) => with(services, |services| shelf::run(&services, &act)),
+        Command::Tools(act) => with(services, |services| tools::run(&services, &act)),
+        Command::Records(act) => with(services, |services| records::run(&services, &act)),
     }
 }
 
@@ -181,6 +188,7 @@ Usage:
   lemma history ID            Print a saved conversation
   lemma resume ID             Open a saved conversation. This sends nothing
   lemma delete ID [--anyway]  Delete a saved conversation, even with open work
+                              or with files that its programs have left
   lemma run [OPTIONS] PROMPT  Answer one prompt and exit, without saving it
   lemma run [OPTIONS] -       Read the whole prompt from standard input
   lemma serve --stdio         Serve a host program over standard streams
@@ -189,6 +197,26 @@ Usage:
   lemma packages add NAME...  Get some now, for programs without a network
   lemma packages remove NAME...|--all
                               Remove these and what was chosen with them
+  lemma tools                 Show what else programs use, such as a compiler
+                              or the public C++ libraries that are here
+  lemma tools add NAME...     Get it now, for programs without a network
+  lemma tools add mathlib MODULE...
+                              Get only these modules of Mathlib and what they
+                              need. Lean and Mathlib come in no other way
+  lemma tools remove NAME|--all
+  lemma artifacts [ID|--all]  Show what programs left and what was checked,
+                              or where one of these comes from
+  lemma artifacts add FILE    Keep a copy, so that programs can read it
+  lemma artifacts remove ID [--anyway]
+                              Remove a file or a record, even if a check
+                              needs it
+  lemma verify ID             Check the same again, or whether a file is still
+                              what was kept. This asks no model
+  lemma verify CHECKER ID ID  Have a checker of Lemma look at two files. There
+                              are coloring, assignment, refutation and
+                              coloring_encoding
+  lemma export ID [FOLDER]    Write one of these, or all of a conversation, to
+                              a new folder, with everything that it comes from
 
 Options for a conversation:
   --report FILE               Write what each question has used to a new file,
@@ -206,10 +234,15 @@ Options for run:
   --effort LEVEL              Let it think low, medium, high, xhigh or max
   --web live|cached|off       Let the model search the public web, or only what
                               its provider keeps of it. Off unless you say so
-  --compute                   Let the model run Python programs, isolated from
-                              the network and your files. Lemma gets public
-                              packages for them from pypi.org. Off unless you
-                              say so
+  --compute                   Let the model run Python and C++ programs, and
+                              have a solver look at formulas, all of it
+                              isolated from the network and your files. Lemma
+                              gets what they need: packages from pypi.org, and
+                              for C++ a compiler from github.com or
+                              repo.msys2.org and libraries from there. Off
+                              unless you say so
+  --lean                      With --compute, let the model have proofs checked
+                              with Lean, if `lemma tools add lean` has got it
   --time 15m                  End the run after this long (s, m, h, up to 24h)
   --max-requests N            End the run after N model requests
   --max-cost 0.50             Send nothing that could cost more dollars in all.
@@ -272,6 +305,10 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
             return 2;
         }
     };
+    if let Some(compute) = compute.as_ref().filter(|_| options.lean) {
+        compute.use_lean(true);
+        compute.missing_lean().iter().flat_map(|notice| notice.lines()).for_each(note);
+    }
     if options.demo {
         note("demo, replies are scripted and no model is connected");
     }
@@ -317,7 +354,10 @@ fn answer(options: &Options, prompt: Prompt, services: fn() -> io::Result<Servic
 }
 
 /// What the model needs to run programs. Nobody gets less than they have asked for without knowing.
+#[cfg(windows)]
 fn computing(connection: &Connection, services: Option<&Services>) -> Result<Compute, &'static str> {
+    use crate::compute;
+    use crate::workspace::Permission;
     let Some((services, install)) = services.and_then(|services| Some((services, services.compute.clone()?))) else {
         return Err("This Lemma cannot run programs, so nothing was sent.");
     };
@@ -329,6 +369,11 @@ fn computing(connection: &Connection, services: Option<&Services>) -> Result<Com
         Some(code) => Err(compute::unavailable(code)),
         None => Ok(compute),
     }
+}
+
+#[cfg(not(windows))]
+fn computing(_: &Connection, _: Option<&Services>) -> Result<Compute, &'static str> {
+    Err("This Lemma cannot run programs, so nothing was sent.")
 }
 
 /// Shares the services and sees to it that a closing window does not cut off a renewal.
@@ -524,6 +569,14 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
             arguments.next();
             parse_packages(arguments)
         }
+        Some("tools") => {
+            arguments.next();
+            parse_tools(arguments.collect())
+        }
+        Some("artifacts" | "verify" | "export") => {
+            let command = arguments.next().unwrap_or_default();
+            parse_records(&command, arguments.collect())
+        }
         Some("history" | "resume" | "delete") => {
             let command = arguments.next().unwrap_or_default();
             let (mut demo, mut all, mut insist, mut id, mut report) = (false, false, false, None, None);
@@ -579,6 +632,60 @@ fn parse_packages(mut arguments: impl Iterator<Item = String>) -> Result<Command
         (Some("remove"), None) if words == ["--all"] => shelf::Act::Remove(None),
         (Some("remove"), Some(names)) if names.iter().all(Requirement::is_any) => shelf::Act::Remove(Some(names)),
         _ => return Err(WHAT.into()),
+    }))
+}
+
+fn parse_tools(words: Vec<String>) -> Result<Command, String> {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    // A library can have a version here, as in `eigen3>=3.4`.
+    let is_plain = |name: &str, more: &str| {
+        !name.starts_with(['-', '.']) && name.chars().all(|part| part.is_ascii_alphanumeric() || more.contains(part))
+    };
+    let is_name = |name: &str| is_plain(name, "._+-/");
+    Ok(Command::Tools(match *words {
+        ["-h" | "--help", ..] | [_, "-h" | "--help"] => return Ok(Command::Help),
+        [] => tools::Act::Show,
+        ["add", ref names @ ..] if !names.is_empty() && names.iter().all(|name| is_plain(name, "._+-<>=~!,*/@")) => {
+            tools::Act::Add(names.iter().map(|name| (*name).to_owned()).collect())
+        }
+        ["remove", "--all"] => tools::Act::Remove(None),
+        ["remove", name] if is_name(name) => tools::Act::Remove(Some(name.into())),
+        _ => return Err("`lemma tools` takes add or remove and a name. Alone it shows them.".into()),
+    }))
+}
+
+fn parse_records(command: &str, words: Vec<String>) -> Result<Command, String> {
+    if words.iter().any(|word| matches!(&**word, "-h" | "--help")) {
+        return Ok(Command::Help);
+    }
+    // It can only be a name that Lemma has given. A path can be anything.
+    let is_name = |word: &str| connect::is_profile(word) && !word.starts_with('-');
+    let is_checker = |word: &str| is_name(&word.replace('_', "-"));
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    Ok(Command::Records(match (command, &*words) {
+        ("artifacts", []) => records::Act::Show { id: None, all: false },
+        ("artifacts", ["--all"]) => records::Act::Show { id: None, all: true },
+        ("artifacts", ["add", file]) if !file.starts_with('-') => records::Act::Add(file.into()),
+        ("artifacts", ["remove", id]) if is_name(id) => records::Act::Remove { id: (*id).into(), insist: false },
+        ("artifacts", ["remove", id, "--anyway"] | ["remove", "--anyway", id]) if is_name(id) => {
+            records::Act::Remove { id: (*id).into(), insist: true }
+        }
+        ("artifacts", [id]) if is_name(id) && !["add", "remove"].contains(id) => {
+            records::Act::Show { id: Some((*id).into()), all: false }
+        }
+        ("verify", [id]) if is_name(id) => records::Act::Verify((*id).into()),
+        ("verify", [checker, one, other]) if is_checker(checker) && is_name(one) && is_name(other) => {
+            records::Act::Check { checker: (*checker).into(), ids: [(*one).into(), (*other).into()] }
+        }
+        ("export", [id]) if is_name(id) => records::Act::Export { id: (*id).into(), to: None },
+        ("export", [id, to]) if is_name(id) && !to.starts_with('-') => {
+            records::Act::Export { id: (*id).into(), to: Some(to.into()) }
+        }
+        ("artifacts", _) => return Err("`lemma artifacts` takes an ID, --all, add FILE or remove ID.".into()),
+        ("verify", _) => {
+            return Err("`lemma verify` takes the ID of a check or a file, or a checker and two files.".into());
+        }
+        _ => return Err("`lemma export` takes an ID and the name of a new folder.".into()),
     }))
 }
 
@@ -712,6 +819,7 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
             "--" => literal = true,
             "--usage" => options.usage = true,
             "--compute" => options.compute = true,
+            "--lean" => options.lean = true,
             "--demo" => options.demo = has_demo()?,
             "--persist" | "--native-persist" => {
                 let mode = if name == "--persist" { Mode::Persist } else { Mode::Native };
@@ -723,6 +831,9 @@ fn parse_run(mut arguments: impl Iterator<Item = String>) -> Result<Command, Str
             "-h" | "--help" => return Ok(Command::Help),
             _ => return Err(unexpected(&argument)),
         }
+    }
+    if options.lean && !options.compute {
+        return Err("--lean works together with --compute, because Lean runs what is in a proof.".into());
     }
     // This meant the key for OpenAI before there was any other, so scripts that say it keep their payer.
     if options.wish.auth == Some("api_key") {
@@ -818,6 +929,24 @@ mod tests {
         };
         assert_eq!(parsed("run --persist --time 15m --max-requests 3 hello").as_ref(), Ok(&expected));
         assert_eq!(parsed("run hello --time=15m --max-requests=3 --persist").as_ref(), Ok(&expected));
+    }
+
+    #[test]
+    fn lean_and_modules_of_mathlib_come_by_their_names() {
+        let add =
+            |names: &[&str]| Ok(Command::Tools(tools::Act::Add(names.iter().map(|name| (*name).to_owned()).collect())));
+        assert_eq!(parsed("tools add lean gmp>=6.3 some/one@v1"), add(&["lean", "gmp>=6.3", "some/one@v1"]));
+        assert_eq!(
+            parsed("tools add mathlib Mathlib.Tactic.Ring Mathlib.Data.Real.Basic"),
+            add(&["mathlib", "Mathlib.Tactic.Ring", "Mathlib.Data.Real.Basic"])
+        );
+        for line in
+            ["tools add", "tools add mathlib --all", "tools remove mathlib Mathlib.Tactic.Ring", "tools get lean"]
+        {
+            assert!(parsed(line).is_err(), "{line}");
+        }
+        assert!(matches!(parsed("run --lean --compute hello"), Ok(Command::Run { options, .. }) if options.lean));
+        assert!(parsed("run --lean hello").unwrap_err().contains("works together with --compute"));
     }
 
     #[test]
