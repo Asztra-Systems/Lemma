@@ -3,7 +3,9 @@
 //! Each kind of work reads what the model has said into its own form (a [`Wish`]) and carries it out in its own file. Whether it
 //! may happen is decided here and nowhere else, once when somebody asks and once more right before it begins.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -14,11 +16,12 @@ use serde_json::json;
 use super::cpp;
 use super::depot::Depot;
 use super::ended::{End, LOST, Printed};
-use super::evidence::{Archive, Verdict, Whence, Which};
+use super::evidence::{Archive, FLOOR, Verdict, Whence, Which};
 use super::lab::{Adapter, Kept, Lab, adapter};
 use super::lean;
 use super::libraries::Libraries;
 use super::packages::Shelf;
+use super::project;
 use super::python;
 pub use super::sandbox::Install;
 use super::sandbox::{self, Place};
@@ -26,11 +29,12 @@ use super::solver;
 use super::sources::Sources;
 use super::wanted::is_id;
 use super::{
-    About, Accepted, CHECK_LEAN, CPP, Halt, KeptFile, Output, PYTHON, SOLVE, Shown, Step, UNASKED, VERIFY, Waiting,
-    is_own, size, unavailable, undecided,
+    About, Accepted, CHECK_LEAN, CPP, Ceiling, Halt, KeptFile, Output, PYTHON, RUN_FILE, SOLVE, Shown, Step, UNASKED,
+    VERIFY, Waiting, is_own, size, unavailable, undecided,
 };
 use crate::cancel::lock;
 use crate::engine::{Ask, Call, Checked, Control, Done, Permit, Reply, Tool, Tools};
+use crate::files::Desk;
 use crate::turn::cites;
 use crate::workspace::Permission;
 
@@ -57,6 +61,9 @@ const NO_SOLVER: &str = "Not run. This Lemma has no solver for formulas.";
 const NOT_GIVEN: &str = "Not run. One of these files is none of yours, and nobody has given it to you. Use what your own programs \
     have kept, or say in your answer what is missing.";
 
+const NO_FOLDER: &str = "Not run. There is no folder here whose files could run.";
+const NO_COPY: &str = "Lemma cannot keep files right now.";
+
 /// What a model asks for, once it is read.
 enum Wish {
     Python(python::Wanted),
@@ -69,11 +76,30 @@ enum Wish {
 }
 
 impl Wish {
-    /// Otherwise it says what is wrong with it.
-    fn read(call: &Call) -> Result<Self, &'static str> {
+    /// The same if the program can be a file of somebody's folder. Otherwise it says more about what is wrong.
+    fn read_in(call: &Call, ceiling: Ceiling, desk: Option<&Desk>) -> Result<Self, Cow<'static, str>> {
+        if call.name != RUN_FILE.name {
+            return Self::read(call, ceiling).map_err(Cow::Borrowed);
+        }
+        match project::read(call, ceiling, desk.ok_or(NO_FOLDER)?)? {
+            project::Wanted::Python(wanted) => Ok(Self::Python(wanted)),
+            project::Wanted::Cpp(wanted) => Ok(Self::Cpp(wanted)),
+        }
+    }
+
+    fn project(&self) -> Option<&project::Project> {
+        match self {
+            Self::Python(wanted) => wanted.project.as_ref(),
+            Self::Cpp(wanted) => wanted.project.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Otherwise it says what is wrong with it. A program gets no more than the ceiling.
+    fn read(call: &Call, ceiling: Ceiling) -> Result<Self, &'static str> {
         match &*call.name {
-            name if name == PYTHON.name => python::Wanted::read(&call.arguments).map(Self::Python),
-            name if name == CPP.name => cpp::Wanted::read(&call.arguments).map(Self::Cpp),
+            name if name == PYTHON.name => python::Wanted::read(&call.arguments, ceiling).map(Self::Python),
+            name if name == CPP.name => cpp::Wanted::read(&call.arguments, ceiling).map(Self::Cpp),
             name if name == SOLVE.name => solver::Wanted::read(&call.arguments).map(Self::Solve),
             name if name == CHECK_LEAN.name => lean::Wanted::read(&call.arguments).map(Self::Lean),
             _ => {
@@ -136,9 +162,10 @@ struct Check {
 }
 
 impl About {
-    fn of(ask: &Ask<'_>) -> Self {
+    fn of(ask: &Ask<'_>, wish: &Wish) -> Self {
         let run = ask.origin.as_ref().map(|origin| origin.run.clone()).unwrap_or_default();
-        Self { run, call: ask.call.clone(), question: ask.question, revision: ask.revision }
+        let files = wish.project().map(project::Project::key).unwrap_or_default();
+        Self { run, call: ask.call.clone(), question: ask.question, revision: ask.revision, files }
     }
 }
 
@@ -159,6 +186,7 @@ struct Running {
 /// What counts for everybody who works in this window.
 pub(super) struct Common {
     permission: Permission,
+    ceiling: Ceiling,
     /// Somebody wants the model to have Lean.
     pub(super) lean: bool,
     /// Why nothing can run here. Nobody tries that again before Lemma starts anew.
@@ -252,6 +280,8 @@ pub(super) struct Work<'a> {
     pub is_check: bool,
     /// Somebody has seen exactly this and has said yes to it.
     pub is_agreed: bool,
+    /// The folder whose files this is about.
+    pub desk: Option<&'a Desk>,
 }
 
 impl Work<'_> {
@@ -289,6 +319,7 @@ impl Compute {
     pub fn new(install: Arc<Install>, home: &Path, permission: Permission) -> Self {
         let common = Common {
             permission,
+            ceiling: Ceiling::default(),
             lean: false,
             trouble: None,
             unasked: 0,
@@ -377,6 +408,26 @@ impl Compute {
                 state.is_withdrawn = true;
             }
         }
+    }
+
+    /// The most that one program can have.
+    pub fn ceiling(&self) -> Ceiling {
+        lock(&self.common).ceiling
+    }
+
+    /// Counts for every program that begins from here on. One that is running keeps what it has. Somebody who has agreed to a
+    /// program has seen what it could have then, so they are asked again.
+    pub fn set_ceiling(&self, ceiling: Ceiling) {
+        let mut common = lock(&self.common);
+        if common.ceiling != ceiling {
+            common.ceiling = ceiling;
+            (common.waiting, common.decisions) = (Vec::new(), Vec::new());
+        }
+    }
+
+    /// Whether this computer has more memory than that, in GiB. Nobody has to promise a program what is not there.
+    pub fn has_memory(&self, gb: u64) -> bool {
+        lemma_exec::memory().is_none_or(|all| all > gb << 30)
     }
 
     /// Whatever somebody has decided or was asked before does not count any more.
@@ -628,11 +679,10 @@ impl Compute {
         files.iter().all(|id| granted.iter().any(|one| one == id) || is_own(id))
     }
 
-    fn permits(&self, ask: &Ask<'_>) -> Permit {
-        let (permission, lean, trouble, unasked, decision) = {
+    fn permits(&self, ask: &Ask<'_>, desk: Option<&Desk>) -> Permit {
+        let (permission, lean, trouble, unasked) = {
             let common = lock(&self.common);
-            let decision = common.decisions.iter().find(|(about, _)| *about == About::of(ask)).map(|(_, yes)| *yes);
-            (common.permission, common.lean, common.trouble, common.unasked, decision)
+            (common.permission, common.lean, common.trouble, common.unasked)
         };
         if permission == Permission::ReadOnly {
             return Permit::Refuse(READ_ONLY);
@@ -640,9 +690,11 @@ impl Compute {
         if let Some(code) = trouble.or_else(|| self.install.missing()) {
             return Permit::Refuse(unavailable(code));
         }
-        let wish = match Wish::read(ask.call) {
+        let wish = match Wish::read_in(ask.call, self.ceiling(), desk) {
             Ok(wish) => wish,
-            Err(why) => return Permit::Refuse(why),
+            Err(Cow::Borrowed(why)) => return Permit::Refuse(why),
+            // Nothing will run, and only whoever carries it out can say all of this.
+            Err(Cow::Owned(_)) => return Permit::Allow,
         };
         if !self.may_use(ask, &wish.files()) {
             return Permit::Refuse(NOT_GIVEN);
@@ -658,6 +710,8 @@ impl Compute {
         if is_free && !is_much && self.unfamiliar(&wish).is_empty() {
             return Permit::Allow;
         }
+        let about = About::of(ask, &wish);
+        let decision = lock(&self.common).decisions.iter().find(|(one, _)| *one == about).map(|(_, yes)| *yes);
         match decision {
             Some(true) => Permit::Allow,
             Some(false) => Permit::Refuse(REJECTED),
@@ -709,62 +763,36 @@ impl Compute {
             }
         }
     }
-}
 
-/// Whether nothing else can run either, for this reason.
-pub fn lasts(why: &str) -> bool {
-    matches!(
-        why,
-        "elevated"
-            | "helper_missing"
-            | "helper_modified"
-            | "helper_incompatible"
-            | "runtime_missing"
-            | "runtime_modified"
-            | "sandbox_unavailable"
-            | "isolation_unavailable"
-            | "policy_unsupported"
-            | "cleanup"
-    )
-}
-
-impl Tools for Compute {
-    fn tools(&self) -> Vec<Tool> {
-        let is_offered = self.permission() != Permission::ReadOnly && self.trouble().is_none();
-        let solver = Some(SOLVE).filter(|_| self.has_solver());
-        let lean = Some(CHECK_LEAN).filter(|_| self.wants_lean() && self.has_lean());
-        let all = [Some(PYTHON), Some(CPP), Some(VERIFY), solver, lean];
-        if is_offered { all.into_iter().flatten().collect() } else { Vec::new() }
-    }
-
-    fn permit(&self, ask: &Ask<'_>) -> Permit {
-        self.permits(ask)
-    }
-
-    fn knows(&self, name: &str) -> bool {
-        is_own(name)
-    }
-
-    /// A program or a solver takes the user's time and leaves files behind, and nobody knows whether it does the same twice. A
-    /// checker does, and what it has said is there if it is asked again.
-    fn has_effects(&self, name: &str) -> bool {
-        name != VERIFY.name
-    }
-
-    fn carry_out(&self, ask: &Ask<'_>, control: &Control) -> Done {
-        let Ok(wish) = Wish::read(ask.call) else { return Done::Never };
-        let mut work = Work { ask, control, halt: Halt::default(), is_check: wish.is_check(), is_agreed: false };
+    pub(super) fn carry(&self, ask: &Ask<'_>, control: &Control, desk: Option<&Desk>) -> Done {
+        let mut wish = match Wish::read_in(ask.call, self.ceiling(), desk) {
+            Ok(wish) => wish,
+            Err(Cow::Owned(about)) => {
+                let event =
+                    json!({"event": "tool", "tool": RUN_FILE.name, "outcome": "unavailable", "why": "file_unfit"})
+                        .to_string();
+                let output = json!({"status": "unavailable", "about": about}).to_string();
+                return Done::Served(Reply { event, output, failed: true, is_work: false, is_known: false });
+            }
+            Err(Cow::Borrowed(_)) => return Done::Never,
+        };
+        let mut work = Work { ask, control, halt: Halt::default(), is_check: wish.is_check(), is_agreed: false, desk };
         let Some(_turn) = self.turn.take(|| work.is_wanted()) else { return Done::Never };
         {
             // Whoever changes what is allowed comes before this, or finds something to stop.
             let mut state = lock(&self.state);
+            // That can have taken long. If somebody changes the ceiling after this, whatever they have agreed to is gone.
+            match Wish::read_in(ask.call, self.ceiling(), desk) {
+                Ok(now) => wish = now,
+                Err(_) => return Done::Never,
+            }
             // The same for whoever has changed something about the question.
-            if !work.is_wanted() || self.permits(ask) != Permit::Allow {
+            if !work.is_wanted() || self.permits(ask, desk) != Permit::Allow {
                 return Done::Never;
             }
             if !wish.is_check() {
                 let mut common = lock(&self.common);
-                let about = About::of(ask);
+                let about = About::of(ask, &wish);
                 let decision = common.decisions.iter().position(|(one, _)| one.run == about.run);
                 work.is_agreed = decision.map(|at| common.decisions.remove(at)) == Some((about, true));
                 if work.is_agreed {
@@ -797,10 +825,158 @@ impl Tools for Compute {
         done.unwrap_or(Done::Never)
     }
 
+    /// Whether anything can run here right now.
+    pub fn runs(&self) -> bool {
+        self.permission() != Permission::ReadOnly && self.trouble().is_none()
+    }
+
+    /// Keeps a copy of a file of the user. Returns its ID, its hash and its size.
+    pub fn keep_file(&self, path: &Path, name: &str, control: &Control) -> Result<(String, String, u64), String> {
+        let halt = Halt::with(control.cancel());
+        let kept = self.lab.with(|archive| archive.add(path, name, FLOOR, &halt));
+        kept.map(|one| (one.id, one.hash, one.bytes)).map_err(|code| match code {
+            "file_unfit" => "It is no ordinary file, or too large.".into(),
+            "file_changed" | "file_unreadable" => "The file could not be read, or somebody is writing to it.".into(),
+            "stopped" => "It was stopped.".into(),
+            _ => NO_COPY.into(),
+        })
+    }
+
+    pub fn open_kept(&self, id: &str, control: &Control) -> Result<File, String> {
+        if !is_id(id) {
+            return Err("`artifact` is the ID of a kept file, such as art-0123456789ab.".into());
+        }
+        let halt = Halt::with(control.cancel());
+        self.lab.open(id, &halt).map(|(file, _)| file).map_err(|trouble| match trouble.more.is_empty() {
+            true => NO_COPY.into(),
+            false => trouble.more,
+        })
+    }
+
+    pub fn permit_file(&self, ask: &Ask<'_>, desk: &Desk) -> Permit {
+        self.permits(ask, Some(desk))
+    }
+
+    pub fn carry_file(&self, ask: &Ask<'_>, control: &Control, desk: &Desk) -> Done {
+        self.carry(ask, control, Some(desk))
+    }
+
+    pub fn settle_file(&self, ask: &Ask<'_>, _: &Control, _: &Desk) -> Done {
+        let kept = ask.origin.as_ref().map(|origin| self.lab.lose(&origin.run, ask.operation)).unwrap_or_default();
+        let about = match kept.is_empty() {
+            true => LOST.to_owned(),
+            false => {
+                format!("{LOST} What is in `kept` is there. find_files shows whether it has come into the folder.")
+            }
+        };
+        let path = serde_json::from_str::<serde_json::Value>(&ask.call.arguments).ok();
+        let path = path.and_then(|all| Some(all["path"].as_str()?.to_owned())).unwrap_or_default();
+        let tool = if path.ends_with(".py") { PYTHON.name } else { CPP.name };
+        let printed = Printed { kept, file: Some(path), ..Printed::default() };
+        Done::Served(self.served(tool, "", End::new("lost", about, Duration::ZERO), printed))
+    }
+
+    pub fn ask_file(&self, ask: &Ask<'_>, desk: &Desk) -> Option<String> {
+        self.ask_about(ask, Some(desk))
+    }
+
+    /// Lets what a program has left come into the folder, as it was kept.
+    pub(super) fn bring_home(
+        &self,
+        work: &Work<'_>,
+        project: Option<&project::Project>,
+        printed: &mut Printed,
+        ran: &sandbox::Ran,
+    ) {
+        let (Some(project), Some(desk)) = (project, work.desk) else { return };
+        if ran.status != sandbox::Status::Refused {
+            desk.shown(&project.sources);
+        }
+        for one in std::mem::take(&mut printed.kept) {
+            let file = self.lab.open(&one.id, &work.halt).map(|(file, _)| file);
+            let file = file.map_err(|_| std::io::ErrorKind::Other.into());
+            printed.placed.push(desk.place(
+                work.ask,
+                project.path_of(&one.name),
+                (&one.id, &one.hash, one.bytes),
+                file,
+                &|hash| self.lab.has_made(hash),
+            ));
+        }
+        for (name, _) in &mut printed.missing {
+            project.path_of(name).clone_into(name);
+        }
+    }
+
+    fn ask_about(&self, ask: &Ask<'_>, desk: Option<&Desk>) -> Option<String> {
+        let wish = Wish::read_in(ask.call, self.ceiling(), desk).ok()?;
+        let about = About::of(ask, &wish);
+        let waiting = match wish {
+            Wish::Python(wanted) => self.show_python(about, wanted),
+            Wish::Cpp(wanted) => self.show_cpp(about, &wanted),
+            Wish::Solve(wanted) => self.show_solver(about, &wanted),
+            Wish::Lean(wanted) => self.show_lean(about, &wanted),
+            Wish::Check(..) => return None,
+        };
+        let all = &mut lock(&self.common).waiting;
+        all.retain(|one| one.about.run != waiting.about.run);
+        all.push(Waiting { who: self.who, ..waiting });
+        None
+    }
+}
+
+/// Whether nothing else can run either, for this reason.
+pub fn lasts(why: &str) -> bool {
+    matches!(
+        why,
+        "elevated"
+            | "helper_missing"
+            | "helper_modified"
+            | "helper_incompatible"
+            | "runtime_missing"
+            | "runtime_modified"
+            | "sandbox_unavailable"
+            | "isolation_unavailable"
+            | "policy_unsupported"
+            | "cleanup"
+    )
+}
+
+impl Tools for Compute {
+    fn tools(&self) -> Vec<Tool> {
+        let is_offered = self.permission() != Permission::ReadOnly && self.trouble().is_none();
+        let solver = Some(SOLVE).filter(|_| self.has_solver());
+        let lean = Some(CHECK_LEAN).filter(|_| self.wants_lean() && self.has_lean());
+        let all = [Some(PYTHON), Some(CPP), Some(VERIFY), solver, lean];
+        if is_offered { all.into_iter().flatten().collect() } else { Vec::new() }
+    }
+
+    fn permit(&self, ask: &Ask<'_>) -> Permit {
+        self.permits(ask, None)
+    }
+
+    fn ceiling(&self) -> Option<Ceiling> {
+        Some(self.ceiling())
+    }
+
+    fn knows(&self, name: &str) -> bool {
+        is_own(name)
+    }
+
+    /// A program or a solver takes the user's time and leaves files behind, and nobody knows whether it does the same twice. A
+    /// checker does, and what it has said is there if it is asked again.
+    fn has_effects(&self, name: &str) -> bool {
+        name != VERIFY.name
+    }
+
+    fn carry_out(&self, ask: &Ask<'_>, control: &Control) -> Done {
+        self.carry(ask, control, None)
+    }
+
     /// Whatever was running then has ended with Lemma. Whoever looks for its result finds none, and nothing runs again.
     fn settle(&self, ask: &Ask<'_>, _: &Control) -> Done {
         let kept = ask.origin.as_ref().map(|origin| self.lab.lose(&origin.run, ask.operation)).unwrap_or_default();
-        let (tool, code) = match Wish::read(ask.call) {
+        let (tool, code) = match Wish::read(ask.call, self.ceiling()) {
             Ok(Wish::Python(wanted)) => (PYTHON.name, wanted.code),
             Ok(Wish::Cpp(wanted)) => (CPP.name, wanted.code()),
             _ if ask.call.name == SOLVE.name => return Self::lost_solver(kept),
@@ -817,17 +993,7 @@ impl Tools for Compute {
     }
 
     fn ask(&self, ask: &Ask<'_>, _: &VecDeque<Call>) -> Option<String> {
-        let waiting = match Wish::read(ask.call).ok()? {
-            Wish::Python(wanted) => self.show_python(About::of(ask), wanted),
-            Wish::Cpp(wanted) => self.show_cpp(About::of(ask), &wanted),
-            Wish::Solve(wanted) => self.show_solver(About::of(ask), &wanted),
-            Wish::Lean(wanted) => self.show_lean(About::of(ask), &wanted),
-            Wish::Check(..) => return None,
-        };
-        let all = &mut lock(&self.common).waiting;
-        all.retain(|one| one.about.run != waiting.about.run);
-        all.push(Waiting { who: self.who, ..waiting });
-        None
+        self.ask_about(ask, None)
     }
 }
 

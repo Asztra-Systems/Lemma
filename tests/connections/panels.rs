@@ -676,14 +676,16 @@ need a second line in this window.
    line, too, which stands below its first word.
 2. $$\\int_0^1 f(x)\\,dx = 0$$
 
-```lean
-theorem t : 1 + 1 = 2 := by
-    rfl
-```
+  lean
+  theorem t : 1 + 1 = 2 := by
+      rfl
 
-| a | b |
-|---|---|
-| ∅ | ∀x |
+
+┌───┬────┐
+│ a │ b  │
+╞═══╪════╡
+│ ∅ │ ∀x │
+└───┴────┘
 
 Done. ∎
 ";

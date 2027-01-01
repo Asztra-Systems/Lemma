@@ -4,6 +4,7 @@
 //! can reach a run that is waiting for its model. Ctrl+C arrives on a third one, and only that decides what it means.
 //! A terminal that can show more than lines gets a [place to write](crate::live) that stays, with a thread of its own.
 
+mod folder;
 mod helpers;
 mod programs;
 mod public;
@@ -18,9 +19,10 @@ use std::time::{Duration, Instant};
 
 use self::saved::HELD;
 use crate::cancel::{Cancel, lock};
-use crate::compute::{self, Compute};
+use crate::compute::{self, Ceiling, Compute};
 use crate::connect::{Auth, Connection, Services};
 use crate::engine::{Control, Conversation, Event, Failure, Limits, Mode};
+use crate::files::Change;
 use crate::helper::{Consent, Delegation, Team};
 use crate::history;
 use crate::live::{Act, Entry, Expects, GONE, Live, Move, Phase, Scene};
@@ -74,7 +76,11 @@ const HELP: &str = "\
 /research TEXT Look into something without anything else from this conversation
 /back          Go back from there
 /sources       Show what was looked up, and what became of it
-/permissions   Choose what the model may run by itself: auto, ask or read-only
+/workspace     Show the folder that this is about, and what the model may do there
+/changes       Show which files were changed: /changes FILE shows how
+/undo          Take back what the last question has changed, or one file: /undo FILE
+/permissions   Choose what the model may do by itself: auto, ask or read-only
+/compute       Choose how long one program may run and how much memory it may have: /compute 30m 4gb
 /lean          Show what there is of Lean, or let the model use it: /lean on or off
 /python        Show the last program of the model and what it printed
 /artifacts     Show the files that programs have left
@@ -105,6 +111,7 @@ pub fn run(
     services: Option<Arc<Services>>,
     id: Option<&str>,
     log: Option<Log>,
+    place: Option<PathBuf>,
 ) -> i32 {
     let modes = os::Modes::keep();
     let mut paper = Paper::detect();
@@ -130,6 +137,11 @@ pub fn run(
         aside: None,
         compute: None,
         consent: Arc::default(),
+        permission: Permission::default(),
+        place: None,
+        moved_from: None,
+        is_apart: false,
+        decided: None,
         log,
     };
     if let Some(services) = &chat.services {
@@ -137,9 +149,10 @@ pub fn run(
         let compute = |install| Arc::new(Compute::new(install, &services.home, settings.permission()));
         chat.compute = services.compute.clone().map(compute);
         chat.compute.iter().for_each(|compute| compute.use_lean(settings.lean()));
+        chat.compute.iter().for_each(|compute| compute.set_ceiling(settings.compute.unwrap_or_default()));
         // This is what counted before, and nobody has said it since a question was paused.
         chat.consent = Arc::new(Consent::new(settings.delegation()));
-        (chat.web, chat.preset) = (settings.web(), settings.persist);
+        (chat.web, chat.permission, chat.preset) = (settings.web(), settings.permission(), settings.persist);
     }
     let problem = match id.map(|id| chat.open(id)) {
         None => chat.resume().err(),
@@ -154,6 +167,7 @@ pub fn run(
         once::note(&screen::failure("not_connected", None, None, Place::Shell));
         return 2;
     }
+    chat.find_place(place.as_deref());
     let mut closing = Closing(None);
     if paper.watched == Watched::Output {
         paper.live = Live::start(paper.look, &modes);
@@ -174,7 +188,7 @@ pub fn run(
         chat.explain(&failure, Place::Conversation);
     }
     // A terminal that is gone ends the conversation like any other way of leaving.
-    let _ = chat.converse();
+    let _ = chat.settle_place().and_then(|()| chat.converse());
     drop(closing);
     drop(modes);
     0
@@ -229,6 +243,16 @@ struct Chat {
     compute: Option<Arc<Compute>>,
     /// How far the model may have others help it, and what somebody has decided about one of them.
     consent: Arc<Consent>,
+    /// What the model may do by itself, wherever it may do anything.
+    permission: Permission,
+    /// Where this window is. Missing in the demo.
+    place: Option<folder::Place>,
+    /// Where the conversation was before, if that is somewhere else and nobody has heard of it.
+    moved_from: Option<PathBuf>,
+    /// The conversation that is here has nothing but what was written for it, and so no files.
+    is_apart: bool,
+    /// What somebody has just said about the change that waits.
+    decided: Option<bool>,
     /// Missing if nobody has asked for one.
     log: Option<Log>,
 }
@@ -295,7 +319,7 @@ impl Chat {
     /// The first lines of the conversation. As long as they can be seen, they say how it goes on.
     fn head(&self) {
         let state = self.connection.as_ref().map_or_else(|| "Not connected".into(), Connection::title);
-        let header = self.paper.look.header(&state, &directory(), os::columns());
+        let header = self.paper.look.header(&state, &self.place_line(), os::columns());
         match self.paper.live {
             Some(live) => live.set_header(&header),
             None => print(&header),
@@ -330,7 +354,12 @@ impl Chat {
         offer(connection.is_some() && has_accounts, "/research", "Look into something without the rest of this");
         offer(self.aside.is_some(), "/back", "Go back to the conversation from before");
         offer(self.open.is_some() && has_accounts, "/sources", "Show what was looked up, and what became of it");
-        offer(self.compute.is_some(), "/permissions", "Choose what the model may run by itself");
+        offer(self.has_place(), "/workspace", "See or change what the model may do in this folder");
+        let has_changes = self.has_changes();
+        offer(has_changes, "/changes", "Show which files were changed here");
+        offer(has_changes, "/undo", "Take back what the last question has changed");
+        offer(self.may_ask(), "/permissions", "Choose what the model may do by itself");
+        offer(self.compute.is_some(), "/compute", "Choose how long a program may run, and its memory");
         offer(self.compute.is_some(), "/lean", "Choose whether the model can have proofs checked");
         offer(has_tools && has_accounts, "/delegation", "Choose whether the model can have a helper");
         let has_run = self.compute.as_ref().is_some_and(|compute| compute.last().is_some());
@@ -357,6 +386,7 @@ impl Chat {
         }
         state.extend(web.map(str::to_owned));
         state.extend(self.permission_state().map(str::to_owned));
+        state.extend(self.ceiling_state());
         state.extend(self.lean_state().map(str::to_owned));
         state.extend(self.delegation_state().map(str::to_owned));
         if self.aside.is_some() {
@@ -393,6 +423,8 @@ impl Chat {
             state.extend(limits.iter().map(String::as_str));
             state.extend(self.web_state());
             state.extend(self.permission_state());
+            let ceiling = self.ceiling_state();
+            state.extend(ceiling.as_deref());
             state.extend(self.lean_state());
             state.extend(self.delegation_state());
             state.extend(self.aside.as_ref().map(|_| "/back"));
@@ -466,6 +498,10 @@ impl Chat {
             Command::Back,
             Command::Status,
             Command::Permissions,
+            Command::Workspace,
+            Command::Changes,
+            Command::Undo,
+            Command::Compute,
             Command::Lean,
             Command::Delegation,
             Command::Agents,
@@ -490,6 +526,10 @@ impl Chat {
             Some(Command::Web) => self.set_web(rest(&line))?,
             Some(Command::Research) => self.research(rest(&line))?,
             Some(Command::Permissions) => self.set_permission(rest(&line))?,
+            Some(Command::Workspace) => self.set_workspace(rest(&line))?,
+            Some(Command::Changes) => self.changes(rest(&line)),
+            Some(Command::Undo) => self.undo(rest(&line))?,
+            Some(Command::Compute) => self.set_compute(rest(&line))?,
             Some(Command::Lean) => self.set_lean(rest(&line)),
             Some(Command::Delegation) => self.set_delegation(rest(&line))?,
             Some(Command::Agents) => self.show_agents(rest(&line)),
@@ -673,7 +713,9 @@ impl Chat {
         };
         let mut lines = vec![self.paper.look.own(&who(connection, self.mode)), persist + &self.why_no_dollars()];
         lines.extend(self.services.is_some().then(|| self.web_status()));
+        lines.extend(self.workspace_status());
         lines.extend(self.permission_status());
+        lines.extend(self.ceiling_status());
         lines.extend(self.delegation_status());
         lines.extend(self.standing());
         if self.paper.look == Look::Plain && std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
@@ -721,6 +763,14 @@ enum Command {
     Research,
     /// What follows it is what the model may do by itself.
     Permissions,
+    /// What follows it is what the model may do in the folder.
+    Workspace,
+    /// What has changed there. What follows it is one file.
+    Changes,
+    /// The same.
+    Undo,
+    /// What follows it is the most that one program can have.
+    Compute,
     /// What follows it is whether the model can use Lean.
     Lean,
     /// What follows it is how far the model may have others help it.
@@ -809,6 +859,10 @@ impl Command {
                 "/web" => Self::Web,
                 "/research" => Self::Research,
                 "/permissions" => Self::Permissions,
+                "/workspace" => Self::Workspace,
+                "/changes" => Self::Changes,
+                "/undo" => Self::Undo,
+                "/compute" => Self::Compute,
                 "/lean" => Self::Lean,
                 "/delegation" => Self::Delegation,
                 "/agents" => Self::Agents,
@@ -891,11 +945,27 @@ impl Paper {
 
     /// Shows a program or what it has printed, so that nobody takes a line of it for one of ours.
     fn code(self, text: &str) {
+        self.program(text, "");
+    }
+
+    /// The same in the colors of its language, if the terminal has any.
+    fn program(self, text: &str, language: &str) {
+        if let Some(live) = self.live.filter(|live| live.has_ground()) {
+            return live.program(text, language);
+        }
         let lines = screen::visible(text).lines().map(|line| format!("│ {line}\n")).collect::<String>();
         if self.live.is_some() || self.watched == Watched::Nothing {
             return self.say(&lines);
         }
         self.aside(&screen::escape(&lines));
+    }
+
+    /// Shows what is different in a file.
+    fn change(self, change: &Change) {
+        match self.live.filter(|live| !live.has_panel()) {
+            Some(live) => live.change(change),
+            None => self.code(&change.to_string()),
+        }
     }
 
     /// How wide a line of text may be. The last column stays free, because some terminals wrap once it is filled.
@@ -920,16 +990,6 @@ impl Paper {
             }
             Watched::Nothing => {}
         }
-    }
-}
-
-/// The working directory, relative to the home directory when it is inside.
-fn directory() -> String {
-    let current = std::env::current_dir().unwrap_or_default();
-    match std::env::home_dir().and_then(|home| current.strip_prefix(home).ok().map(|rest| rest.to_owned())) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
-        None => current.display().to_string(),
     }
 }
 
@@ -969,6 +1029,15 @@ impl Transcript {
         if self.paper.look != Look::Plain && self.paper.room() >= BUSY.len() {
             self.paper.aside(&format!("  {}", self.paper.look.dim(BUSY)));
             self.is_waiting = true;
+        }
+    }
+
+    /// What an event was about that says that a file was changed. In a conversation in lines the line about it has to do.
+    fn change(&mut self, change: &Change) {
+        if let Some(live) = self.paper.live.filter(|_| !change.lines.is_empty()) {
+            live.gap();
+            live.change(change);
+            live.gap();
         }
     }
 
@@ -1014,7 +1083,11 @@ impl Transcript {
             Event::Hosted(event) => {
                 if let Some(line) = compute::line(event) {
                     self.end_line();
-                    self.paper.note(&line);
+                    let (look, is_fine) = (self.paper.look, compute::is_fine(event));
+                    match self.paper.live {
+                        Some(_) => self.paper.lines(&line, |line| look.activity(line, is_fine)),
+                        None => self.paper.note(&line),
+                    }
                     self.wait();
                 }
             }
@@ -1190,6 +1263,10 @@ struct Running {
     /// Where the settings are, if there are any.
     home: Option<PathBuf>,
     compute: Option<Arc<Compute>>,
+    /// The folder in which the model works, if it does.
+    desk: Option<Arc<crate::files::Desk>>,
+    /// What it may do by itself from now on.
+    permission: Permission,
     /// Whoever helps, if anybody can.
     team: Option<Arc<Team>>,
     consent: Arc<Consent>,
@@ -1635,6 +1712,7 @@ impl Reader {
                 let word = settings::permission_word(*permission).to_owned();
                 settings::update(home, |all| all.permission = Some(word)).is_ok()
             }
+            About::Ceiling(Some(home), ceiling) => settings::update(home, |all| all.compute = Some(*ceiling)).is_ok(),
             About::Delegation(Some(home), delegation) => {
                 settings::update(home, |all| all.delegation = Some(delegation.word().into())).is_ok()
             }
@@ -1753,6 +1831,8 @@ enum About {
     Web(Option<PathBuf>),
     /// The model may do this by itself from now on, and these settings should say so.
     Permission(Option<PathBuf>, Permission),
+    /// A program can have this much at most from now on, and these settings should say so.
+    Ceiling(Option<PathBuf>, Ceiling),
     /// The model may have others help it like this from now on, and these settings should say so.
     Delegation(Option<PathBuf>, Delegation),
     /// This has to wait for the end of the question.
@@ -1790,9 +1870,16 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             Reply::late(words.to_owned())
         });
     }
-    let permission = programs::named(rest(&message)).filter(|_| run.compute.is_some());
+    let permission = programs::named(rest(&message)).filter(|_| run.compute.is_some() || run.desk.is_some());
     let delegation = Delegation::named(rest(&message));
+    let ceiling = match (command, &run.compute, rest(&message)) {
+        (Some(Command::Compute), Some(compute), words) if !words.is_empty() => programs::ceiling(compute, words),
+        _ => None,
+    };
     let about = match (command, permission) {
+        (Some(Command::Compute), _) if ceiling.is_some() => {
+            About::Ceiling(run.home.clone(), ceiling.unwrap_or_default())
+        }
         (Some(Command::Permissions), Some(permission)) => About::Permission(run.home.clone(), permission),
         (Some(Command::Delegation), _) if delegation.is_some() => {
             About::Delegation(run.home.clone(), delegation.unwrap_or_default())
@@ -1855,12 +1942,27 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
                 .into()
         }
         // Nobody waits for the disk or for the model with this.
-        Some(Command::Permissions) => match (&run.compute, permission) {
-            (Some(compute), Some(permission)) => {
-                compute.allow(permission);
-                programs::allowed(permission).into()
+        Some(Command::Permissions) => match permission {
+            Some(permission) => {
+                run.permission = permission;
+                run.desk.iter().for_each(|desk| desk.allow(permission));
+                run.compute.iter().for_each(|compute| compute.allow(permission));
+                programs::allowed(permission, run.desk.is_some())
             }
-            (Some(_), None) => "Type /permissions auto, /permissions ask or /permissions read-only.".into(),
+            None if run.compute.is_some() || run.desk.is_some() => {
+                "Type /permissions auto, /permissions ask or /permissions read-only.".into()
+            }
+            None => "This Lemma came without the parts that run programs.".into(),
+        },
+        Some(Command::Compute) => match (&run.compute, ceiling) {
+            (Some(compute), Some(ceiling)) => {
+                compute.set_ceiling(ceiling);
+                format!("{} What is running keeps what it has.", programs::most(ceiling))
+            }
+            (Some(compute), None) if rest(&message).is_empty() => {
+                format!("{} {}", programs::most(compute.ceiling()), programs::HOW_MUCH)
+            }
+            (Some(_), None) => programs::HOW_MUCH.into(),
             (None, _) => "This Lemma came without the parts that run programs.".into(),
         },
         Some(Command::Delegation) => match delegation {
@@ -1901,6 +2003,9 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
         Some(Command::Python) => "/python shows the last program once this answer is finished.".into(),
         Some(Command::Artifacts | Command::Evidence | Command::Verify) => {
             "What is kept and what was checked can be seen once this answer is finished.".into()
+        }
+        Some(Command::Workspace | Command::Changes | Command::Undo) => {
+            "This can be seen and changed once this answer is finished. /permissions read-only lets the model change nothing more.".into()
         }
         Some(Command::Sources) => "/sources shows everything once this answer is finished.".into(),
         Some(Command::Now) => "Type /now and what you want to add.".into(),
@@ -1950,7 +2055,7 @@ fn during_a_run(run: &mut Running, message: String, now: bool) -> Option<Reply> 
             "Persist off. No further attempt will start.".into()
         }
         Some(_) => "While an answer is running you can use /stop, /pause, /now, /queue, /status, /limits, /persist, \
-                /persist off, /web off, /permissions, /delegation, /agents and /quit."
+                /persist off, /web off, /permissions, /compute, /delegation, /agents and /quit."
             .into(),
     };
     Some(Reply { text, about })
@@ -2001,6 +2106,7 @@ fn menu_during(can_persist: bool, is_native: bool, has_web: bool, computes: bool
     if computes {
         menu.push(entry("/permissions ask", "Show me each program first, and stop what is running"));
         menu.push(entry("/permissions read-only", "Run nothing, and stop what is running"));
+        menu.push(entry("/compute", "Show how long a program may run, and its memory"));
     }
     if has_team {
         menu.push(entry("/agents", "Show who helps, and what they are doing"));
@@ -2056,6 +2162,8 @@ mod tests {
             is_native: false,
             home: None,
             compute: None,
+            desk: None,
+            permission: Permission::Auto,
             team: None,
             consent: Arc::default(),
             limits: Limits::standard(true),

@@ -9,23 +9,45 @@ use std::fmt::Write;
 
 use unicode_width::UnicodeWidthChar;
 
+use super::code::{self, Inside, Language};
 use super::edit::{clusters, width};
-use crate::screen::Look;
+use super::markdown::{self, Setting};
+use super::table::Table;
+use crate::screen::{Ink, Look, RESET};
 
 /// The terminal shows everything between these at once, if it can.
 const BEGIN: &str = "\x1b[?2026h\x1b[?25l";
 const END: &str = "\x1b[?2026l";
-const RESET: &str = "\x1b[0m";
+/// What every line of a program begins with.
+const CODE: &str = "  ";
 /// How many marks without any width can follow each other.
 const MARKS: usize = 32;
 
 /// What a line of the conversation is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
-    /// Lemma's own words, or those of the person.
+    /// Lemma's own words.
+    #[default]
     Own,
-    /// The words of a model.
+    /// The same on a ground of its own, which reaches to the edge of the window. Every blank of a program or a change counts.
+    On(Ink),
+    /// The words of a model, as it has written them.
     Answer,
+}
+
+/// What the model is in the middle of.
+#[derive(Clone, Copy, Default)]
+enum Block {
+    #[default]
+    Words,
+    Code {
+        mark: char,
+        count: usize,
+        language: Option<&'static Language>,
+        inside: Inside,
+    },
+    /// Mathematics, until this ends it.
+    Math(&'static str),
 }
 
 /// The place at the bottom where somebody types.
@@ -38,11 +60,27 @@ pub struct Panel {
     pub cursor: Option<(usize, usize)>,
 }
 
+#[derive(Default)]
 struct Line {
     /// Tells it from every other one, whatever comes before it.
     id: u64,
+    /// What can be seen of it, with its styling.
     text: String,
+    /// What the model has written. The text is made of that whenever there is more of it.
+    source: Option<String>,
+    is_drawn: bool,
+    /// What can no longer be seen of the text, without its styling.
+    gone: String,
+    /// What the line is in the middle of, and whether it can begin something.
+    block: Block,
+    is_first: bool,
     kind: Kind,
+    /// The line is a whole table.
+    table: Option<Table>,
+    ground: &'static str,
+    /// What stands in front of every row.
+    edge: &'static str,
+    hang: Option<usize>,
     /// Its rows end anywhere, because every blank counts in it.
     is_code: bool,
     /// The beginning of the line has left the screen. How many blanks the rest begins with, and the rows after it.
@@ -52,20 +90,32 @@ struct Line {
 }
 
 #[derive(Clone, Default)]
-struct Row {
-    shown: Shown,
-    /// Where it begins in the text, and in which style.
-    start: usize,
-    style: String,
+pub(super) struct Row {
+    pub shown: Shown,
+    /// Where it begins in the text, and in which style. In a table this is a line of it.
+    pub start: usize,
+    pub style: String,
 }
 
 /// What stands in one line of the screen.
 #[derive(Clone, Default, PartialEq)]
-struct Shown {
-    text: String,
-    width: usize,
+pub(super) struct Shown {
+    pub text: String,
+    pub width: usize,
     /// The row above is full, and the terminal goes on here by itself. Then it also copies both as one line.
-    joins: bool,
+    pub joins: bool,
+    /// What the rest of the row is filled with.
+    pub ground: String,
+}
+
+impl Shown {
+    /// A full row has no rest, and there the terminal would take its last letter.
+    fn write(&self, out: &mut String, columns: usize) {
+        out.push_str(&self.text);
+        if !self.ground.is_empty() && self.width < columns {
+            out.extend([&*self.ground, "\x1b[K", RESET]);
+        }
+    }
 }
 
 pub struct Canvas {
@@ -76,8 +126,12 @@ pub struct Canvas {
     is_open: bool,
     /// How many marks without any width have come one after the other.
     marks: usize,
-    /// The model is between two fences.
-    is_fenced: bool,
+    /// What the model is in the middle of.
+    block: Block,
+    /// The last line is a table that can have more lines.
+    is_table: bool,
+    /// The last line of the model leaves room for something new.
+    is_apart: bool,
     /// How many lines have been made so far.
     made: u64,
     /// How many lines at the top are the header. That is over once a part of it has left the screen.
@@ -101,7 +155,9 @@ impl Canvas {
             lines: Vec::new(),
             is_open: false,
             marks: 0,
-            is_fenced: false,
+            block: Block::Words,
+            is_table: false,
+            is_apart: true,
             made: 0,
             headed: Some(0),
             shown: vec![Shown::default(); height.max(1)],
@@ -130,14 +186,24 @@ impl Canvas {
                 line.rows.clear();
             }
         } else if self.lines.is_empty() {
-            lines.iter().for_each(|line| self.begin(line.clone(), Kind::Own, false));
+            lines.iter().for_each(|line| self.begin(line, Kind::Own));
             self.headed = Some(lines.len());
         }
     }
 
-    fn begin(&mut self, text: String, kind: Kind, is_code: bool) {
+    fn begin(&mut self, text: &str, kind: Kind) {
         self.made += 1;
-        self.lines.push(Line { id: self.made, text, kind, is_code, rest: None, rows: Vec::new() });
+        self.is_table = false;
+        let mut line = Line { id: self.made, kind, is_first: self.is_apart, ..Line::default() };
+        match kind {
+            Kind::Answer => (line.source, line.block) = (Some(text.to_owned()), self.block),
+            Kind::On(ink) => {
+                line.text = text.to_owned();
+                (line.ground, line.is_code) = (self.look.ink(ink), ink != Ink::Said);
+            }
+            Kind::Own => line.text = text.to_owned(),
+        }
+        self.lines.push(line);
     }
 
     /// Adds text to the end. A line stays open until it ends.
@@ -145,22 +211,79 @@ impl Canvas {
         let text = self.within_reason(text);
         for piece in text.split_inclusive('\n') {
             let (piece, ends) = piece.strip_suffix('\n').map_or((piece, false), |piece| (piece, true));
-            match self.lines.last_mut().filter(|_| self.is_open) {
-                Some(line) => {
-                    line.text.push_str(piece);
-                    line.rows.clear();
-                }
-                None => {
+            let is_more = self.is_open;
+            let is_table = self.is_table && kind == Kind::Answer;
+            match self.lines.last_mut() {
+                Some(line) if is_more => line.extend(piece),
+                Some(Line { table: Some(table), .. }) if is_table && table.takes(piece) => table.begin(piece),
+                last => {
                     // One speaks after the other.
-                    if self.lines.last().is_some_and(|line| line.kind != kind && !line.text.is_empty()) {
-                        self.begin(String::new(), Kind::Own, false);
+                    let is_other = |line: &Line| (line.kind == Kind::Answer) != (kind == Kind::Answer);
+                    if last.is_some_and(|line| is_other(line) && !line.is_blank()) {
+                        self.begin("", Kind::Own);
                     }
-                    self.begin(piece.to_owned(), kind, self.is_fenced && kind == Kind::Answer);
+                    self.begin(piece, kind);
                 }
             }
-            self.is_open = !ends;
             if ends {
-                self.fence();
+                self.settle();
+            }
+            self.is_open = !ends;
+        }
+    }
+
+    /// The last line is complete. What does that mean for the next one?
+    fn settle(&mut self) {
+        let Some(line) = self.lines.last_mut().filter(|line| line.kind == Kind::Answer) else { return };
+        line.rows.clear();
+        line.is_drawn = false;
+        if let Some(table) = &mut line.table {
+            if let Some(text) = table.settle() {
+                self.begin(&text, Kind::Answer);
+                self.settle();
+            }
+            return;
+        }
+        let source = line.source.as_deref().unwrap_or_default();
+        let is_blank = source.trim().is_empty();
+        let is_quote = line.is_first && source.trim_start().starts_with('>');
+        self.is_apart = is_blank || is_quote;
+        match &mut self.block {
+            Block::Words => {
+                if let Some((mark, count, name)) = markdown::fence(source) {
+                    let language = code::language(name);
+                    self.block = Block::Code { mark, count, language, inside: Inside::Nothing };
+                } else if let Some(end) = markdown::opens_math(source) {
+                    self.block = Block::Math(end);
+                } else if let [.., heads, below] = &mut self.lines[..]
+                    && heads.kind == Kind::Answer
+                    && heads.rest.is_none()
+                    && matches!((heads.block, &heads.source), (Block::Words, Some(_)))
+                    && let Some(table) = Table::new(
+                        heads.source.as_deref().unwrap_or_default(),
+                        below.source.as_deref().unwrap_or_default(),
+                    )
+                {
+                    (heads.table, heads.source) = (Some(table), None);
+                    heads.text.clear();
+                    heads.rows.clear();
+                    self.lines.pop();
+                    self.is_table = true;
+                }
+            }
+            Block::Code { mark, count, .. } if is_end(source, *mark, *count) => {
+                (self.block, self.is_apart) = (Block::Words, true);
+            }
+            Block::Code { language: Some(language), inside, .. } => {
+                *inside = code::paint(&mut String::new(), source, language, *inside, "", Look::Plain);
+            }
+            Block::Code { .. } => {}
+            // Whoever forgets the end does not mean all of the answer.
+            Block::Math(_) if is_blank => self.block = Block::Words,
+            Block::Math(end) => {
+                if let Some((_, rest)) = source.split_once(*end) {
+                    self.block = markdown::opens_math(rest).map_or(Block::Words, Block::Math);
+                }
             }
         }
     }
@@ -179,49 +302,64 @@ impl Canvas {
         text.chars().filter(is_shown).collect::<String>().into()
     }
 
-    /// Notes whether what follows the line that has just ended is code.
-    fn fence(&mut self) {
-        if let Some(line) = self.lines.last()
-            && line.kind == Kind::Answer
-            && line.rest.is_none()
-            && is_fence(&line.text)
-        {
-            self.is_fenced = !self.is_fenced;
-        }
-    }
-
     /// Ends the last line if there is something in it. Whatever the model says next begins outside of any code.
     pub fn end(&mut self) {
-        (self.is_open, self.is_fenced) = (false, false);
+        if self.is_open {
+            self.settle();
+        }
+        (self.is_open, self.is_table, self.is_apart, self.block) = (false, false, true, Block::Words);
     }
 
     /// Leaves one blank line before whatever comes next.
     pub fn gap(&mut self) {
         self.end();
-        if self.lines.last().is_some_and(|line| !line.text.is_empty()) {
-            self.begin(String::new(), Kind::Own, false);
+        if self.lines.last().is_some_and(|line| !line.is_blank()) {
+            self.begin("", Kind::Own);
         }
     }
 
-    /// Says something while a line is still growing, above that line. Its words stay together.
-    pub fn insert(&mut self, text: &str) {
-        let is_whole = self.lines.last().is_some_and(|line| line.rest.is_none());
-        if !self.is_open || !is_whole {
+    /// Says something while a line or a table is still growing, above that. Its words stay together.
+    pub fn insert(&mut self, text: &str, kind: Kind) {
+        let is_whole = self.lines.last().is_some_and(Line::is_whole);
+        let before = (self.is_open, self.is_table, self.is_apart, self.block);
+        if let Some(Line { table: Some(table), .. }) = self.lines.last_mut().filter(|_| self.is_table && !is_whole) {
+            // A part of it has left the screen, so the rest goes on below.
+            let table = table.rest();
             self.is_open = false;
-            return self.push(text, Kind::Own);
+            self.push(text, kind);
+            self.gap();
+            self.begin("", Kind::Answer);
+            if let Some(line) = self.lines.last_mut() {
+                (line.source, line.table) = (None, Some(table));
+            }
+            (self.is_open, self.is_table, self.is_apart, self.block) = before;
+            return;
+        }
+        if !(self.is_open || self.is_table) || !is_whole {
+            if let Some(line) = self.lines.last_mut().filter(|_| self.is_open) {
+                line.extend("");
+            }
+            self.is_open = false;
+            return self.push(text, kind);
         }
         let last = self.lines.pop();
-        let is_fenced = self.is_fenced;
         self.is_open = false;
-        self.push(text, Kind::Own);
+        self.push(text, kind);
         self.gap();
         self.lines.extend(last);
-        (self.is_open, self.is_fenced) = (true, is_fenced);
+        (self.is_open, self.is_table, self.is_apart, self.block) = before;
     }
 
     fn lay(&mut self) {
-        for line in self.lines.iter_mut().filter(|line| line.rows.is_empty()) {
-            line.rows = line.lay(self.columns, self.look);
+        let last = self.lines.len().saturating_sub(1);
+        for (at, line) in self.lines.iter_mut().enumerate().filter(|(_, line)| line.rows.is_empty()) {
+            if !line.is_drawn && line.source.is_some() {
+                line.draw(self.look, self.columns, self.is_open && at == last);
+            }
+            line.rows = match &mut line.table {
+                Some(table) => table.lay(self.columns, self.look),
+                None => line.lay(self.columns),
+            };
         }
     }
 
@@ -245,7 +383,7 @@ impl Canvas {
         let first = self.height - panel.rows.len();
         let mut wanted: Vec<Shown> = self.rows().take(first).map(|row| self.dimmed(&row.shown)).collect();
         wanted.resize(first, Shown::default());
-        wanted.extend(panel.rows.into_iter().map(|text| Shown { text, width: usize::MAX, joins: false }));
+        wanted.extend(panel.rows.into_iter().map(|text| Shown { text, width: usize::MAX, ..Shown::default() }));
         let mut at = 0;
         while at < self.height {
             if self.shown[at] == wanted[at] {
@@ -265,11 +403,11 @@ impl Canvas {
                 let _ = write!(out, "\x1b[{};1H\x1b[K", row + 1);
             }
             let _ = write!(out, "\x1b[{};1H", from + 1);
-            wanted[from..end].iter().for_each(|row| out.push_str(&row.text));
+            wanted[from..end].iter().for_each(|row| row.write(&mut out, self.columns));
             at = end;
         }
         self.shown = wanted;
-        let rows = self.lines.iter().flat_map(|line| (0..line.rows.len()).map(|row| (line.id, row, line.text.len())));
+        let rows = self.lines.iter().flat_map(|line| (0..line.rows.len()).map(|row| (line.id, row, line.length())));
         self.painted = rows.take(first).collect();
         // Its place matters even if nobody sees it, because that is what a new size can be measured by.
         let is_shown = panel.cursor.is_some();
@@ -308,7 +446,7 @@ impl Canvas {
                 if at > from && !row.joins {
                     out.push_str("\r\n");
                 }
-                out.push_str(&row.text);
+                row.write(out, self.columns);
             }
             // Below the last one there has to be room for the panel.
             let left = rows.len().min(self.height) - room;
@@ -334,7 +472,7 @@ impl Canvas {
         }
         self.headed = None;
         if let Some(line) = self.lines.first_mut().filter(|_| rows > 0) {
-            line.cut(rows, 0, self.columns);
+            line.cut(rows, 0, self.columns, self.look);
         }
     }
 
@@ -346,7 +484,8 @@ impl Canvas {
         if !self.is_dim || self.look == Look::Plain || shown.text.is_empty() {
             return shown.clone();
         }
-        Shown { text: dim(&shown.text, self.look), ..*shown }
+        let ground = if shown.ground.is_empty() { String::new() } else { hushed(&shown.ground, self.look) };
+        Shown { text: dim(&shown.text, self.look), ground, ..*shown }
     }
 
     /// The window has another size, and the terminal has moved everything on its own. Where the cursor is now says how
@@ -374,7 +513,11 @@ impl Canvas {
             }
         }
         (self.columns, self.height) = (columns, height);
-        self.lines.iter_mut().for_each(|line| line.rows.clear());
+        for line in &mut self.lines {
+            line.rows.clear();
+            line.is_drawn = false;
+            line.table.iter_mut().for_each(Table::forget_plan);
+        }
         out + &self.redraw()
     }
 
@@ -417,7 +560,7 @@ impl Canvas {
         if let Some(&(id, row, _)) = rest
             && let Some(line) = self.lines.iter_mut().find(|line| line.id == id)
         {
-            line.cut(row, passed, self.columns);
+            line.cut_for_good(row, passed, self.columns, self.look);
         }
         let rest = rest.map(|(id, ..)| *id);
         for (index, &(id, row, length)) in painted[..at].iter().enumerate() {
@@ -427,13 +570,11 @@ impl Canvas {
             // All that was there of this line is gone. There can be more of it by now, or below a panel.
             let Some(place) = self.lines.iter().position(|line| line.id == id) else { continue };
             let line = &mut self.lines[place];
-            if line.text.len() > length {
-                line.cut(row, self.shown[index].width, self.columns);
-                if !line.is_code && line.text.starts_with(' ') {
-                    line.text.remove(0);
-                }
+            if line.length() > length {
+                line.cut_for_good(row, self.shown[index].width, self.columns, self.look);
+                line.drop_blank();
             } else if row + 1 < line.rows.len() {
-                line.cut(row + 1, 0, self.columns);
+                line.cut_for_good(row + 1, 0, self.columns, self.look);
             } else {
                 self.lines.remove(place);
             }
@@ -468,9 +609,46 @@ impl Panel {
     }
 }
 
-/// Whether this begins or ends a block of code.
-fn is_fence(text: &str) -> bool {
-    text.trim_start().starts_with("```")
+/// Whether this ends a block of code that began with so many of these marks.
+fn is_end(source: &str, mark: char, count: usize) -> bool {
+    let source = source.trim();
+    source.len() >= count && source.chars().all(|one| one == mark)
+}
+
+/// The text as rows of this width, outside of any line.
+pub(super) fn broken(text: &str, columns: usize) -> Vec<Shown> {
+    let line = Line { text: text.to_owned(), ..Line::default() };
+    line.lay(columns).into_iter().map(|row| row.shown).collect()
+}
+
+/// What is left of a text once all of this has been seen. Its marks can mean something else by now and be gone or be there again,
+/// so then only the letters count.
+fn after(text: &str, gone: &str) -> String {
+    let find = |is_exact: bool| {
+        let counts = |one: &char| is_exact || !one.is_whitespace() && !"*_`\\[]()<>".contains(*one);
+        let mut gone = gone.chars().filter(counts).peekable();
+        let (mut style, mut at) = (String::new(), 0);
+        while gone.peek().is_some() {
+            let rest = &text[at..];
+            if let Some(found) = styling(rest) {
+                follow(&mut style, found);
+                at += found.len();
+                continue;
+            }
+            let Some(one) = rest.chars().next() else { break };
+            if counts(&one) && gone.next() != Some(one) && is_exact {
+                return None;
+            }
+            at += one.len_utf8();
+        }
+        Some(style + &text[at..])
+    };
+    find(true).or_else(|| find(false)).unwrap_or_default()
+}
+
+/// Keeps track of the style that a text is in.
+fn follow(style: &mut String, found: &str) {
+    if found == RESET { style.clear() } else { style.push_str(found) }
 }
 
 /// The styling that a text begins with, if it begins with one.
@@ -479,7 +657,7 @@ fn styling(text: &str) -> Option<&str> {
 }
 
 /// How wide a row is without its styling.
-fn plain_width(text: &str) -> usize {
+pub(super) fn plain_width(text: &str) -> usize {
     let (mut rest, mut used) = (text, 0);
     while !rest.is_empty() {
         if let Some(style) = styling(rest) {
@@ -495,7 +673,7 @@ fn plain_width(text: &str) -> usize {
 
 /// The same row, but quiet. Colors get closer to the background, and nothing stands out.
 fn dim(text: &str, look: Look) -> String {
-    let (quiet, background) = (look.quiet(), if look == Look::Light { 255 } else { 0 });
+    let quiet = look.quiet();
     let (mut out, mut rest) = (format!("\x1b[{quiet}m"), text);
     while let Some(at) = rest.find('\x1b') {
         out.push_str(&rest[..at]);
@@ -504,29 +682,111 @@ fn dim(text: &str, look: Look) -> String {
         if style == RESET {
             let _ = write!(out, "\x1b[0;{quiet}m");
         } else if style.contains(";2;") {
-            // Only what fills a cell needs that on a dark background, where the terminal darkens letters by itself.
-            let numbers = style.trim_start_matches("\x1b[").trim_end_matches('m').split(';').collect::<Vec<_>>();
-            let halved = numbers.iter().enumerate().map(|(at, number)| match number.parse::<u32>() {
-                Ok(value) if at % 5 >= 2 => u32::midpoint(value, background).to_string(),
-                _ => (*number).to_owned(),
-            });
-            let _ = write!(out, "\x1b[{}m", halved.collect::<Vec<_>>().join(";"));
+            out += &hushed(style, look);
         }
     }
     out + rest + RESET
 }
 
+/// The same colors closer to the background. Only what fills a cell needs that on a dark one, where the terminal darkens letters by
+/// itself.
+fn hushed(style: &str, look: Look) -> String {
+    let background = if look == Look::Light { 255 } else { 0 };
+    // Nothing is bold or underlined here. Only the colors are left.
+    let numbers = style.trim_start_matches("\x1b[").trim_end_matches('m');
+    let colors = numbers.find("38;2;").or_else(|| numbers.find("48;2;")).map_or("", |at| &numbers[at..]);
+    let halved = colors.split(';').enumerate().map(|(at, number)| match number.parse::<u32>() {
+        Ok(value) if at % 5 >= 2 => u32::midpoint(value, background).to_string(),
+        _ => number.to_owned(),
+    });
+    format!("\x1b[{}m", halved.collect::<Vec<_>>().join(";"))
+}
+
 impl Line {
+    fn is_blank(&self) -> bool {
+        self.table.is_none() && self.source.as_ref().unwrap_or(&self.text).is_empty()
+    }
+
+    /// Nothing of it has left the screen.
+    fn is_whole(&self) -> bool {
+        self.rest.is_none() && self.table.as_ref().is_none_or(Table::is_whole)
+    }
+
+    /// Gets larger with everything that is added.
+    fn length(&self) -> usize {
+        self.table.as_ref().map_or_else(|| self.source.as_ref().unwrap_or(&self.text).len(), Table::length)
+    }
+
+    fn extend(&mut self, piece: &str) {
+        match (&mut self.table, &mut self.source) {
+            // That shows once the line is complete.
+            (Some(table), _) => return table.extend(piece),
+            (_, Some(source)) => source.push_str(piece),
+            _ => self.text.push_str(piece),
+        }
+        self.is_drawn = false;
+        self.rows.clear();
+    }
+
+    /// Makes what can be seen from what was written.
+    fn draw(&mut self, look: Look, columns: usize, is_open: bool) {
+        let source = self.source.as_deref().unwrap_or_default();
+        let setting = Setting { look, is_open, is_first: self.is_first, is_cell: false, columns };
+        let mut text = match self.block {
+            _ if look == Look::Plain => {
+                self.is_code = matches!(self.block, Block::Code { .. });
+                source.to_owned()
+            }
+            Block::Words => {
+                let drawn = markdown::line(source, setting);
+                (self.hang, self.edge) = (drawn.hang, drawn.edge);
+                let is_fence = markdown::fence(source).is_some();
+                self.ground = if is_fence { look.ink(Ink::Code) } else { "" };
+                drawn.text
+            }
+            Block::Math(_) => source.to_owned(),
+            Block::Code { mark, count, language, inside } => {
+                (self.is_code, self.ground) = (true, look.ink(Ink::Code));
+                let bare = source.trim();
+                // It can be that the end is not complete.
+                let may_end = is_open && !bare.is_empty() && bare.chars().all(|one| one == mark);
+                let mut text = format!("{}{CODE}", self.ground);
+                match language {
+                    // A blank line has no blanks.
+                    _ if may_end || bare.is_empty() || is_end(source, mark, count) => text.clear(),
+                    Some(language) => {
+                        code::paint(&mut text, source, language, inside, self.ground, look);
+                    }
+                    None => text.push_str(source),
+                }
+                text
+            }
+        };
+        if !self.gone.is_empty() {
+            text = after(&text, &self.gone);
+        }
+        (self.text, self.is_drawn) = (text, true);
+    }
+
     /// Whether a blank may end a row. In code and tables every one of them counts.
     fn has_words(&self) -> bool {
-        !(self.is_code || self.kind == Kind::Answer && self.text.starts_with('|'))
+        !(self.is_code || self.source.as_ref().is_some_and(|source| source.starts_with('|')))
     }
 
     /// How far the rows after the first one are indented: to where the text of the first one begins.
     fn hang(&self, columns: usize) -> usize {
-        let mut text = self.text.as_str();
-        while let Some(style) = styling(text) {
-            text = &text[style.len()..];
+        let mut text = String::new();
+        let mut rest = self.text.as_str();
+        // The first word is enough.
+        while !rest.is_empty() && !text.trim_start().contains(' ') {
+            if let Some(style) = styling(rest) {
+                rest = &rest[style.len()..];
+                continue;
+            }
+            let end = rest.find(' ').map_or(rest.len(), |end| end + 1);
+            let end = rest[..end].find('\x1b').unwrap_or(end).max(1);
+            text.push_str(&rest[..end]);
+            rest = &rest[end..];
         }
         let words = text.trim_start_matches(' ');
         let blanks = text.len() - words.len();
@@ -535,11 +795,12 @@ impl Line {
             |mark: &str| mark.len() < 5 && mark.trim_end_matches(['.', ')']).bytes().all(|c| c.is_ascii_digit());
         let is_mark =
             matches!(mark, "-" | "*" | "+" | "•" | "›" | ">") || mark.ends_with(['.', ')']) && is_number(mark);
-        let hang = blanks + if is_mark && words.len() > mark.len() { width_of(mark) + 1 } else { 0 };
+        let own = blanks + if is_mark && words.len() > mark.len() { width_of(mark) + 1 } else { 0 };
+        let hang = self.hang.unwrap_or(own);
         if hang <= columns / 2 && columns > 7 { hang } else { 0 }
     }
 
-    fn lay(&self, columns: usize, look: Look) -> Vec<Row> {
+    fn lay(&self, columns: usize) -> Vec<Row> {
         struct Break {
             /// How much of the row is before it.
             end: usize,
@@ -548,20 +809,15 @@ impl Line {
             start: usize,
             style: String,
         }
-        let (lead, hang) = self.rest.unwrap_or_else(|| (0, self.hang(columns)));
+        let (lead, hang) = self.rest.unwrap_or_else(|| self.indents(columns));
         let has_words = self.has_words();
         let mut style = String::new();
-        if self.kind == Kind::Answer && self.rest.is_none() && look != Look::Plain {
-            if is_fence(&self.text) {
-                let _ = write!(style, "\x1b[{}m", look.quiet());
-            } else if self.text.starts_with('#') && !self.is_code {
-                style.push_str("\x1b[1m");
-            }
-        }
-        let begin = |start: usize, style: &str, indent: usize, joins: bool| Row {
-            shown: Shown { text: " ".repeat(indent) + style, width: indent, joins },
-            start,
-            style: style.to_owned(),
+        let begin = |start: usize, style: &str, indent: usize, joins: bool| {
+            let edge = if indent >= 2 { self.edge } else { "" };
+            let blanks = if edge.is_empty() { indent } else { indent - 2 };
+            let text = format!("{}{edge}{}{style}", self.ground, " ".repeat(blanks));
+            let shown = Shown { text, width: indent, joins, ground: self.ground.to_owned() };
+            Row { shown, start, style: style.to_owned() }
         };
         let mut rows = Vec::new();
         let mut row = begin(0, &style, lead, false);
@@ -578,11 +834,7 @@ impl Line {
         while at < self.text.len() {
             let rest = &self.text[at..];
             if let Some(found) = styling(rest) {
-                if found == RESET {
-                    style.clear()
-                } else {
-                    style.push_str(found)
-                }
+                follow(&mut style, found);
                 row.shown.text.push_str(found);
                 at += found.len();
                 continue;
@@ -638,13 +890,44 @@ impl Line {
         rows
     }
 
+    /// How many blanks the first row and the others begin with.
+    fn indents(&self, columns: usize) -> (usize, usize) {
+        let hang = self.hang(columns);
+        (if self.edge.is_empty() { 0 } else { hang }, hang)
+    }
+
+    /// What has left was broken for another width.
+    fn cut_for_good(&mut self, row: usize, gone: usize, columns: usize, look: Look) {
+        match (&mut self.table, self.rows.get(row)) {
+            (Some(table), Some(row)) => table.cut_to(row.start),
+            _ => self.cut(row, gone, columns, look),
+        }
+    }
+
+    /// The blank that would have ended a row which has left.
+    fn drop_blank(&mut self) {
+        let mut at = 0;
+        while let Some(style) = styling(&self.text[at..]) {
+            at += style.len();
+        }
+        if self.has_words() && self.text[at..].starts_with(' ') {
+            self.text.remove(at);
+            self.gone.push(' ');
+        }
+    }
+
     /// Drops everything before this row, and this many columns of it, in a line that was laid out for a certain width.
-    fn cut(&mut self, row: usize, gone: usize, columns: usize) {
-        let hang = self.rest.map_or_else(|| self.hang(columns), |(_, hang)| hang);
+    fn cut(&mut self, row: usize, gone: usize, columns: usize, look: Look) {
+        if let Some(table) = &mut self.table {
+            table.cut(&self.rows, row, columns, look);
+            self.rows.clear();
+            return;
+        }
+        let (first, hang) = self.rest.unwrap_or_else(|| self.indents(columns));
         let Some(row) = self.rows.get(row) else { return };
         let (mut start, mut style, mut lead) = (row.start, row.style.clone(), if row.shown.joins { 0 } else { hang });
         if row.start == 0 {
-            lead = self.rest.map_or(0, |(lead, _)| lead);
+            lead = first;
         }
         let (mut passed, mut column) = (gone, lead);
         let has_words = self.has_words();
@@ -654,11 +937,7 @@ impl Line {
         while passed > 0 && start < self.text.len() {
             let rest = &self.text[start..];
             if let Some(found) = styling(rest) {
-                if found == RESET {
-                    style.clear()
-                } else {
-                    style.push_str(found)
-                }
+                follow(&mut style, found);
                 start += found.len();
                 continue;
             }
@@ -667,7 +946,13 @@ impl Line {
             (passed, column) = (passed.saturating_sub(wide), column + wide);
             start += cluster.len();
         }
-        self.is_code = !self.has_words();
+        let mut rest = &self.text[..start];
+        while !rest.is_empty() && self.source.is_some() {
+            let style = styling(rest).map_or(0, str::len);
+            let end = rest[style..].find('\x1b').map_or(rest.len(), |end| style + end);
+            self.gone.push_str(&rest[style..end]);
+            rest = &rest[end..];
+        }
         self.text = style + &self.text[start..];
         self.rest = Some((lead, hang));
         self.rows.clear();
@@ -821,7 +1106,7 @@ mod tests {
         let mut screen = Screen::new(12, 12);
         screen.say("```\nfor x in  range(3):\n    y\n```\nwords that wrap\n| a |     b |\n");
         let all = screen.all();
-        assert_eq!(all[1..4], ["for x in  ra", "nge(3):", "    y"]);
+        assert_eq!(all[1..4], ["  for x in", "range(3):", "      y"]);
         assert_eq!(all[5..], ["words that", "wrap", "| a |     b", "|"]);
         assert!(screen.terminal.screen().row_wrapped(1), "it has to copy as one line");
         assert!(!screen.terminal.screen().row_wrapped(5));
@@ -845,7 +1130,7 @@ mod tests {
     fn a_remark_does_not_split_a_line() {
         let mut screen = Screen::new(30, 8);
         screen.say("The answer is");
-        screen.canvas.insert("  Queued.\n");
+        screen.canvas.insert("  Queued.\n", Kind::Own);
         screen.say(" x.");
         assert_eq!(screen.all(), ["  Queued.", "", "The answer is x."]);
         screen.say("\n");
@@ -980,7 +1265,7 @@ mod tests {
                         count += 1;
                         text += &format!("w{count}{}", ["\n", " ", " ", "\t", " ", "\n\n", "\n```\n"][next(7)]);
                     }
-                    said += &text;
+                    said += &text.replace("```", "");
                     screen.canvas.push(&text, Kind::Answer);
                     let rows = 2 + next(12);
                     if step == 0 || next(3) > 0 {
@@ -1026,10 +1311,230 @@ mod tests {
     #[test]
     fn a_tab_fills_a_row_to_its_end() {
         let mut screen = Screen::new(20, 8);
-        screen.say(&format!("```\n{}\t{}\nafter", "a".repeat(17), "b".repeat(18)));
-        assert_eq!(screen.rows()[..4], ["```", &"a".repeat(17), &"b".repeat(18), "after"]);
+        screen.say(&format!("```\n{}\t{}\nafter", "a".repeat(15), "b".repeat(18)));
+        assert_eq!(screen.rows()[..4], ["", &format!("  {}", "a".repeat(15)), &"b".repeat(18), "  after"]);
         let rows: Vec<_> = screen.canvas.rows().map(|row| (row.shown.width, row.shown.joins)).collect();
         assert_eq!(rows[1..3], [(20, false), (18, true)]);
+    }
+
+    /// The color below a cell, and what is in it.
+    impl Screen {
+        fn ground(&self, row: u16, column: u16) -> vt100::Color {
+            self.terminal.screen().cell(row, column).unwrap().bgcolor()
+        }
+    }
+
+    const RESEARCH: &str = "## Result\n\n**The infimum is zero.** Take `x_n = 1/n`.\n\n```python\ndef f(n):\n\n    return 1 / n\n```\n\n\
+        | n | f(n) |\n|---|---:|\n| 1 | 1.0 |\n| 20 | 0.05 |\n\nSo |x| < 2 and a*b*c = 1.\n> quoted words that go on for a while\n";
+
+    const DRAWN: [&str; 22] = [
+        "Result",
+        "",
+        "The infimum is zero. Take",
+        "x_n = 1/n.",
+        "",
+        "  python",
+        "  def f(n):",
+        "",
+        "      return 1 / n",
+        "",
+        "",
+        "┌────┬──────┐",
+        "│  n │ f(n) │",
+        "╞════╪══════╡",
+        "│  1 │  1.0 │",
+        "│ 20 │ 0.05 │",
+        "└────┴──────┘",
+        "",
+        "So |x| < 2 and a*b*c = 1.",
+        "",
+        "│ quoted words that go on",
+        "│ for a while",
+    ];
+
+    /// However it arrives, and even if most of it has left the screen by the time that the rest comes.
+    #[test]
+    fn what_a_model_writes_is_drawn() {
+        let source = RESEARCH.replace("1.\n> ", "1.\n\n> ");
+        for height in [30, 9] {
+            for size in [1, 2, 3, 7, 1000] {
+                let mut screen = Screen::new(28, height);
+                let letters: Vec<char> = source.chars().collect();
+                letters.chunks(size).for_each(|piece| screen.say(&piece.iter().collect::<String>()));
+                assert_eq!(screen.all(), DRAWN, "{size} at once, {height} high");
+            }
+        }
+        let mut screen = Screen::new(28, 30);
+        screen.say(&source);
+        // The ground of a program reaches to the edge, and only there.
+        let code = screen.ground(5, 0);
+        assert!(code != vt100::Color::Default);
+        for row in 5..10 {
+            assert_eq!([screen.ground(row, 3), screen.ground(row, 27)], [code, code], "{row}");
+        }
+        for row in [4, 10, 11, 18] {
+            assert_eq!(screen.ground(row, 27), vt100::Color::Default, "{row}");
+        }
+        // Nobody gets blanks that nobody has written.
+        let text = screen.terminal.screen().contents();
+        assert!(text.contains("  def f(n):\n\n      return"), "{text:?}");
+    }
+
+    #[test]
+    fn a_question_has_a_ground_of_its_own() {
+        let mut screen = Screen::new(20, 12);
+        screen.canvas.push("› one that is longer\n\n  than a row\n", Kind::On(Ink::Said));
+        screen.canvas.gap();
+        screen.say("An answer.");
+        assert_eq!(screen.all(), ["› one that is longer", "", "  than a row", "", "An answer."]);
+        let said = screen.ground(0, 0);
+        for row in 0..3 {
+            assert!([0, 10, 19].iter().all(|column| screen.ground(row, *column) == said), "{row}");
+        }
+        assert!(said != vt100::Color::Default && screen.ground(3, 0) == vt100::Color::Default);
+        screen.canvas.is_dim = true;
+        screen.paint();
+        assert!(![said, vt100::Color::Default].contains(&screen.ground(1, 19)));
+    }
+
+    /// A program, a table and mathematics in every state, with other things in between, and windows of any size.
+    #[test]
+    fn nothing_drawn_gets_lost() {
+        let mut state = 21_u32;
+        let mut next = |most: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as usize % most
+        };
+        let bare = |text: &str| text.chars().filter(char::is_ascii_alphanumeric).collect::<String>();
+        for round in 0..500 {
+            let mut screen = Screen::new(16 + next(60), 4 + next(20));
+            let (mut said, mut count) = (String::new(), 0);
+            for _ in 0..12 {
+                let mut word = || {
+                    count += 1;
+                    format!("w{count:03}")
+                };
+                let block = match next(6) {
+                    0 => format!("**{} {}** *{}* `{}`\n", word(), word(), word(), word()),
+                    1 => format!("\n```\n{} {}\n\n  {}\n```\n", word(), word(), word()),
+                    2 => format!(
+                        "\n|{}|{}|\n|---|---|\n|{}|{}|\n|{}|{}|\n\n",
+                        word(),
+                        word(),
+                        word(),
+                        word(),
+                        word(),
+                        word()
+                    ),
+                    3 => format!("\n# {} {}\n- {} {}\n", word(), word(), word(), word()),
+                    4 => format!("\n> {} {} {} {}\n\n", word(), word(), word(), word()),
+                    _ => format!(
+                        "$$\n{} & {}\n$$\n{} ",
+                        word(),
+                        word(),
+                        (0..next(40)).map(|_| word() + " ").collect::<String>()
+                    ),
+                };
+                said += &block;
+                let letters: Vec<char> = block.chars().collect();
+                for piece in letters.chunks(1 + next(40)) {
+                    let count = 1 + next(4);
+                    screen.panel = Panel { over: next(count), ..panel(&vec!["=="; count]) };
+                    screen.say(&piece.iter().collect::<String>());
+                }
+            }
+            screen.panel = panel(&["=="]);
+            screen.canvas.end();
+            screen.paint();
+            assert_eq!(bare(&screen.all().concat()), bare(&said), "round {round}: {:#?}", screen.all());
+        }
+    }
+
+    /// After a new size a table can be there again from a line on that was there, and nothing is ever missing.
+    #[test]
+    fn a_table_survives_another_size() {
+        for height in [5, 8, 20] {
+            for to in [14, 30, 90] {
+                let mut screen = Screen::new(40, height);
+                let lines: String = (0..12).map(|line| format!("| line{line}. | some words about it |\n")).collect();
+                let (first, last) = lines.split_at(lines.find("| line9").unwrap());
+                screen.say(&format!("| a | b |\n|---|---|\n{first}"));
+                let mut above = Vec::new();
+                screen.drag(to, height + 2, &mut above);
+                screen.say(last);
+                screen.say("\nEnd\n");
+                let all = above.concat() + &screen.all().concat();
+                for line in 0..12 {
+                    assert!(all.contains(&format!("line{line}.")), "{height} high, to {to}: {line} in {all}");
+                }
+                assert!(all.ends_with("End"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_remark_does_not_split_a_table_or_a_program() {
+        let mut screen = Screen::new(30, 20);
+        screen.say("| a | b |\n|---|---|\n| 1 | 2 |\n");
+        screen.canvas.insert("  Queued.\n", Kind::Own);
+        screen.say("| 3 | 4 |\n\n```\na\n");
+        screen.canvas.insert("  Queued.\n", Kind::Own);
+        screen.say("b\n```\n");
+        let all = screen.all();
+        assert_eq!(all[..3], ["  Queued.", "", "┌───┬───┐"]);
+        assert!(all.contains(&"│ 3 │ 4 │".to_owned()), "{all:#?}");
+        assert!(!all.concat().contains('`'), "{all:#?}");
+    }
+
+    #[test]
+    fn a_table_goes_on_below_a_remark_when_its_beginning_has_left() {
+        let mut screen = Screen::new(30, 8);
+        screen.say("| n | word |\n|---|---|\n");
+        (0..20).for_each(|n| screen.say(&format!("| {n} | w{n} |\n")));
+        screen.say("| 20 | SEC");
+        screen.canvas.insert("  Queued.\n", Kind::Own);
+        screen.say("RET |\n| 21 | w21 |\n");
+        screen.canvas.insert("  Again.\n", Kind::Own);
+        screen.say("| 22 | w22 |\n\nafter **it**");
+        let all = screen.all();
+        let at = |part: &str| {
+            let found: Vec<_> =
+                all.iter().enumerate().filter(|(_, row)| row.contains(part)).map(|(at, _)| at).collect();
+            assert_eq!(found.len(), 1, "{part}: {all:#?}");
+            found[0]
+        };
+        let order = ["w19", "Queued.", "│ SECRET │", "w21", "Again.", "w22", "after it"].map(at);
+        assert!(order.is_sorted(), "{all:#?}");
+        assert!(!all.concat().contains('|'), "{all:#?}");
+    }
+
+    #[test]
+    fn mathematics_of_several_lines_keeps_its_stars() {
+        let source = "so \\[\na *b* c\n\\] and \\[\nd *e* f\n\\]\n\n\\(x\n*y* z\\)\n\n\\begin{align*}\na *b* &= c\n\\end{align*}\nnow *so*";
+        let mut screen = Screen::new(40, 30);
+        screen.say(source);
+        let all = screen.all().join("\n");
+        assert!(all.contains(source.strip_suffix("*so*").unwrap()), "{all}");
+        assert!(all.contains("now so"), "{all}");
+    }
+
+    #[test]
+    fn without_styles_the_marks_stay() {
+        let mut screen = Screen::new(40, 30);
+        screen.canvas = Canvas::new(40, 30, Look::Plain);
+        screen.say(RESEARCH);
+        let all = screen.all();
+        for part in [
+            "## Result",
+            "**The infimum is zero.**",
+            "```python",
+            "|  n | f(n) |",
+            "+====+======+",
+            "> quoted words that go on for a while",
+        ] {
+            assert!(all.iter().any(|row| row.contains(part)), "{part}: {all:#?}");
+        }
+        assert!(!screen.canvas.paint(&Panel::default()).contains(";2;"));
     }
 
     #[test]

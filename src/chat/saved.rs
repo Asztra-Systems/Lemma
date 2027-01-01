@@ -19,9 +19,13 @@ use crate::settings::{self, Choice};
 use crate::store::{self, Drafted, Held, More, Owned, Party, Refusal, Reopened, Run, Saved, Status, Store};
 use crate::turn::Reason;
 use crate::web::Web;
+use crate::workspace::{self, Scope, Shared, Workspace};
 
 /// What to do about questions that were queued and not sent.
 pub(super) const HELD: &str = "/resume sends what was held · /stop drops it";
+
+/// What people read once the model has seen something of theirs that no search may contain.
+const SEALED: &str = r#"{"event":"sealed"}"#;
 
 /// How much of a conversation is on the screen when it is opened.
 const SHOWN: u32 = 200;
@@ -412,7 +416,17 @@ impl Chat {
         let connection = self.connection.as_ref().expect("somebody pays");
         let mood = self.conversation.mood;
         let tool = self.tools(connection, mode);
-        let work = Work::begin_as(&mut self.conversation, message.text.clone(), tool, mode, &*connection.provider);
+        let scope = self.scope_for(connection, mode);
+        // What the model has read somewhere else is still in the conversation, and nobody looks there now.
+        let last =
+            self.open.as_ref().map(|open| store.workspace(&open.saved, None)).transpose().map_err(refused)?.flatten();
+        let is_here = |last: &Workspace| scope.as_ref().is_some_and(|scope| scope.project == last.project);
+        let has_left = last.as_ref().is_some_and(|last| last.has_read() && !is_here(last));
+        let mut work = Work::begin_as(&mut self.conversation, message.text.clone(), tool, mode, &*connection.provider);
+        work.workspace = scope.map(|scope| Shared::new(Workspace::after(&scope, last)));
+        if has_left {
+            self.conversation.note(workspace::ELSEWHERE);
+        }
         self.conversation.mood.sealed |= !web.is_on();
         let persist = mode == Mode::Persist;
         let (question, effort) = (message.question(persist, limits), connection.effort);
@@ -534,7 +548,7 @@ impl Chat {
     /// and what is to follow by then. If only a decision about a program is missing, this asks for it and goes on.
     fn work(&mut self, mut begun: Begun, mut queued: Vec<Message>) -> Result<(bool, Vec<Message>), Leave> {
         loop {
-            let (is_answered, is_asked, left) = self.work_on(begun, queued)?;
+            let (is_answered, is_asked, asked, left) = self.work_on(begun, queued)?;
             queued = left;
             if !is_asked {
                 return Ok((is_answered, queued));
@@ -543,6 +557,13 @@ impl Chat {
             while let Some(waiting) = self.compute.as_ref().and_then(|compute| compute.take_waiting()) {
                 if self.is_wanted(&waiting) && !self.ask_about(waiting)? {
                     self.note("The program was not started. /resume shows it again, and /stop ends this question.");
+                    return Ok((false, queued));
+                }
+            }
+            if let Some(asked) = asked {
+                self.decided = self.ask_about_files(&asked)?;
+                if self.decided.is_none() {
+                    self.note("Nothing was changed. /resume shows it again, and /stop ends this question.");
                     return Ok((false, queued));
                 }
             }
@@ -568,8 +589,13 @@ impl Chat {
         }
     }
 
-    /// Returns whether there is an answer, whether only a decision about a program is missing, and what is to follow.
-    fn work_on(&mut self, begun: Begun, queued: Vec<Message>) -> Result<(bool, bool, Vec<Message>), Leave> {
+    /// Returns whether there is an answer, whether only a decision is missing, the changes that it is about if it is about such, and
+    /// what is to follow.
+    fn work_on(
+        &mut self,
+        begun: Begun,
+        queued: Vec<Message>,
+    ) -> Result<(bool, bool, Option<String>, Vec<Message>), Leave> {
         let Begun { owned, work, mode, limits, amendments, earlier } = begun;
         let persist = mode == Mode::Persist;
         let (web, why_not) = self.reach(mode, &limits);
@@ -586,13 +612,14 @@ impl Chat {
                 // Nobody could tell what is left without knowing what they have used.
                 self.is_stale = true;
                 self.explain(&refused(code), Place::Conversation);
-                return Ok((false, false, queued));
+                return Ok((false, false, None, queued));
             }
         };
+        let desk = self.desk(&work, mode).map(Arc::new);
         let connection = self.connection.as_mut().expect("somebody pays");
         self.paper.aside("\n");
         let number = self.paper.live.map_or(0, |live| {
-            let (tools, computes) = (connection.traits.tools, self.compute.is_some());
+            let (tools, computes) = (connection.traits.tools, self.compute.is_some() || desk.is_some());
             live.set_menu(menu_during(tools, mode == Mode::Native, has_web, computes, team.is_some()));
             let number = live.begin(control.clone(), persist || mode == Mode::Native);
             live.set_helper(team.as_ref().and_then(|team| team.sight()).as_ref());
@@ -607,6 +634,8 @@ impl Chat {
             is_native: mode == Mode::Native,
             home: self.services.as_ref().map(|services| services.home.clone()),
             compute: self.compute.clone(),
+            desk: desk.clone(),
+            permission: self.permission,
             team: team.clone(),
             consent: self.consent.clone(),
             limits: allowed(&self.preset, connection),
@@ -635,6 +664,7 @@ impl Chat {
             own: connection.checker.map(|own| own as _),
             compute: compute.as_deref(),
             team: team.as_deref().map(|team| team as _),
+            files: desk.as_deref(),
         };
         let answerer = (&mut *connection.provider as _, Some(&kit as _));
         let mut unsent = 0;
@@ -643,7 +673,18 @@ impl Chat {
             if let Some(report) = &mut report {
                 report.take(&event);
             }
-            lock(&transcript).show(event);
+            let is_hosted = matches!(event, Event::Hosted(_));
+            let change = match event {
+                Event::Hosted(event) => desk.as_ref().and_then(|desk| desk.take_change(event)),
+                _ => None,
+            };
+            let mut shown = lock(&transcript);
+            shown.show(event);
+            change.iter().for_each(|change| shown.change(change));
+            drop(shown);
+            if is_hosted && has_web && desk.as_ref().is_some_and(|desk| desk.has_just_closed_the_web()) {
+                lock(&transcript).show(Event::Hosted(SEALED));
+            }
         };
         let mut outcome = recorder.work(&mut self.conversation, work, answerer, &control, show);
         // Whatever has happened, nobody works on alone.
@@ -655,6 +696,7 @@ impl Chat {
             compute.on_begin(None);
         }
         let mut typed = self.keyboard.release();
+        self.permission = typed.permission;
         // The recorder can have been done before it heard of these.
         self.withdrawn.append(&mut typed.withdrawn);
         let (mut unsaved, dropped) = recorder.unsaved();
@@ -791,7 +833,8 @@ impl Chat {
         // Stop and Pause can also come after the last words of an answer.
         // A helper that had to ask something then has nobody left whom the answer could help.
         self.is_answered = is_answer && !outcome.is_lost && !grant.stopped && !control.is_held();
-        Ok((self.is_answered, is_asked, typed.queued))
+        let asked = desk.and_then(|desk| desk.take_asked()).filter(|_| is_asked);
+        Ok((self.is_answered, is_asked, asked, typed.queued))
     }
 
     /// Whether somebody still waits for a decision about this. A helper does not go on if the user has added something to the
@@ -891,7 +934,22 @@ impl Chat {
         let tool = self.tools(connection, mode);
         let reopened = store.extend(run, &open.saved, tool, connection.effort, None, more).map_err(refused)?;
         self.conversation = reopened.conversation;
-        let Reopened { owned, work, limits, amendments, .. } = reopened;
+        let Reopened { owned, mut work, limits, amendments, .. } = reopened;
+        let scope = self.scope_for(connection, mode);
+        let is_here = |before: &Shared, scope: &Scope| before.get().project == scope.project;
+        work.workspace = match (work.workspace.take(), scope) {
+            (Some(before), Some(scope)) if is_here(&before, &scope) => {
+                before.get().reopen(scope.permission, self.decided);
+                Some(before)
+            }
+            (before, scope) => {
+                if before.is_some_and(|before| before.get().has_read()) {
+                    self.conversation.note(workspace::ELSEWHERE);
+                }
+                scope.map(|scope| Shared::new(Workspace::new(&scope)))
+            }
+        };
+        self.decided = None;
         let earlier = Some(work.counts().0);
         Ok(Begun { owned, work, mode, limits, amendments, earlier })
     }

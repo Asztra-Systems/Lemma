@@ -296,7 +296,7 @@ pub fn roll<E>(
     let is_needed = |tool: &Tool| {
         ![REPORT.name, NOTE.name, RECALL.name].contains(&tool.name)
             && !compute::is_own(tool.name)
-            && (is_served(tool) || workspace::spec(tool.name).is_none())
+            && (is_served(tool) || workspace::spec(tool.name).is_none() && workspace::own_spec(tool.name).is_none())
     };
     let tools: Vec<Tool> = conversation
         .active()

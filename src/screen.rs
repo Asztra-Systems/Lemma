@@ -22,6 +22,51 @@ pub enum Look {
     Light,
 }
 
+/// Ends all styling.
+pub const RESET: &str = "\x1b[0m";
+
+/// What a part of the conversation is, for whoever gives it a color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    /// The words of a person and the ground below them.
+    Said,
+    /// A program and the ground below it, and what it is written in.
+    Code,
+    Label,
+    /// Lines that are new, that are gone, and what stands before them.
+    New,
+    Gone,
+    NewMark,
+    GoneMark,
+    Same,
+    Title,
+    Section,
+    Bold,
+    Italic,
+    Underline,
+    /// Code within a line.
+    Inline,
+    Quote,
+    /// What stands in front of every row of that, as it is.
+    Edge,
+    /// What a point in a list begins with.
+    Mark,
+    Quiet,
+    /// Something has not come to what it was for.
+    Trouble,
+    Keyword,
+    Text,
+    Number,
+    Remark,
+}
+
+impl Ink {
+    /// The heading at this depth, if it is not the title.
+    pub fn heading(depth: usize) -> Self {
+        if depth == 2 { Self::Section } else { Self::Bold }
+    }
+}
+
 /// Whether a terminal that could show more than lines is asked to. Some screen readers follow lines better.
 pub fn is_live() -> bool {
     let set = |name| std::env::var(name).unwrap_or_default();
@@ -84,6 +129,42 @@ impl Look {
         }
     }
 
+    /// What the terminal has to be told for this. A ground always comes with the color of its letters, because nobody knows for
+    /// sure what the terminal would take. New and gone are lavender and amber, which everybody can tell apart.
+    pub fn ink(self, ink: Ink) -> &'static str {
+        let (dark, light) = match ink {
+            Ink::Said => ("\x1b[38;2;232;229;242;48;2;49;46;62m", "\x1b[38;2;40;36;56;48;2;236;232;249m"),
+            Ink::Code => ("\x1b[38;2;222;220;230;48;2;30;29;37m", "\x1b[38;2;44;42;54;48;2;245;244;249m"),
+            Ink::Label => ("\x1b[38;2;140;135;160;48;2;30;29;37m", "\x1b[38;2;120;114;140;48;2;245;244;249m"),
+            Ink::New => ("\x1b[38;2;228;222;252;48;2;44;38;70m", "\x1b[38;2;46;34;92;48;2;229;222;253m"),
+            Ink::Gone => ("\x1b[38;2;250;224;190;48;2;62;42;20m", "\x1b[38;2;92;50;4;48;2;253;233;205m"),
+            Ink::NewMark => ("\x1b[38;2;199;184;247;48;2;44;38;70m", "\x1b[38;2;112;84;208;48;2;229;222;253m"),
+            Ink::GoneMark => ("\x1b[38;2;240;176;96;48;2;62;42;20m", "\x1b[38;2;176;96;8;48;2;253;233;205m"),
+            Ink::Same => ("\x1b[38;2;170;167;182m", "\x1b[38;2;96;92;110m"),
+            Ink::Title => ("\x1b[1;4;38;2;199;184;247m", "\x1b[1;4;38;2;139;116;224m"),
+            Ink::Section => ("\x1b[1;38;2;199;184;247m", "\x1b[1;38;2;139;116;224m"),
+            // Many terminals make these letters brighter and not thicker, and on a light ground that would be less than the others.
+            Ink::Bold => ("\x1b[1m", "\x1b[1;38;2;18;14;34m"),
+            Ink::Italic => ("\x1b[3m", "\x1b[3m"),
+            Ink::Underline => ("\x1b[4m", "\x1b[4m"),
+            Ink::Inline => ("\x1b[38;2;222;213;250;48;2;44;42;56m", "\x1b[38;2;78;58;160;48;2;240;237;250m"),
+            Ink::Quote => ("\x1b[3m", "\x1b[3m"),
+            Ink::Edge => ("\x1b[38;2;199;184;247m│ \x1b[0m", "\x1b[38;2;139;116;224m│ \x1b[0m"),
+            Ink::Mark => ("\x1b[38;2;199;184;247m", "\x1b[38;2;139;116;224m"),
+            Ink::Quiet => ("\x1b[2m", "\x1b[38;2;110;110;118m"),
+            Ink::Trouble => ("\x1b[38;2;224;168;100m", "\x1b[38;2;168;92;8m"),
+            Ink::Keyword => ("\x1b[38;2;190;172;250m", "\x1b[38;2;108;80;204m"),
+            Ink::Text => ("\x1b[38;2;226;196;150m", "\x1b[38;2;150;88;16m"),
+            Ink::Number => ("\x1b[38;2;150;194;232m", "\x1b[38;2;24;100;160m"),
+            Ink::Remark => ("\x1b[38;2;134;130;150m", "\x1b[38;2;124;120;138m"),
+        };
+        match self {
+            Self::Plain => "",
+            Self::Dark => dark,
+            Self::Light => light,
+        }
+    }
+
     fn lavender(self) -> Option<&'static str> {
         match self {
             Self::Plain => None,
@@ -96,6 +177,17 @@ impl Look {
     /// Lemma's own words, with separators that this look allows.
     pub fn own(self, text: &str) -> String {
         if self == Self::Plain { text.replace(" · ", " - ") } else { text.to_owned() }
+    }
+
+    /// What somebody has done, in one line: first who that was, then quietly what, unless it has come to nothing.
+    pub fn activity(self, line: &str, is_fine: bool) -> String {
+        if self == Self::Plain {
+            return line.to_owned();
+        }
+        let who = ["Files", "Python", "C++", "CaDiCaL", "Lean"].into_iter().find(|who| line.starts_with(who));
+        let (who, rest) = line.split_at(who.map_or(0, str::len));
+        let rest = if is_fine { self.dim(rest) } else { format!("{}{rest}{RESET}", self.ink(Ink::Trouble)) };
+        if who.is_empty() { rest } else { format!("{}{who}{RESET}{rest}", self.ink(Ink::Mark)) }
     }
 
     fn styled(self, code: &str, text: &str) -> String {
@@ -411,7 +503,7 @@ pub fn allowance(grant: &Grant, now: Instant, requests: u32, spent: i64) -> Vec<
     parts
 }
 
-fn time_of(seconds: u64) -> String {
+pub fn time_of(seconds: u64) -> String {
     let (number, unit) = match seconds {
         seconds if seconds > 0 && seconds.is_multiple_of(3_600) => (seconds / 3_600, "hour"),
         seconds if seconds > 0 && seconds.is_multiple_of(60) => (seconds / 60, "minute"),

@@ -61,6 +61,9 @@ mod experiments;
 #[path = "connections/failures.rs"]
 mod failures;
 #[cfg(windows)]
+#[path = "connections/folder.rs"]
+mod folder;
+#[cfg(windows)]
 #[path = "connections/helped.rs"]
 mod helped;
 #[cfg(windows)]
@@ -193,16 +196,16 @@ fn run_tests() -> i32 {
         claude::TESTS.iter().chain(panels::TESTS).chain(helpers::TESTS).chain(isolated::TESTS).chain(reviews::TESTS),
     );
     #[cfg(windows)]
-    tests.extend(compute::TESTS);
+    tests.extend(compute::TESTS.iter().chain(folder::TESTS));
     #[cfg(windows)]
     match compute::pack() {
         Some(_) => {
             tests.extend(compute::REAL.iter().chain(packages::REAL).chain(artifacts::REAL).chain(evidence::REAL));
-            tests.extend(account::REAL);
+            tests.extend(account::REAL.iter().chain(folder::REAL));
         }
         None => {
             let count = compute::REAL.len() + packages::REAL.len() + artifacts::REAL.len() + evidence::REAL.len();
-            let count = count + account::REAL.len();
+            let count = count + account::REAL.len() + folder::REAL.len();
             println!("{count} tests need programs that really run, see compute.rs");
         }
     }
@@ -212,16 +215,31 @@ fn run_tests() -> i32 {
         None => println!("{} tests need a package with the solver, see sat.rs", sat::REAL.len() + helped::REAL.len()),
     }
     #[cfg(windows)]
+    if packages::real_packages().and(cpp::real_tools()).and(compute::pack()).is_some() {
+        tests.extend(folder::WHOLE);
+    }
+    #[cfg(windows)]
     match packages::real_packages().and(compute::pack()) {
         Some(_) => tests.extend(packages::SCIENCE),
         None => println!("{} tests need the real packages, see packages.rs", packages::SCIENCE.len()),
     }
     #[cfg(windows)]
     match cpp::real_tools().and(compute::pack()) {
-        Some(_) => tests.extend(cpp::REAL.iter().chain(libraries::REAL).chain(sources::REAL).chain(account::COMPILED)),
+        Some(_) => tests.extend(
+            cpp::REAL
+                .iter()
+                .chain(libraries::REAL)
+                .chain(sources::REAL)
+                .chain(account::COMPILED)
+                .chain(folder::COMPILED),
+        ),
         None => println!(
             "{} tests need the C++ compiler, see cpp.rs",
-            cpp::REAL.len() + libraries::REAL.len() + sources::REAL.len() + account::COMPILED.len()
+            cpp::REAL.len()
+                + libraries::REAL.len()
+                + sources::REAL.len()
+                + account::COMPILED.len()
+                + folder::COMPILED.len()
         ),
     }
     #[cfg(windows)]

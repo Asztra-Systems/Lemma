@@ -24,7 +24,14 @@ fn main() {
         #[cfg(windows)]
         Some("chat") => {
             let home = std::env::var_os("LEMMA_HOME").unwrap().into();
-            lemma::chat::run(Some(connection(Arc::new(Mutex::new(Duration::ZERO)))), home, None, id().as_deref(), None)
+            lemma::chat::run(
+                Some(connection(Arc::new(Mutex::new(Duration::ZERO)))),
+                home,
+                None,
+                id().as_deref(),
+                None,
+                None,
+            )
         }
         #[cfg(windows)]
         Some("redirect") => redirect(),

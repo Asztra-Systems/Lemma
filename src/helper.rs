@@ -658,6 +658,7 @@ fn kit<'a>(connection: &'a Connection, compute: Option<&'a Compute>) -> Kit<'a> 
         own: connection.checker.map(|own| own as _),
         compute: compute.filter(|_| connection.traits.tools),
         team: None,
+        files: None,
     }
 }
 
@@ -701,6 +702,7 @@ impl Job {
             own: self.connection.checker.map(|own| own as _),
             compute: self.compute.as_deref().filter(|_| self.connection.traits.tools),
             team: None,
+            files: None,
         };
         let answerer = (&mut *self.connection.provider as _, Some(&kit as _));
         let outcome = self.recorder.work(&mut conversation, work, answerer, &control, &mut |event| hub.hear(&event));
@@ -1927,7 +1929,7 @@ mod tests {
         /// Has whoever leads do what this script says.
         fn lead(&self, team: &Team, play: &Play) -> Outcome {
             let (mut conversation, work) = self.begun.take().expect("somebody has done this already");
-            let kit = Kit { own: None, compute: None, team: Some(team) };
+            let kit = Kit { own: None, compute: None, team: Some(team), files: None };
             let answerer = (&mut Player(play.clone()) as _, Some(&kit as _));
             self.recorder.work(&mut conversation, work, answerer, &self.control, &mut |_| {})
         }
@@ -2310,6 +2312,8 @@ mod tests {
         let go = world.play.held("FOUND");
         let team = world.team();
         world.explore(&team);
+        // One that has not asked anything yet would end by itself, before what belongs to it is put back below.
+        world.play.has_begun();
         let helper = world.helpers().remove(0);
         let (started, is_started) = channel();
         let mut desk = team.0.desk();

@@ -1,7 +1,7 @@
 # Builds the Lemma that can compute: lemma.exe, its helper and its Python, in a new folder.
 #
 #   exec\package.ps1 -Python <the archive named below> -Out <new folder> [-Sat <folder>] [-KeyOnly]
-#       [-Profile release|dev]
+#       [-Profile release|dev] [-Sign <script>]
 #
 # The three belong together. lemma.exe contains the SHA-256 of the helper and of the list of all files of Python, and it starts
 # nothing else. So they are built in this order, and a part of another build does not work with it. Cargo would give both
@@ -9,15 +9,20 @@
 #
 # -Sat is a folder that sat.ps1 has made. It belongs to them in the same way. Without it lemma.exe has no solver for
 # formulas.
+#
+# -Sign signs what is built here, see sign.ps1. A signature changes a file, so each of them is signed before its SHA-256 goes into
+# another one, and lemma.exe comes last. What is built is compared with what is known before that.
 param(
     [Parameter(Mandatory)] [string] $Python,
     [Parameter(Mandatory)] [string] $Out,
     [string] $Sat,
+    [string] $Sign,
     [switch] $KeyOnly,
     [ValidateSet('release', 'dev')] [string] $Profile = 'release'
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'list.ps1')
+. (Join-Path $PSScriptRoot 'sign.ps1')
 
 # https://github.com/astral-sh/python-build-standalone/releases/download/20261215/ and this name.
 $name = 'cpython-3.14.11+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz'
@@ -79,6 +84,7 @@ if ($Sat) {
     $Sat = (Resolve-Path -LiteralPath $Sat).Path.TrimEnd('\')
     Assert-Sat $Sat
 }
+if ($Sign) { $Sign = (Resolve-Path -LiteralPath $Sign).Path }
 if (Test-Path -LiteralPath $Out) { throw 'The folder has to be a new one.' }
 $out = (New-Item -ItemType Directory $Out).FullName
 $archive = (Resolve-Path -LiteralPath $Python).Path
@@ -131,6 +137,7 @@ try {
     & rustc @words
     if ($LASTEXITCODE -ne 0) { throw 'The library without windows could not be built.' }
     Get-ChildItem -File -LiteralPath $windowless | Where-Object Name -ne 'user32.dll' | Remove-Item -Force
+    if ($Sign) { Invoke-Sign $Sign $built }
     'gdi32', 'shell32', 'ole32' | ForEach-Object { Copy-Item -LiteralPath $built (Join-Path $windowless "$_.dll") }
     # Their names tell nobody anything, so Lemma looks them up without a question.
     Copy-Item -LiteralPath 'exec\known-packages.txt' $runtime
@@ -146,7 +153,13 @@ try {
         Copy-Item -Recurse -LiteralPath $Sat $solver
         # What counts is what has arrived.
         Assert-Sat $solver
-        Copy-Item -LiteralPath 'exec\sat\sat.txt' $solver
+        if ($Sign) {
+            # These are no longer the files that everybody gets from the sources, so their list has to be a new one too.
+            Invoke-Sign $Sign (Join-Path $solver 'cadical.exe'), (Join-Path $solver 'cake_lpr.exe')
+            [IO.File]::WriteAllText((Join-Path $solver 'sat.txt'), (Get-List $solver))
+        } else {
+            Copy-Item -LiteralPath 'exec\sat\sat.txt' $solver
+        }
         $env:LEMMA_SAT_SHA256 = Get-Sum (Join-Path $solver 'sat.txt')
     }
 
@@ -154,6 +167,7 @@ try {
     $beside = (New-Item -ItemType Directory (Join-Path $out 'exec')).FullName
     $helper = Join-Path $beside 'lemma-exec.exe'
     Copy-Item -LiteralPath (Join-Path $from 'lemma-exec.exe') $helper
+    if ($Sign) { Invoke-Sign $Sign $helper }
 
     $env:LEMMA_EXEC_SHA256 = Get-Sum $helper
     $env:LEMMA_RUNTIME_SHA256 = Get-Sum (Join-Path $runtime 'runtime.txt')
@@ -176,6 +190,7 @@ try {
         }
     }
     Copy-Item -LiteralPath (Join-Path $from 'lemma.exe') $out
+    if ($Sign) { Invoke-Sign $Sign (Join-Path $out 'lemma.exe') }
     'LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.txt' | ForEach-Object { Copy-Item -LiteralPath $_ $out }
     Copy-Item -LiteralPath 'exec\THIRD-PARTY-NOTICES.txt' $beside
     [ordered]@{ helper = $env:LEMMA_EXEC_SHA256; runtime = $env:LEMMA_RUNTIME_SHA256; sat = $env:LEMMA_SAT_SHA256 } |

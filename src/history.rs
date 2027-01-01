@@ -234,6 +234,8 @@ pub fn delete(services: &Services, demo: bool, id: &str, insist: bool) -> i32 {
         }
         let mut text = format!("Deleted {id}. No account or key was touched.\n");
         let left = store.delete(&saved, insist)?;
+        // What it has changed in folders stays there. Only what it was before goes.
+        let _ = crate::files::forget(home, &saved.id);
         if left > 0 {
             let verb = if left == 1 { "stays" } else { "stay" };
             text += &format!("{} without a known end {verb} on record.\n", screen::count(left, "request"));

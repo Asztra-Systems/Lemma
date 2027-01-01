@@ -513,7 +513,8 @@ CaDiCaL and cake_lpr, if this package has them: sat\THIRD-PARTY-NOTICES.txt.
 Microsoft's C runtime
 --------------------------------------------------------------------------------
 
-lemma.exe and exec\lemma-exec.exe are linked with the static C runtime of Visual C++, and the folder python has
-vcruntime140.dll and vcruntime140_1.dll. All of that is Distributable Code of Microsoft, copyright (c) Microsoft Corporation,
-and not under the license of Lemma. Whoever passes it on keeps to the terms of Visual Studio for such code and asks the same of
-whoever gets it: https://visualstudio.microsoft.com/license-terms/
+lemma.exe and exec\lemma-exec.exe are linked with the static C runtime of Visual C++ and of the Windows SDK, and the folder
+python has vcruntime140.dll and vcruntime140_1.dll, unchanged and with the signature of Microsoft. All of that is copyright (c)
+Microsoft Corporation and not under the license of Lemma. Microsoft has terms for passing on such code with a program, which
+they call Distributable Code. Whoever passes it on keeps to them and asks the same of whoever gets it:
+https://visualstudio.microsoft.com/license-terms/ and https://learn.microsoft.com/en-us/legal/windows-sdk/redist

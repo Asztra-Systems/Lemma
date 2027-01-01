@@ -17,7 +17,7 @@ pub mod place;
 pub mod supervise;
 mod wire;
 
-pub use job::{consult, is_elevated, system};
+pub use job::{consult, is_elevated, memory, system};
 
 use std::time::Duration;
 
@@ -42,6 +42,11 @@ pub struct Plan {
     pub directory: String,
     pub limits: Limits,
 }
+
+/// The longest that anything can go on, and how much processor time it can use by then. Lemma decides about everything below
+/// that, for each kind of work.
+const LONGEST_MS: u64 = 86_400_000;
+const MOST_CPU_MS: u64 = 2 * LONGEST_MS;
 
 /// What an execution may use. Windows itself keeps to the number of processes and to the memory. Lemma watches the rest and
 /// ends the program soon after it has gone too far.
@@ -186,8 +191,8 @@ impl Plan {
             && self.arguments.len() <= 64
             && self.arguments.iter().all(|argument| !argument.contains('\0'))
             && self.arguments.iter().map(String::len).sum::<usize>() <= 16_000
-            && (1..=3_600_000).contains(&limits.wall_ms)
-            && (1..=3_600_000).contains(&limits.cpu_ms)
+            && (1..=LONGEST_MS).contains(&limits.wall_ms)
+            && (1..=MOST_CPU_MS).contains(&limits.cpu_ms)
             && ((16 << 20)..=(8 << 30)).contains(&limits.memory)
             && (1..=64).contains(&limits.processes)
             && (1..=(16 << 20)).contains(&limits.output)
@@ -256,6 +261,8 @@ mod tests {
             ("a directory elsewhere", |plan| plan.directory = r"C:\x\in".into()),
             ("a zero", |plan| plan.arguments.push("a\0b".into())),
             ("no time", |plan| plan.limits.wall_ms = 0),
+            ("more than a day", |plan| plan.limits.wall_ms = 86_400_001),
+            ("more than two processors for a day", |plan| plan.limits.cpu_ms = 172_800_001),
             ("much memory", |plan| plan.limits.memory = 9 << 30),
             ("an odd name", |plan| plan.id = r"..\a".into()),
         ] {
@@ -263,6 +270,9 @@ mod tests {
             spoil(&mut plan);
             assert!(!plan.is_valid(), "{name}");
         }
+        let mut long = plan();
+        (long.limits.wall_ms, long.limits.cpu_ms, long.limits.memory) = (86_400_000, 172_800_000, 8 << 30);
+        assert!(long.is_valid());
         let odd = r#"{"id":"a","program":"C:\\r\\p.exe","arguments":[],"readable":[],"writable":[],"directory":"","limits":{},"network":true}"#;
         assert!(serde_json::from_str::<Plan>(odd).is_err());
     }

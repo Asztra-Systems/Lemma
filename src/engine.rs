@@ -788,6 +788,21 @@ pub trait Tools: Send + Sync {
         None
     }
 
+    /// Something of the user has come to the model this way that must not get into any search.
+    fn is_private(&self) -> bool {
+        false
+    }
+
+    /// What the model has to know for as long as this lasts, if it is not among these.
+    fn standing(&self, _: &[Item]) -> Option<String> {
+        None
+    }
+
+    /// How much one program can have, if it can run any.
+    fn ceiling(&self) -> Option<crate::compute::Ceiling> {
+        None
+    }
+
     /// What was worked out for the question so far, as JSON.
     fn findings(&self) -> Option<String> {
         None
@@ -1925,7 +1940,7 @@ pub fn go_on(
     let keep = |conversation: &mut Conversation, work: &Work, turned_out: &mut Option<Settled>, sends, ends| {
         let Some(journal) = journal else { return Ok(()) };
         // Whatever comes from here on is said without the web, also if no other request ever contains it.
-        conversation.mood.sealed |= !control.grant().web.is_on();
+        conversation.mood.sealed |= !control.grant().web.is_on() || checker.is_some_and(Tools::is_private);
         let (items, mood, frame) = (conversation.unkept(), conversation.mood, &conversation.frame);
         let (grant, settled) = (&control.grant(), turned_out.as_ref());
         journal.keep(&Entry { items, mood, frame, work, grant, settled, sends, ends })?;
@@ -2036,7 +2051,8 @@ pub fn go_on(
                 let is_at_end = control.has_company() && !grant.persist && number >= grant.requests && !work.is_halfway;
                 let owes_words = is_idle || is_at_end;
                 // Whatever was said without the web keeps it away from here on, whoever allows it later.
-                conversation.mood.sealed |= !grant.web.is_on();
+                let standing = checker.and_then(|checker| checker.standing(conversation.active()));
+                conversation.mood.sealed |= !grant.web.is_on() || checker.is_some_and(Tools::is_private);
                 let allows = |web: Web| {
                     let is_kept_away = work.is_native || owes_words || conversation.mood.sealed;
                     // Nobody can say what a request with searches costs at most, so a limit in dollars could not hold.
@@ -2077,6 +2093,7 @@ pub fn go_on(
                 // In a new window it can come after all.
                 let longest = LAST_ONE.len().max(LAST_OF_ALL.len()) + ANSWER_ALONE.len();
                 coming += if is_last { longest as u64 } else { 0 };
+                coming += standing.map_or(0, |note| note.len() as u64);
                 coming += if conversation.is_told_to_end() { MORE_AGAIN.len() as u64 } else { 0 };
                 let served = checker.map(Tools::tools).unwrap_or_default();
                 let task =
@@ -2097,7 +2114,10 @@ pub fn go_on(
                     work.handled.retain(|call| !may_repeat(call) || has_result(conversation, &call.id));
                 }
                 // If the earlier window was not all here, nobody has seen these in it. The user can also have allowed more.
-                for note in crate::compute::untold(conversation.active(), &served) {
+                for note in crate::compute::untold(conversation.active(), &served, checker.and_then(Tools::ceiling)) {
+                    conversation.note(&note);
+                }
+                if let Some(note) = checker.and_then(|checker| checker.standing(conversation.active())) {
                     conversation.note(&note);
                 }
                 for tool in served {

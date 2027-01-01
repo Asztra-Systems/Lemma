@@ -7,10 +7,12 @@ use serde_json::{Map, Value, json};
 
 use super::lab::Kept;
 use super::local::{Compute, DISK, FILES};
+use super::project::say;
 use super::sandbox::{Raised, Ran, Status};
-use super::{PYTHON, Shown, Trouble, unavailable, words};
+use super::{PYTHON, RUN_FILE, Shown, Trouble, unavailable, words};
 use crate::cancel::lock;
 use crate::engine::Reply;
+use crate::files::Placed;
 
 /// So much of what a program prints goes to the model, most of it from the beginning.
 const TOLD: [usize; 2] = [16 << 10, 8 << 10];
@@ -38,6 +40,12 @@ pub struct Printed {
     /// What was kept of it, and what was not, each with the reason.
     pub kept: Vec<Kept>,
     pub missing: Vec<(String, &'static str)>,
+    /// The program is this file of somebody's folder.
+    pub file: Option<String>,
+    /// What has come from it into the folder, or could not.
+    pub placed: Vec<Placed>,
+    /// What it has written there besides, and what is gone for that reason.
+    pub others: Vec<String>,
     /// Why there is no record of it.
     pub unrecorded: Option<&'static str>,
 }
@@ -272,6 +280,20 @@ impl Compute {
         if let Some(said) = end.said {
             told.insert("pip".into(), said.into());
         }
+        if let Some(file) = printed.file {
+            event["tool"] = RUN_FILE.name.into();
+            event["language"] = if tool == PYTHON.name { "python" } else { "cpp" }.into();
+            event["file"] = file.into();
+        }
+        if !printed.placed.is_empty() {
+            let (written, placed, unplaced) = say(&printed.placed);
+            told.insert("written".into(), written);
+            (event["placed"], event["unplaced"]) = (placed.into(), unplaced.into());
+        }
+        if !printed.others.is_empty() {
+            let about = "It has written these as well, and they are gone. Name in `outputs` what shall stay.";
+            told.insert("not_saved".into(), json!({"files": printed.others, "about": about}));
+        }
         if let Some(why) = printed.unrecorded {
             event["unrecorded"] = why.into();
         }
@@ -306,7 +328,12 @@ impl Compute {
         let words = words(&serde_json::from_value(event.clone()).unwrap_or_default());
         let printed = [stdout, stderr].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
         let output = Value::Object(told).to_string();
-        lock(&self.common).last = Some(Shown { code: code.to_owned(), words, printed });
+        let language = match tool {
+            tool if tool == PYTHON.name => "python",
+            tool if tool == super::CPP.name => "cpp",
+            _ => "",
+        };
+        lock(&self.common).last = Some(Shown { language, code: code.to_owned(), words, printed });
         let mut state = lock(&self.state);
         // An error can be what somebody was looking for, such as a case that refutes a claim, and so can what was printed before
         // the time was over. The same again after a change to the program is nothing new.

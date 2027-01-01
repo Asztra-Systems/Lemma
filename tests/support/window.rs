@@ -57,7 +57,9 @@ impl Window {
 
     #[track_caller]
     pub fn until(&mut self, what: &str, condition: impl Fn(&Self) -> bool) {
-        for _ in 0..2000 {
+        // A file that is in use is waited for, and sometimes more than once.
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(60) {
             if condition(self) {
                 return;
             }

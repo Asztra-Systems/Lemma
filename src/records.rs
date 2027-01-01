@@ -359,7 +359,11 @@ mod here {
                     lines.push(line("File", archive.content(&one.hash).display().to_string()));
                 }
                 match one.job {
-                    Some(key) => lines.push(line("Made by", brief(&archive.job(key).map_err(Trouble::new)?))),
+                    Some(key) => {
+                        let job = archive.job(key).map_err(Trouble::new)?;
+                        lines.push(line("Made by", brief(&job)));
+                        lines.extend(file_lines(&job, Some(&one.name)));
+                    }
                     None => lines.push(line("Made by", "nobody here. You have brought it.")),
                 }
                 for (job, role) in archive.used_in(&one).map_err(Trouble::new)? {
@@ -406,6 +410,7 @@ mod here {
                 lines.push(line("Took", took(&one)));
                 lines.push(line("Belongs to", place(&one)));
                 lines.push(line("With", with(&one.environment)));
+                lines.extend(file_lines(&one, None));
                 lines.extend(lean_lines(&one));
                 lines.extend(read_lines(&archive, &one)?);
                 lines.extend(solver_lines(&one));
@@ -556,6 +561,32 @@ mod here {
             LEAN_CHECK => "a proof in Lean and its two checkers".into(),
             checker => format!("Lemma's checker {checker}"),
         }
+    }
+
+    /// For a program that was a file in somebody's folder: which one, with what, and where its results have gone. The files there can
+    /// have changed since, and these are the hashes of what has run.
+    fn file_lines(job: &Job, left: Option<&str>) -> Vec<String> {
+        let project = &job.parameters["project"];
+        let Some(file) = project["file"].as_str() else { return Vec::new() };
+        let mut lines = vec![line("Program", format!("{} in the folder of the conversation", escape(file)))];
+        if project["arguments"].as_array().is_some_and(|all| !all.is_empty()) {
+            lines.push(line("Arguments", escape(&project["arguments"].to_string())));
+        }
+        for one in project["files"].as_array().into_iter().flatten().filter(|_| left.is_none()) {
+            lines.push(line("Was there", format!("{}, SHA-256 {}", escape(text(&one[0])), text(&one[1]))));
+        }
+        for one in project["into"].as_array().into_iter().flatten() {
+            if left.is_none_or(|name| one[0] == name) {
+                lines.push(line("Written to", escape(text(&one[1]))));
+            }
+        }
+        lines
+    }
+
+    /// Whether this is a way to a source file below some folder.
+    fn is_source_path(name: &str) -> bool {
+        let is_part = |part: &str| !part.is_empty() && !part.ends_with(['.', ' ']) && !part.contains([':', '\\', '\0']);
+        name.split('/').all(is_part) && !name.ends_with(".exe")
     }
 
     /// What has read a proof, and how somebody else can do the same. Nothing for everything that is no proof.
@@ -1055,7 +1086,7 @@ mod here {
                 for one in sources.iter().flatten() {
                     // They have to be called as they were, or none of them finds another one.
                     let [file, text] = ["name", "text"].map(|key| one[key].as_str().unwrap_or_default());
-                    if is_name(file) {
+                    if is_name(file) || job.parameters["project"].is_object() && is_source_path(file) {
                         programs.insert(format!("{name}/{file}"), text.to_owned());
                     }
                 }
@@ -1239,6 +1270,19 @@ mod here {
         if !programs.is_empty() {
             text += "\nTo carry out a program again is more than a check, and it needs more. Read it before you do that, and run it where it\n\
                 can do no harm. It gets the paths of the files that it reads, in the order of record.json, and then of those that it writes.\n";
+        }
+        let projects: Vec<_> = programs.iter().filter(|job| job.parameters["project"].is_object()).collect();
+        if !projects.is_empty() {
+            text += "Some of them were files of a folder, and worked in a copy of it. Put them and the files that `project` in record.json names to\n\
+                where they were, start them in the folder above with its arguments, and make the folders for what they write:\n";
+            for job in projects {
+                let _ = writeln!(
+                    text,
+                    "    {}  {}",
+                    job.id,
+                    escape(job.parameters["project"]["file"].as_str().unwrap_or("?"))
+                );
+            }
         }
         if programs.iter().any(|job| job.kind == "python") {
             text += "For Python: `python -I programs/NAME.txt INPUT... OUTPUT...`, with the version and the packages that record.json names.\n\

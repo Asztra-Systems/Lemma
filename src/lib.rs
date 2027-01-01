@@ -13,6 +13,7 @@ pub mod context;
 #[cfg(feature = "demo")]
 pub mod demo;
 pub mod engine;
+pub mod files;
 pub mod helper;
 pub mod history;
 pub mod http;

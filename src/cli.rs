@@ -51,6 +51,8 @@ enum Command {
         id: Option<String>,
         /// Say what each question has used, in a new file.
         report: Option<PathBuf>,
+        /// The folder to work in, unless it is the one in which Lemma was started.
+        place: Option<PathBuf>,
     },
     /// Shows one saved conversation, or lists the latest or all of them.
     History {
@@ -136,21 +138,29 @@ pub fn run(arguments: impl Iterator<Item = OsString>, services: fn() -> io::Resu
         Command::Help => print(&help()),
         Command::Version => print(concat!("lemma ", env!("CARGO_PKG_VERSION"), "\n")),
         // A prompt that arrives through a pipe is one prompt, never a list of commands.
-        Command::Chat { demo, id: None, report } if !io::stdin().is_terminal() => {
+        Command::Chat { place: Some(_), .. } if !io::stdin().is_terminal() => {
+            note("--cd is for a conversation in a terminal. One prompt alone gets no files.");
+            2
+        }
+        Command::Chat { demo, id: None, report, .. } if !io::stdin().is_terminal() => {
             answer(&Options { demo, report, ..Options::default() }, Prompt::Piped, services)
         }
-        Command::Chat { demo, id, report } => with(services, |services| {
+        Command::Chat { place: Some(place), .. } if !place.is_dir() => {
+            note(&format!("There is no folder {}.", screen::escape(&place.display().to_string())));
+            2
+        }
+        Command::Chat { demo, id, report, place } => with(services, |services| {
             let Ok(log) = report.as_deref().map(Log::new).transpose() else {
                 note(NO_REPORT);
                 return 2;
             };
             #[cfg(feature = "demo")]
             if demo {
-                return chat::run(Some(connect::demo()), services.home, None, id.as_deref(), log);
+                return chat::run(Some(connect::demo()), services.home, None, id.as_deref(), log, None);
             }
             let _ = demo;
             let services = shared(services);
-            let status = chat::run(None, services.home.clone(), Some(services.clone()), id.as_deref(), log);
+            let status = chat::run(None, services.home.clone(), Some(services.clone()), id.as_deref(), log, place);
             settle(&services);
             status
         }),
@@ -186,10 +196,13 @@ fn help() -> String {
 Lemma, a command-line agent for research conversations.
 
 Usage:
-  lemma                       Start a conversation
+  lemma [--cd FOLDER]         Start a conversation about this folder or another
+                              one. It asks before the model may work there
   lemma history [--all]       List the saved conversations, the latest first
   lemma history ID            Print a saved conversation
-  lemma resume ID             Open a saved conversation. This sends nothing
+  lemma resume ID [--cd FOLDER]
+                              Open a saved conversation where it was, or in
+                              another folder. This sends nothing
   lemma delete ID [--anyway]  Delete a saved conversation, even with open work
                               or with files that its programs have left
   lemma run [OPTIONS] PROMPT  Answer one prompt and exit, without saving it
@@ -243,7 +256,8 @@ Options for run:
                               gets what they need: packages from pypi.org, and
                               for C++ a compiler from github.com or
                               repo.msys2.org and libraries from there. Off
-                              unless you say so
+                              unless you say so. /compute in a conversation
+                              sets how long one may run, and its memory
   --lean                      With --compute, let the model have proofs checked
                               with Lean, if `lemma tools add lean` has got it
   --delegation                An experiment: let the model have a helper, who
@@ -412,6 +426,7 @@ fn computing(connection: &Connection, services: Option<&Services>) -> Result<Com
         return Err("Nobody has said that this model can use tools, so it could not run programs. Nothing was sent.");
     }
     let compute = Compute::new(install, &services.home, Permission::Auto).unattended();
+    compute.set_ceiling(crate::settings::load(&services.home).compute.unwrap_or_default());
     match compute.trouble() {
         Some(code) => Err(compute::unavailable(code)),
         None => Ok(compute),
@@ -634,10 +649,12 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Some("history" | "resume" | "delete") => {
             let command = arguments.next().unwrap_or_default();
             let (mut demo, mut all, mut insist, mut id, mut report) = (false, false, false, None, None);
+            let mut place = None;
             while let Some(argument) = arguments.next() {
                 match (argument.as_str(), &*command) {
                     ("-h" | "--help", _) => return Ok(Command::Help),
                     (name, "resume") if is_report(name) => report = Some(new_file(name, &mut arguments)?),
+                    (name, "resume") if is_place(name) => place = Some(folder(name, &mut arguments)?),
                     ("--demo", _) => demo = has_demo()?,
                     ("--all", "history") => all = true,
                     ("--anyway", "delete") => insist = true,
@@ -652,24 +669,41 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 ("history", Some(_)) if all => Err("`lemma history` takes an ID or --all, not both.".into()),
                 ("history", id) => Ok(Command::History { demo, id, all }),
                 (_, None) => Err(format!("`lemma {command}` needs an ID. `lemma history` lists them.")),
-                ("resume", id) => Ok(Command::Chat { demo, id, report }),
+                ("resume", id) => Ok(Command::Chat { demo, id, report, place }),
                 (_, Some(id)) => Ok(Command::Delete { demo, id, insist }),
             }
         }
         _ => {
-            let (mut demo, mut report) = (false, None);
+            let (mut demo, mut report, mut place) = (false, None, None);
             while let Some(argument) = arguments.next() {
                 match argument.as_str() {
                     "-h" | "--help" => return Ok(Command::Help),
                     "-V" | "--version" => return Ok(Command::Version),
                     name if is_report(name) => report = Some(new_file(name, &mut arguments)?),
+                    name if is_place(name) => place = Some(folder(name, &mut arguments)?),
                     "--demo" => demo = has_demo()?,
                     _ => return Err(unexpected(&argument)),
                 }
             }
-            Ok(Command::Chat { demo, id: None, report })
+            if demo && place.is_some() {
+                return Err("The demo works with no files, so it takes no --cd.".into());
+            }
+            Ok(Command::Chat { demo, id: None, report, place })
         }
     }
+}
+
+fn is_place(name: &str) -> bool {
+    name == "--cd" || name.starts_with("--cd=")
+}
+
+/// The folder that such an option names.
+fn folder(name: &str, arguments: &mut impl Iterator<Item = String>) -> Result<PathBuf, String> {
+    let next = || arguments.next().filter(|path| !path.starts_with("-"));
+    let value = name.split_once("=").map(|(_, value)| value.to_owned()).or_else(next);
+    // Windows takes \" for a quote, also in "C:\My Work\", and no name there can have one.
+    let value = value.map(|value| value.strip_suffix('"').map(|value| format!("{value}\\")).unwrap_or(value));
+    value.filter(|value| !value.is_empty()).map(PathBuf::from).ok_or_else(|| "--cd needs the path of a folder.".into())
 }
 
 fn parse_packages(mut arguments: impl Iterator<Item = String>) -> Result<Command, String> {

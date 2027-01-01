@@ -33,7 +33,7 @@ use super::evidence::{Archive, Artifact, Begin, Ended, FLOOR, Judged, Verdict, W
 use super::lab::Lab;
 use super::local::{Compute, Install, WITHDRAWN, Work};
 use super::sandbox::hex;
-use super::{About, CHECK_LEAN, CODE_BYTES, Halt, LONGEST, SAID, Shown, Step, Trouble, Waiting, words};
+use super::{About, CHECK_LEAN, CODE_BYTES, Halt, SAID, Shown, Step, Trouble, Waiting, words};
 use crate::cancel::lock;
 use crate::engine::{Checked, Done, Reply};
 
@@ -44,6 +44,9 @@ const NO_TOP: &str = "Not run. What stands at the top of `source` is no list of 
 /// Why the tool is not there for a call that was allowed before.
 pub const OFF: &str = "Not run. Lean is not switched on here, or not on this computer. Only the user can change that. Go on without it, \
     and do not say that anything was formally checked.";
+
+/// The most seconds that Lean gets for a source.
+const LONGEST: u64 = 300;
 
 /// What the records call the two halves: Lean reads a source, and others check what it proves.
 const READ: &str = "lean";
@@ -724,7 +727,7 @@ impl Compute {
         let printed = [said.join("\n"), found.statement_trouble.clone(), found.why.clone(), found.reads.clone()];
         let printed = printed.into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
         let line = words(&serde_json::from_value(event.clone()).unwrap_or_default());
-        lock(&self.common).last = Some(Shown { code: wanted.code(), words: line, printed });
+        lock(&self.common).last = Some(Shown { language: "lean", code: wanted.code(), words: line, printed });
         let key = wanted.key(found.is_limited);
         let is_new = self.at_place(&work.run(), |place| place.tried.insert(key)).unwrap_or(true);
         let whence = self.whence(work);

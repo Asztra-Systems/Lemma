@@ -135,6 +135,11 @@ impl Lab {
         self.with(|archive| archive.earlier(run, kind)).unwrap_or_default()
     }
 
+    /// Whether this is what a program has left at some time, and there is an exact copy of it.
+    pub fn has_made(&self, hash: &str) -> bool {
+        self.with(|archive| archive.has_made(hash)).unwrap_or_default()
+    }
+
     /// What somebody has to know about these files who decides whether a program may read them.
     pub fn describe(&self, ids: &[String]) -> Vec<String> {
         let one = |id: &String| match self.with(|archive| archive.find(id)) {

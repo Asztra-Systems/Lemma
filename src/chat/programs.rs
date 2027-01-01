@@ -1,7 +1,7 @@
 //! Programs of the model: what it may run by itself, the decision about one, and what the last one has done.
 
 use super::{Chat, Command, Leave, Transcript};
-use crate::compute::{self, Compute, Kit, Step, Waiting};
+use crate::compute::{self, Ceiling, Compute, Kit, MEMORIES, Step, TIMES, Waiting};
 #[cfg(windows)]
 use crate::compute::{
     Halt,
@@ -12,6 +12,7 @@ use crate::engine::Mode;
 use crate::live::Phase;
 #[cfg(windows)]
 use crate::records;
+use crate::screen;
 use crate::settings::{self, PERMISSIONS, permission_word};
 use crate::workspace::Permission;
 
@@ -24,8 +25,17 @@ pub(super) fn computes(connection: &Connection, mode: Mode) -> bool {
 }
 
 /// What counts from now on, for people.
-pub(super) fn allowed(permission: Permission) -> &'static str {
-    match permission {
+pub(super) fn allowed(permission: Permission, has_folder: bool) -> String {
+    let files = match (has_folder, permission) {
+        (false, _) => "",
+        (_, Permission::Auto) => {
+            " In this folder it writes and changes files by itself, and programs from there get copies of what they need. It asks \
+                before it deletes anything."
+        }
+        (_, Permission::Ask) => " In this folder it reads by itself, and you see each change before it happens.",
+        (_, Permission::ReadOnly) => " In this folder it can read and changes nothing.",
+    };
+    let programs = match permission {
         Permission::Auto => {
             "Auto: the model runs programs when it needs them. They are isolated from the network and from your files. \
                 Lemma gets what they need without asking: widely used packages from pypi.org, and for C++ a compiler from \
@@ -36,7 +46,29 @@ pub(super) fn allowed(permission: Permission) -> &'static str {
                 solver do. They read data and nothing else."
         }
         Permission::ReadOnly => "Read-only: the model runs nothing.",
-    }
+    };
+    format!("{programs}{files}")
+}
+
+/// How to say what a program can have.
+pub(super) const HOW_MUCH: &str = "Type a time from 1m to 24h, 1gb, 2gb, 4gb or 8gb of memory, or auto, such as /compute 30m 4gb. \
+    /compute default brings everything back.";
+
+/// What these words make of it. Nothing if they have a mistake, or name more memory than this computer has.
+pub(super) fn ceiling(compute: &Compute, words: &str) -> Option<Ceiling> {
+    compute.ceiling().changed(words).filter(|ceiling| ceiling.memory_gb.is_none_or(|gb| compute.has_memory(gb)))
+}
+
+/// The most that one program can have, for people.
+pub(super) fn most(ceiling: Ceiling) -> String {
+    let memory = match ceiling.memory_gb {
+        Some(gb) => format!("{gb} GiB of memory"),
+        None => "the usual memory, which is 1 GiB in Python and up to 4 GiB in C++".into(),
+    };
+    let time = screen::time_of(ceiling.seconds);
+    format!(
+        "One program of the model may run for up to {time} and have {memory}. It never gets more time than its question."
+    )
 }
 
 pub(super) fn named(word: &str) -> Option<Permission> {
@@ -47,17 +79,17 @@ impl Chat {
     /// Everything that the model can ask for here.
     pub(super) fn kit<'a>(&'a self, connection: &'a Connection, mode: Mode) -> Kit<'a> {
         let compute = self.compute.as_deref().filter(|_| computes(connection, mode));
-        Kit { own: connection.checker.map(|own| own as _), compute, team: None }
+        Kit { own: connection.checker.map(|own| own as _), compute, team: None, files: None }
     }
 
     /// `/permissions`
     pub(super) fn set_permission(&mut self, words: &str) -> Result<(), Leave> {
-        let Some(compute) = self.compute.clone() else {
+        if !self.may_ask() {
             self.note(NONE);
             return Ok(());
-        };
+        }
         let permission = match (words, named(words)) {
-            ("", _) => match self.in_panel(|chat| chat.choose_permission(&compute))? {
+            ("", _) => match self.in_panel(Self::choose_permission)? {
                 Some(permission) => permission,
                 None => return Ok(()),
             },
@@ -67,27 +99,51 @@ impl Chat {
                 return Ok(());
             }
         };
-        self.allow_programs(&compute, permission);
+        self.allow_all(permission);
         self.note(&self.permission_status().unwrap_or_default());
         Ok(())
     }
 
-    fn choose_permission(&mut self, compute: &Compute) -> Result<Option<Permission>, Leave> {
+    /// Whether there is anything here that the model could do by itself.
+    pub(super) fn may_ask(&self) -> bool {
+        self.compute.is_some() || self.folder().is_some()
+    }
+
+    fn choose_permission(&mut self) -> Result<Option<Permission>, Leave> {
+        let has_folder = self.folder().is_some();
         let title = "What may the model do by itself?\n\nIt can write programs in Python and C++ to work something out. They run on \
             this computer, without network, in a folder of their own, and they see none of your files. Lemma downloads what they \
             need: public packages such as NumPy from pypi.org, and for C++ a compiler of 70 to 110 MB from github.com or \
             repo.msys2.org and libraries such as GMP from repo.msys2.org. In any case it asks before it looks for a package that few \
             people use, or for source code at github.com.";
-        let names =
-            ["Auto · run programs when they help", "Ask · show you each program first", "Read-only · run nothing"];
-        let current = PERMISSIONS.iter().position(|(_, one)| *one == compute.permission()).unwrap_or(2);
-        let chosen = self.choose(title, &names.map(str::to_owned), current, super::setup::BACK)?;
+        let title = match has_folder {
+            true => {
+                title.replace(
+                    "and they see none of your files.",
+                    "and of your files they see only copies of those that they need from this folder.",
+                ) + " In this folder it can also write and change files, and it always asks before it deletes one."
+            }
+            false => title.to_owned(),
+        };
+        let names = match has_folder {
+            true => [
+                "Auto · run programs and change files when that helps",
+                "Ask · show you each program and each change first",
+                "Read-only · run and change nothing",
+            ],
+            false => {
+                ["Auto · run programs when they help", "Ask · show you each program first", "Read-only · run nothing"]
+            }
+        };
+        let current = PERMISSIONS.iter().position(|(_, one)| *one == self.permission).unwrap_or(2);
+        let chosen = self.choose(&title, &names.map(str::to_owned), current, super::setup::BACK)?;
         Ok(chosen.map(|index| PERMISSIONS[index].1))
     }
 
     /// From here on this counts, also for what is running or waits.
-    fn allow_programs(&self, compute: &Compute, permission: Permission) {
-        compute.allow(permission);
+    fn allow_all(&mut self, permission: Permission) {
+        self.permission = permission;
+        self.compute.iter().for_each(|compute| compute.allow(permission));
         let word = permission_word(permission).to_owned();
         let saved = self
             .services
@@ -100,20 +156,117 @@ impl Chat {
 
     /// What the line about the state says. Whoever has changed nothing does not have to read about it.
     pub(super) fn permission_state(&self) -> Option<&'static str> {
-        match self.compute.as_ref()?.permission() {
+        self.may_ask().then_some(())?;
+        match self.permission {
             Permission::Auto => None,
+            Permission::Ask if self.folder().is_some() => Some("Ask before programs and changes"),
             Permission::Ask => Some("Ask before programs"),
             Permission::ReadOnly => Some("Read-only"),
         }
     }
 
     pub(super) fn permission_status(&self) -> Option<String> {
-        let compute = self.compute.as_ref()?;
-        let trouble = compute.trouble().map(|code| {
+        self.may_ask().then_some(())?;
+        let trouble = self.compute.as_ref().and_then(|compute| compute.trouble()).map(|code| {
             let why = compute::unavailable(code).trim_start_matches("Not run. ");
             format!(" No program can run right now. {why}")
         });
-        Some(format!("{}{}", allowed(compute.permission()), trouble.unwrap_or_default()))
+        Some(format!("{}{}", allowed(self.permission, self.folder().is_some()), trouble.unwrap_or_default()))
+    }
+
+    /// `/compute`
+    pub(super) fn set_compute(&mut self, words: &str) -> Result<(), Leave> {
+        let Some(compute) = self.compute.clone() else {
+            self.note(NONE);
+            return Ok(());
+        };
+        let chosen = match words {
+            "" if self.paper.live.is_none() => {
+                self.note(&format!("{}\n{HOW_MUCH}", most(compute.ceiling())));
+                return Ok(());
+            }
+            "" => match self.in_panel(|chat| chat.choose_ceiling(&compute))? {
+                Some(ceiling) => ceiling,
+                None => return Ok(()),
+            },
+            words => match ceiling(&compute, words) {
+                Some(ceiling) => ceiling,
+                None => {
+                    self.note(HOW_MUCH);
+                    return Ok(());
+                }
+            },
+        };
+        compute.set_ceiling(chosen);
+        let save = |home| settings::update(home, |all| all.compute = Some(chosen)).is_ok();
+        if self.services.as_ref().is_some_and(|services| !save(&services.home)) {
+            self.note("This could not be saved, so it counts for this window only.");
+        }
+        self.note(&most(chosen));
+        Ok(())
+    }
+
+    /// Goes back to the first page after each choice, so that both can be changed at once. Returns nothing if nothing was.
+    fn choose_ceiling(&mut self, compute: &Compute) -> Result<Option<Ceiling>, Leave> {
+        let before = compute.ceiling();
+        let mut now = before;
+        loop {
+            let memory = now.memory_gb.map_or("automatic".into(), |gb| format!("{gb} GiB"));
+            let names = [
+                "Done".to_owned(),
+                format!("Time · {}", screen::time_of(now.seconds)),
+                format!("Memory · {memory}"),
+                "Restore the defaults · 5 minutes, automatic".to_owned(),
+            ];
+            let title = "How much may one program of the model have?\n\nThis is the most that it can ask for, in Python and in C++. It \
+                never gets more time than its question. Compilers, the solver and Lean have limits of their own.";
+            match self.choose(title, &names, 0, super::setup::BACK)? {
+                Some(1) => now.seconds = self.choose_time(now)?.unwrap_or(now.seconds),
+                Some(2) => now.memory_gb = self.choose_memory(compute, now)?.unwrap_or(now.memory_gb),
+                Some(3) => now = Ceiling::default(),
+                // Nothing that was chosen is lost on the way back.
+                _ => return Ok((now != before).then_some(now)),
+            }
+        }
+    }
+
+    fn choose_time(&mut self, now: Ceiling) -> Result<Option<u64>, Leave> {
+        let title = "How long may one program run?\n\nA long one keeps this computer busy and loses what it has not printed if it is \
+            ended. Windows must not go to sleep while it runs.";
+        let current = TIMES.iter().position(|time| *time == now.seconds).unwrap_or(TIMES.len());
+        let own = match current == TIMES.len() {
+            true => format!("Another time · {}", screen::time_of(now.seconds)),
+            false => "Another time · up to 24 hours".into(),
+        };
+        let names: Vec<_> = TIMES.iter().map(|time| screen::time_of(*time)).chain([own]).collect();
+        let Some(index) = self.choose(title, &names, current, super::setup::BACK)? else { return Ok(None) };
+        if let Some(time) = TIMES.get(index) {
+            return Ok(Some(*time));
+        }
+        self.ask_for_time(now)
+    }
+
+    fn choose_memory(&mut self, compute: &Compute, now: Ceiling) -> Result<Option<Option<u64>>, Leave> {
+        let title = "How much memory may one program have?\n\nNothing is set aside for it. A program that wants more than this gets an \
+            error.";
+        let all: Vec<_> = MEMORIES.into_iter().filter(|gb| compute.has_memory(*gb)).collect();
+        let names = ["Automatic · 1 GiB in Python, up to 4 GiB in C++".to_owned()].into_iter();
+        let names: Vec<_> = names.chain(all.iter().map(|gb| format!("{gb} GiB"))).collect();
+        let current = now.memory_gb.and_then(|gb| all.iter().position(|one| *one == gb)).map_or(0, |at| at + 1);
+        let chosen = self.choose(title, &names, current, super::setup::BACK)?;
+        Ok(chosen.map(|index| index.checked_sub(1).map(|index| all[index])))
+    }
+
+    /// What the line about the state says. Whoever has changed nothing does not have to read about it.
+    pub(super) fn ceiling_state(&self) -> Option<String> {
+        let ceiling = self.compute.as_ref()?.ceiling();
+        let memory = ceiling.memory_gb.map(|gb| format!(", {gb} GiB")).unwrap_or_default();
+        let time = screen::time_of(ceiling.seconds);
+        (ceiling != Ceiling::default()).then(|| format!("Programs up to {time}{memory}"))
+    }
+
+    pub(super) fn ceiling_status(&self) -> Option<String> {
+        self.compute.as_ref().map(|compute| most(compute.ceiling()))
     }
 
     /// `/lean`
@@ -163,14 +316,14 @@ impl Chat {
             false => format!("{who} wants to run this {} program:", waiting.language),
         });
         self.paper.aside("\n");
-        self.paper.code(&waiting.code);
+        self.paper.program(&waiting.code, if waiting.is_own { "" } else { waiting.language });
         self.paper.aside("\n");
         let sees = if waiting.has_inputs {
             "of your files it sees only what is named below"
         } else {
             "it sees none of your files"
         };
-        let lines = crate::screen::count(waiting.code.lines().count() as i64, "line");
+        let lines = screen::count(waiting.code.lines().count() as i64, "line");
         let what = match waiting.is_own {
             true => {
                 format!("Run this search?\n\n{} came with Lemma and sees nothing but the formula.", waiting.language)
@@ -182,8 +335,12 @@ impl Chat {
             false => format!("network, {sees}, and it can only write to a folder of its own for this question."),
         };
         let title = format!(
-            "{what} It gets up to {} seconds and {} GiB of memory. It has no {where_to}{}",
-            waiting.seconds,
+            "{what} It gets up to {} and {} GiB of memory. It has no {where_to}{}",
+            if waiting.seconds > TIMES[0] {
+                screen::time_of(waiting.seconds)
+            } else {
+                format!("{} seconds", waiting.seconds)
+            },
             waiting.memory >> 30,
             waiting.notes.iter().map(|note| format!("\n\n{note}")).collect::<String>(),
         );
@@ -258,7 +415,7 @@ impl Chat {
         };
         self.note(&shown.words);
         self.paper.aside("\n");
-        self.paper.code(&shown.code);
+        self.paper.program(&shown.code, shown.language);
         self.paper.aside("\n");
         self.note(if shown.printed.trim().is_empty() { "It has printed nothing." } else { "It has printed:" });
         self.paper.aside("\n");

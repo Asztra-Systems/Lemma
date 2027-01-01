@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 pub use system::{
     Modes, Wake, cursor, end_line, events, forget_typed, interrupt, is_console, is_held, more_pasted, move_new,
-    open_sealed, pressed, random, read_line, seal, show, styles, take_line, wait, wide_blocks, window,
+    open_sealed, pressed, random, read_line, seal, show, styles, swap, take_line, wait, wide_blocks, window,
 };
 
 use zeroize::Zeroizing;
@@ -166,7 +166,7 @@ mod system {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData, ProcessPrng,
     };
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, ReplaceFileW};
     use windows_sys::Win32::System::Console::{
         CONSOLE_READCONSOLE_CONTROL, CONSOLE_SCREEN_BUFFER_INFO, CTRL_BREAK_EVENT, CTRL_C_EVENT, ENABLE_ECHO_INPUT,
         ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
@@ -586,6 +586,19 @@ mod system {
         }
     }
 
+    /// Puts a file in the place of another one, which then has the third name. The new one gets the rights, the attributes and
+    /// the time of birth of the old one.
+    pub fn swap(new: &Path, old: &Path, kept: &Path) -> io::Result<()> {
+        let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+        let [new, old, kept] = [new, old, kept].map(wide);
+        let none = std::ptr::null();
+        // SAFETY: all of these end with a zero and stay where they are until this returns.
+        match unsafe { ReplaceFileW(old.as_ptr(), new.as_ptr(), kept.as_ptr(), 0, none, none) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether somebody types at a console. Other terminals show everything that is typed.
     pub fn is_console() -> bool {
         mode(standard(STD_INPUT_HANDLE)).is_some()
@@ -897,8 +910,19 @@ mod system {
         false
     }
 
-    pub fn move_new(_: &Path, _: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+    pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+        // A second name for the same file never takes the place of another one. Folders cannot have two.
+        if from.is_dir() {
+            return if to.exists() { Err(io::ErrorKind::AlreadyExists.into()) } else { std::fs::rename(from, to) };
+        }
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)
+    }
+
+    pub fn swap(new: &Path, old: &Path, kept: &Path) -> io::Result<()> {
+        std::fs::set_permissions(new, std::fs::metadata(old)?.permissions())?;
+        std::fs::hard_link(old, kept)?;
+        std::fs::rename(new, old)
     }
 
     pub fn is_console() -> bool {

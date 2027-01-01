@@ -475,6 +475,14 @@ impl Archive {
         self.db.query_row(&sql, [id], artifact).optional().map_err(refusal)
     }
 
+    /// Whether a program has left these bytes, and they are still kept.
+    pub fn has_made(&self, hash: &str) -> Result<bool, Refusal> {
+        let sql =
+            format!("SELECT {ARTIFACT} FROM artifact WHERE hash = ?1 AND job IS NOT NULL AND gone IS NULL LIMIT 1");
+        let made = self.db.query_row(&sql, [hash], artifact).optional().map_err(refusal)?;
+        Ok(made.is_some_and(|one| self.has(&one)))
+    }
+
     pub fn artifacts(&self, which: Which<'_>) -> Result<Vec<Artifact>, Refusal> {
         let sql = format!(
             "SELECT {ARTIFACT} FROM artifact LEFT JOIN job ON job.key = artifact.job \

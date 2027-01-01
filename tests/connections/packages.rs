@@ -1118,7 +1118,7 @@ fn what_somebody_else_has_open_stays_and_is_said_to() {
 }
 
 /// Has this world keep its packages where they stay between runs of these tests.
-fn link(world: &World) -> PathBuf {
+pub fn link(world: &World) -> PathBuf {
     let (kept, link) = (real_packages().unwrap(), world.home().join("packages"));
     fs::create_dir_all(&kept).unwrap();
     let mut words = std::process::Command::new("cmd.exe");

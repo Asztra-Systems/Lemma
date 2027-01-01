@@ -29,14 +29,17 @@ use super::ended::{self, Bounds, End, Printed, clip};
 use super::lab::{Bench, Record};
 use super::libraries::{Library, Ready, day};
 use super::local::{Compute, DISK, FILES, PRINTED, PROCESSES, Work};
+use super::project::Project;
 use super::python::NO_FILES;
 use super::sandbox::{self, Built, Errand, Limits, Place, Ran, folders_of, hex, list, write_list};
 use super::sources::{Brought, LIBRARY, Origin, Way};
-use super::{About, CODE_BYTES, CPP, Halt, LONGEST, Output, Requirement, Step, Trouble, Waiting, is_name, is_sound};
+use super::{About, CODE_BYTES, CPP, Ceiling, Halt, Output, Requirement, Step, Trouble, Waiting, is_name, is_sound};
 use crate::engine::Reply;
 use words::Odd;
 
 /// What every program is called here.
+/// What is missing is often there, and only nobody has said so.
+const NOT_NAMED: &str = "Note of Lemma: a header of the folder is only there if `files` names it, as in src/*.h.\n";
 const PROGRAM: &str = "program.exe";
 /// The files of the archive that are needed. The rest are editors, debuggers and the like.
 const TREE: &str = include_str!("cpp/tree.txt");
@@ -104,7 +107,7 @@ pub const COMPILER: Part<'static> = Part {
 
 const UNREADABLE: &str = "Not run. This takes 1 to 16 `files`, together not longer than 256 KiB, each with a plain name that ends in \
     .cpp, .cc, .cxx, .c, .h or .hpp, at least one of them no header. `standard` is c++17, c++20 or c++23, `build` is fast, native \
-    or checked, `memory_gb` is from 1 to 4. `libraries` are names such as gmp or eigen3>=3.4, at most 16. `sources` are at most 4, \
+    or checked, `memory_gb` is at least 1. `libraries` are names such as gmp or eigen3>=3.4, at most 16. `sources` are at most 4, \
     each with a `repository` such as arminbiere/cadical, a tag or a whole commit as `revision`, and `files`, `include` and `defines` \
     without absolute paths, `..` or options.";
 
@@ -198,6 +201,12 @@ pub struct Wanted {
     pub outputs: Vec<Output>,
     memory_gb: u64,
     seconds: u64,
+    /// What it could have asked for.
+    #[serde(skip)]
+    most_gb: u64,
+    /// Its files are in somebody's folder.
+    #[serde(skip)]
+    pub project: Option<Project>,
 }
 
 pub fn is_source(name: &str) -> bool {
@@ -205,7 +214,8 @@ pub fn is_source(name: &str) -> bool {
 }
 
 impl Wanted {
-    pub fn read(arguments: &str) -> Result<Self, &'static str> {
+    /// It never gets more than the ceiling, whatever the model has asked for.
+    pub fn read(arguments: &str, ceiling: Ceiling) -> Result<Self, &'static str> {
         let wanted: Self = serde_json::from_str(arguments).map_err(|_| UNREADABLE)?;
         let mut names: Vec<_> = wanted.files.iter().map(|file| file.name.to_ascii_lowercase()).collect();
         names.sort();
@@ -218,7 +228,7 @@ impl Wanted {
             && wanted.files.iter().any(|file| is_source(&file.name))
             && wanted.files.iter().map(|file| file.text.len()).sum::<usize>() <= CODE_BYTES
             && ["c++17", "c++20", "c++23"].contains(&&*wanted.standard)
-            && (1..=4).contains(&wanted.memory_gb)
+            && wanted.memory_gb > 0
             && wanted.libraries.len() <= 16
             && Requirement::read_libraries(&wanted.libraries).is_some()
             && wanted.sources.len() <= 4
@@ -238,7 +248,71 @@ impl Wanted {
         if wanted.sources.iter().flat_map(|one| &one.defines).any(&mut is_other) {
             return Err(TWO_VALUES);
         }
-        Ok(Self { seconds: wanted.seconds.min(LONGEST), ..wanted })
+        let (seconds, most_gb) = (wanted.seconds.min(ceiling.seconds), ceiling.cpp_gb());
+        Ok(Self { seconds, memory_gb: wanted.memory_gb.min(most_gb), most_gb, ..wanted })
+    }
+
+    /// The same for files of somebody's folder, each with its way from there and what is in it.
+    pub fn of_files(
+        files: Vec<(String, String)>,
+        build: &str,
+        libraries: Vec<String>,
+        outputs: Vec<Output>,
+        (memory_gb, seconds): (u64, u64),
+        ceiling: Ceiling,
+        project: Project,
+    ) -> Result<Self, String> {
+        let build = match build {
+            "native" => Build::Native,
+            "checked" => Build::Checked,
+            _ => Build::Fast,
+        };
+        if Requirement::read_libraries(&libraries).is_none() {
+            return Err("Not run. `libraries` are names such as gmp or eigen3>=3.4, at most 16.".into());
+        }
+        let files = files.into_iter().map(|(name, text)| Source { name, text }).collect();
+        let (seconds, most_gb) = (seconds.min(ceiling.seconds), ceiling.cpp_gb());
+        Ok(Self {
+            files,
+            standard: "c++23".into(),
+            build,
+            libraries,
+            sources: Vec::new(),
+            inputs: Vec::new(),
+            outputs,
+            memory_gb: memory_gb.clamp(1, most_gb),
+            seconds,
+            most_gb,
+            project: Some(project),
+        })
+    }
+
+    /// What an object is called. Its source can have any name that a file of a user has.
+    fn object(&self, at: usize) -> String {
+        if self.project.is_some() { format!("file{at}.o") } else { format!("{}.o", self.files[at].name) }
+    }
+
+    /// Where the headers of a folder are found: from its top, and beside each other.
+    fn around(&self) -> Vec<String> {
+        if self.project.is_none() {
+            return Vec::new();
+        }
+        let headers = self.files.iter().filter(|file| !is_source(&file.name.to_ascii_lowercase()));
+        // A project can name a header by its way from any folder above it.
+        let above = |file: &'_ Source| {
+            let ends: Vec<_> = file.name.match_indices('/').map(|(end, _)| file.name[..end].to_owned()).collect();
+            ends
+        };
+        let folders: BTreeSet<_> = headers.flat_map(above).collect();
+        let mut options = vec!["-iquote../in".to_owned()];
+        for folder in folders {
+            options.push(format!("-iquote../in/{folder}"));
+            if folder.rsplit('/').next() == Some("include") {
+                // With -I the driver would write a file of its own, and it has no place for that.
+                options.extend(["-isystem".into(), format!("../in/{folder}")]);
+            }
+        }
+        options
     }
 
     /// The public libraries that it uses.
@@ -307,6 +381,7 @@ impl Wanted {
         options
             .extend(["-pipe", "-c", "-Wall", "-Wextra", "-fmax-errors=5", "-fno-diagnostics-color"].map(str::to_owned));
         options.push("-ffile-prefix-map=../in/=".into());
+        options.extend(self.around());
         options
     }
 
@@ -337,7 +412,7 @@ impl Wanted {
     }
 
     fn limits(&self) -> Limits {
-        Limits {
+        let limits = Limits {
             wall_ms: self.seconds * 1_000,
             cpu_ms: self.seconds * 2_000,
             memory: self.memory_gb << 30,
@@ -345,7 +420,8 @@ impl Wanted {
             output: PRINTED,
             disk: DISK,
             files: FILES,
-        }
+        };
+        self.project.as_ref().map_or(limits, |project| project.widened(limits))
     }
 }
 
@@ -776,7 +852,7 @@ impl Compute {
         let code = wanted.code();
         let served = |end, printed| Some(self.served(CPP.name, &code, end, printed));
         let before = |trouble: &Trouble| End::before(trouble, self.is_withdrawn(), work.control.cancel().tripped());
-        let mut printed = Printed::default();
+        let mut printed = Printed { file: wanted.project.as_ref().map(|one| one.main.clone()), ..Printed::default() };
         let tell = |step| self.tell(step);
         let tools = match &*wanted.libraries() {
             [] => self.depot.prepare(&COMPILER, halt, &tell).map(Tools::Plain),
@@ -848,18 +924,25 @@ impl Compute {
             }
             let options: Vec<_> = wanted.files.iter().filter(|file| is_source(&file.name)).collect();
             let options = options.iter().map(|file| (file.name.clone(), json!(wanted.options(&file.name))));
+            let mut parameters = json!({"standard": wanted.standard, "build": wanted.build.word(),
+                "options": Value::Object(options.collect()), "around": program.told["around"], "link": program.told["link"]});
+            if let Some(project) = &wanted.project {
+                parameters["project"] = project.told();
+            }
             let record = Record {
                 kind: "cpp",
                 program: Some(&sources),
-                parameters: json!({"standard": wanted.standard, "build": wanted.build.word(),
-                    "options": Value::Object(options.collect()), "around": program.told["around"], "link": program.told["link"]}),
+                parameters,
                 environment,
             };
             self.lab.begin(&mut bench, &self.whence(work), record, &limits)?;
-            self.start(place, (&program, &hidden), &bench, operation, limits, halt)
+            self.start(place, (&program, &hidden), &bench, (operation, limits), wanted.project.as_ref(), halt)
         });
         let ran = match done.unwrap_or_else(|| Err(Trouble::new("storage"))) {
-            Ok(ran) => ran,
+            Ok((ran, others)) => {
+                printed.others = others;
+                ran
+            }
             Err(trouble) => return served(End::before(&trouble, false, false), printed),
         };
         let bounds = wanted.bounds();
@@ -868,9 +951,14 @@ impl Compute {
             && ran.stderr.windows(BLAS.len()).any(|words| words == BLAS)
             && wanted.memory_gb < 4
         {
+            let help = match wanted.most_gb {
+                4.. => "Set `memory_gb` to 3 or 4.",
+                _ => "The user does not allow a program that much, and can change that with /compute.",
+            };
             // Lemma cannot tell it how much there is, and its own words do not help anybody.
-            end.about += " One of its libraries uses OpenBLAS, which wants more than 2 GiB as soon as the program starts. \
-                Set `memory_gb` to 3 or 4.";
+            end.about +=
+                " One of its libraries uses OpenBLAS, which wants more than 2 GiB as soon as the program starts. ";
+            end.about += help;
         }
         end.memory = (ran.peak_memory > 0).then_some(ran.peak_memory.min(bounds.memory));
         ran.trouble().into_iter().for_each(|code| self.heed(code));
@@ -879,6 +967,7 @@ impl Compute {
         let said = json!({"stdout": clip(&ran.stdout).0, "stderr": clip(&ran.stderr).0});
         (printed.kept, printed.missing) = self.lab.end(bench, &ran, end.outcome, code, said);
         self.count(work, &printed.kept);
+        self.bring_home(work, wanted.project.as_ref(), &mut printed, &ran);
         served(end, Printed { is_short: ran.is_short(), stdout: ran.stdout, stderr: ran.stderr, ..printed })
     }
 
@@ -949,7 +1038,9 @@ impl Compute {
             fs::create_dir(folder).map_err(storage)?;
         }
         for file in &wanted.files {
-            fs::write(sources.join(&file.name), &file.text).map_err(storage)?;
+            let path = sources.join(&file.name);
+            fs::create_dir_all(path.parent().unwrap_or(&sources)).map_err(storage)?;
+            fs::write(path, &file.text).map_err(storage)?;
         }
         let (kind, tool) = (tools.kind(), &tools.compiler().folder);
         // From one of these folders to anything else it is as far as from the others.
@@ -984,8 +1075,9 @@ impl Compute {
         let around = String::from_utf8_lossy(&hide(options.clone().into_bytes(), &hidden)).into_owned();
         fs::write(link.join("compile.txt"), options).map_err(storage)?;
         let (mut said, mut time, mut all, mut large) = (wanted.notes(), Duration::ZERO, Vec::new(), 0);
-        for file in wanted.files.iter().filter(|file| is_source(&file.name)) {
-            let object = format!("{}.o", file.name);
+        for (at, file) in wanted.files.iter().enumerate().filter(|(_, file)| is_source(&file.name.to_ascii_lowercase()))
+        {
+            let object = wanted.object(at);
             let driver = if file.name.ends_with(".c") { "gcc.exe" } else { "g++.exe" };
             let mut words = wanted.options(&file.name);
             words.extend([format!("-Wlarger-than={LARGE}"), "-MD".into(), "@../link/compile.txt".into(), "-o".into()]);
@@ -1014,6 +1106,8 @@ impl Compute {
                 Err(Miss::End(end, words)) => {
                     let words = heard(words);
                     let is_large = has_no_room(&words);
+                    let is_missing = wanted.project.is_some() && words.contains("No such file or directory");
+                    let words = words + if is_missing { NOT_NAMED } else { "" };
                     return Err(if is_large { too_large(time) } else { Miss::End(end, words.into_bytes()) });
                 }
                 Err(miss) => return Err(miss),
@@ -1081,9 +1175,14 @@ impl Compute {
             return Err(too_large(time));
         }
         if image >= memory {
+            let help = match wanted.most_gb {
+                most if most > wanted.memory_gb => {
+                    format!("Set `memory_gb` higher, up to {most}, or make them smaller.")
+                }
+                _ => "Make them smaller.".into(),
+            };
             let about = format!(
-                "Nothing of it has run. Its global and static variables alone take {} MiB, and it may use {} GiB. Set `memory_gb` higher, \
-                    up to 4, or make them smaller.",
+                "Nothing of it has run. Its global and static variables alone take {} MiB, and it may use {} GiB. {help}",
                 image >> 20,
                 wanted.memory_gb
             );
@@ -1106,22 +1205,28 @@ impl Compute {
         Ok(made)
     }
 
-    /// Runs it where there is nothing of anybody else, not even of an earlier program about the same question.
+    /// Runs it where there is nothing of anybody else, not even of an earlier program about the same question. Also returns which files it
+    /// has left that nobody has asked for.
     fn start(
         &self,
         place: &mut Place,
         (program, around): (&Program, &[(String, String)]),
         bench: &Bench,
-        operation: u32,
-        limits: Limits,
+        (operation, limits): (u32, Limits),
+        project: Option<&Project>,
         halt: &Halt,
-    ) -> Result<Ran, Trouble> {
+    ) -> Result<(Ran, Vec<String>), Trouble> {
         let folder = place.fresh(&format!("run{operation}")).map_err(storage)?;
+        if let Some(project) = project {
+            project.lay(&folder)?;
+        }
         let way = |path: &Path| relative(&folder, path).unwrap_or_else(|| path.to_string_lossy().into_owned());
         let inputs: Vec<_> = bench.inputs().iter().map(|(path, id)| (way(path), id.clone())).collect();
-        let exit = bench.exit();
+        // What leaves something for a folder writes it where that belongs, and Lemma takes it from there.
+        let exit = bench.exit().filter(|_| project.is_none());
         let mut words: Vec<_> = inputs.iter().map(|(path, _)| path.clone()).collect();
         words.extend(exit.iter().flat_map(|(left, _)| bench.names().map(|name| way(&left.join(name)))));
+        words.extend(project.iter().flat_map(|project| project.arguments.iter().cloned()));
         let mut readable: Vec<_> = program.file.path().parent().into_iter().collect();
         readable.extend(folders_of(bench.inputs().iter().map(|(path, _)| &**path)));
         let errand = Errand {
@@ -1135,6 +1240,10 @@ impl Compute {
         const LEFT: u64 = 100;
         let exits = Exits { place: exit.map(|(folder, bytes)| (folder, bytes, LEFT)), stream: None };
         let mut ran = sandbox::carry(&self.install, errand, halt, exits).map_err(storage)?;
+        if let Some(project) = project {
+            project.collect(&folder, bench.exit().map(|(exit, _)| exit));
+        }
+        let others = project.map(|project| project.others(&folder)).unwrap_or_default();
         remove(&folder);
         ran.is_full = folder.exists();
         // The model is told which file it was, and not where that is on this computer.
@@ -1149,7 +1258,7 @@ impl Compute {
         let folders: Vec<_> = folders.into_iter().flatten().map(text).collect();
         [ran.stdout, ran.stderr] =
             [ran.stdout, ran.stderr].map(|said| sandbox::without(hide(said, &hidden), &names, &folders));
-        Ok(ran)
+        Ok((ran, others))
     }
 
     /// What somebody has to know who decides about this program.
@@ -1178,8 +1287,12 @@ impl Compute {
                 ),
             });
         }
-        notes.extend(self.files(&wanted.inputs, &wanted.outputs));
-        let (seconds, memory, has_inputs) = (wanted.seconds, wanted.memory_gb << 30, !wanted.inputs.is_empty());
+        notes.extend(match &wanted.project {
+            Some(project) => project.notes(&wanted.outputs),
+            None => self.files(&wanted.inputs, &wanted.outputs),
+        });
+        let has_inputs = !wanted.inputs.is_empty() || wanted.project.is_some();
+        let (seconds, memory) = (wanted.seconds, wanted.memory_gb << 30);
         Waiting {
             who: None,
             about,
@@ -1240,12 +1353,33 @@ mod tests {
             let sources = sources.map(|defines| json!({"repository": "a/b", "revision": "v1", "files": [], "include": [], "defines": defines}));
             let call = json!({"files": [{"name": "main.cpp", "text": "int main() {}"}], "standard": "c++20", "build": "fast",
                 "sources": sources, "inputs": [], "outputs": [], "memory_gb": 1, "seconds": 9});
-            Wanted::read(&call.to_string()).map(|_| ())
+            Wanted::read(&call.to_string(), Ceiling::default()).map(|_| ())
         };
         assert_eq!(read([&["A=1", "B"], &["A=1", "B=1", "C=2"]]), Ok(()));
         for (one, other) in [("A=1", "A=2"), ("A", "A=0"), ("A=", "A"), ("A=\"x\"", "A=x")] {
             assert_eq!(read([&[one], &["Z", other]]), Err(TWO_VALUES), "{one} {other}");
         }
+    }
+
+    /// Whoever asks for more than the user allows gets what there is, and whoever asks for less gets that.
+    #[test]
+    fn a_program_has_no_more_than_the_user_allows() {
+        let has = |memory_gb: u64, seconds: u64, ceiling: Ceiling| {
+            let call = json!({"files": [{"name": "a.cpp", "text": "int main() {}"}], "standard": "c++20", "build": "fast",
+                "inputs": [], "outputs": [], "memory_gb": memory_gb, "seconds": seconds});
+            Wanted::read(&call.to_string(), ceiling).map(|wanted| {
+                let Limits { wall_ms, cpu_ms, memory, .. } = wanted.limits();
+                (wall_ms, cpu_ms, memory >> 30)
+            })
+        };
+        let ceiling = |seconds, memory_gb| Ceiling { seconds, memory_gb };
+        let usual = Ceiling::default();
+        assert_eq!(has(3, 60, usual), Ok((60_000, 120_000, 3)));
+        assert_eq!(has(8, 301, usual), Ok((300_000, 600_000, 4)));
+        assert_eq!(has(8, 86_400, ceiling(86_400, Some(8))), Ok((86_400_000, 172_800_000, 8)));
+        assert_eq!(has(4, u64::MAX, ceiling(3_600, Some(1))), Ok((3_600_000, 7_200_000, 1)));
+        assert_eq!(has(1, 1, ceiling(86_400, Some(8))), Ok((1_000, 2_000, 1)));
+        assert!(has(0, 60, usual).is_err() && has(1, 0, usual).is_err());
     }
 
     /// Git gives some people another end of each line. Their Lemma would build other programs from the same text.

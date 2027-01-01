@@ -8,6 +8,7 @@ use super::{Ask, Chat, Command, Leave, NATIVE_OFF};
 use crate::anthropic::is_workspace;
 #[cfg(feature = "chatgpt")]
 use crate::chatgpt::{Account, State};
+use crate::compute::Ceiling;
 use crate::connect::{self, Auth, Connection, Payer, Removal, SavedKey, Services, Wish};
 use crate::engine::{Conversation, Failure, Mode};
 use crate::http::{has_key, is_harmless};
@@ -177,6 +178,23 @@ impl Chat {
             }
             self.note("Give a time, a number of requests or an amount, such as 30m 40 $5.");
         }
+    }
+
+    /// A time for one program, typed.
+    pub(super) fn ask_for_time(&mut self, now: Ceiling) -> Answer<u64> {
+        self.present("How long may one program run?\n\nType a time from 1m to 24h, such as 90m or 6h.");
+        while let Some(line) = self.answer(Ask::Text)? {
+            let words = line.trim();
+            if words.is_empty() {
+                return Ok(None);
+            }
+            // Only a time, and nothing else that this could be.
+            if let Some(changed) = now.changed(words).filter(|_| settings::duration(words).is_some()) {
+                return Ok(Some(changed.seconds));
+            }
+            self.note("Type a time from 1m to 24h, such as 90m or 6h.");
+        }
+        Ok(None)
     }
 
     fn change_effort(&mut self) -> Result<(), Leave> {

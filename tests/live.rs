@@ -123,6 +123,75 @@ fn without_color_everything_is_still_there() {
     assert!(!colors.contains("\x1b[38") && !colors.contains("\x1b[48"), "{colors:?}");
 }
 
+/// What the scripted answer looks like in windows of several widths, and again after the window has changed.
+#[test]
+fn an_answer_about_mathematics_looks_like_one() {
+    let kept = [
+        "a*b*c = 1 with a, b, c > 0",
+        "s_n = ∑_{k≤n} x_k",
+        "x_n &= \\frac{x_0}{1 + n\\,|x_0|} \\\\",
+        "    &\\le \\frac{1}{n}",
+        "\\end{aligned}",
+        "f_*(μ) = μ only for μ = δ_0.",
+        "   - On a torus it holds with ‖x‖",
+        "  | * | # | * |",
+        "  def orbit(x, steps):",
+        "          x = x / (1 + abs(x))  # never negative",
+        "╞══════╪════════╪════════╪",
+        "│   10 │   1/12 │ 0.1000 │",
+        "  fn step(x: f64) -> f64 { x / (1.0 + x.abs()) } // rounds",
+        "Still open is the case of infinitely many starts at once.",
+    ];
+    for columns in [80, 120, 160] {
+        let mut window = Window::with(&[("COLORTERM", "truecolor")], (columns, 50));
+        window.send("write");
+        window.shows("starts at once.");
+        let check = |window: &mut Window| {
+            let all = window.terminal.history().join("\n");
+            let flat = all.split_whitespace().collect::<Vec<_>>().join(" ");
+            for text in kept {
+                // Words can be in the next row, and a program or a formula cannot.
+                assert!(
+                    all.contains(text) || !text.starts_with(' ') && flat.contains(text),
+                    "{columns}: {text}\n{all}"
+                );
+            }
+            for mark in ["**", "`", "## ", "|---", "***", "](http"] {
+                assert!(!all.contains(mark), "{columns}: {mark}\n{all}");
+            }
+        };
+        check(&mut window);
+        // A long program is one line for whoever copies it, and everything is still there in another width.
+        window.terminal.resize(70, 40);
+        window
+            .until("the new width", |window| window.terminal.rows().iter().any(|row| row.trim_end() == "─".repeat(70)));
+        window.shows("starts at once.");
+    }
+}
+
+/// Where there is no window, or nobody wants one, the answer is what the model has written.
+#[test]
+fn without_a_window_the_answer_stays_as_it_was_written() {
+    let written = include_str!("../src/demo.md").trim_end().replace("\r\n", "\n");
+    let scratch = Scratch::new();
+    let run = |theme: &str| {
+        let mut command = support::lemma(&scratch);
+        let output = command.args(["run", "--demo", "write"]).env("LEMMA_THEME", theme).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n")
+    };
+    for theme in ["", "dark", "plain"] {
+        assert_eq!(run(theme).trim_end(), written, "{theme}");
+    }
+    let mut window = Window::with(&[("NO_COLOR", "1")], (100, 60));
+    window.send("write");
+    window.shows("starts at once.");
+    let all = window.terminal.history().join("\n");
+    for text in ["## 1. Bound", "**monotone**", "```lean", "| 1000 | 1/1002 | 0.0010 |"] {
+        assert!(all.contains(text), "{text}\n{all}");
+    }
+    assert!(!window.terminal.received().contains("\x1b[48"));
+}
+
 #[test]
 fn some_people_want_lines() {
     for (name, value) in [("LEMMA_THEME", "plain"), ("LEMMA_THEME", "lines"), ("TERM", "dumb")] {

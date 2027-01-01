@@ -6,6 +6,8 @@
 //! What is in this file is there on every system, because saved conversations are. The rest only is where something can run:
 //! `local` decides what may run and passes it on to those who know how, and each kind of work has a file of its own.
 
+#[path = "compute/ceiling.rs"]
+mod ceiling;
 #[cfg(windows)]
 #[path = "compute/cpp.rs"]
 mod cpp;
@@ -43,6 +45,9 @@ mod local;
 #[path = "compute/packages.rs"]
 mod packages;
 #[cfg(windows)]
+#[path = "compute/project.rs"]
+mod project;
+#[cfg(windows)]
 #[path = "compute/python.rs"]
 mod python;
 #[cfg(windows)]
@@ -65,6 +70,7 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub use ceiling::{Ceiling, MEMORIES, TIMES};
 #[cfg(windows)]
 pub use cpp::{OWN as OWN_CPP, own as own_cpp};
 #[cfg(windows)]
@@ -177,8 +183,23 @@ pub const CHECK_LEAN: Tool = Tool {
     schema: r#"{"type":"object","properties":{"theorem":{"type":"string"},"statement":{"type":"string"},"meaning":{"type":"string"},"definitions":{"type":"string"},"imports":{"type":"array","items":{"type":"string"}},"source":{"type":"string"},"seconds":{"type":"integer"},"memory_gb":{"type":"integer"}},"required":["theorem","statement","meaning","definitions","imports","source","seconds","memory_gb"],"additionalProperties":false}"#,
 };
 
+/// Only there if somebody works in a folder, see [`crate::files`].
+pub const RUN_FILE: Tool = Tool {
+    name: "run_file",
+    about: "Run a program that is a file of the user's folder: .py, .cpp, .cc, .cxx or .c. It has the same isolation as in run_python \
+        and run_cpp, so it works on copies: of `path` and of all `files`, which are paths or patterns such as src/*.h or data/*.csv. \
+        They lie where they lie in the folder, its current directory is the folder itself, and nothing else of it is there. \
+        Sources among `files` are compiled and linked with a C++ program. `arguments` are its command line. Each of its `outputs`, \
+        with a path in the folder and the most megabytes that it may take, comes into the folder once it completes, and the folders \
+        for them are there already. Whatever else it writes is gone afterwards. `packages` are for Python, `libraries`, `build` and \
+        `memory_gb` for C++, as in run_python and run_cpp. If something the user wants to keep has to be computed, write the program \
+        with write_file, run it with this, and correct it with edit_file until it does what it should. For a quick look at something \
+        use run_python.",
+    schema: r#"{"type":"object","properties":{"path":{"type":"string"},"arguments":{"type":"array","items":{"type":"string"}},"files":{"type":"array","items":{"type":"string"}},"outputs":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"megabytes":{"type":"integer"}},"required":["path","megabytes"],"additionalProperties":false}},"packages":{"type":"array","items":{"type":"string"}},"libraries":{"type":"array","items":{"type":"string"}},"build":{"type":"string","enum":["fast","native","checked"]},"memory_gb":{"type":"integer"},"seconds":{"type":"integer"}},"required":["path","arguments","files","outputs","packages","libraries","build","memory_gb","seconds"],"additionalProperties":false}"#,
+};
+
 /// Everything that Lemma itself offers for work on this computer. A tool stays in the history once it was offered.
-const OWN: [&str; 5] = [PYTHON.name, CPP.name, VERIFY.name, SOLVE.name, CHECK_LEAN.name];
+const OWN: [&str; 6] = [PYTHON.name, CPP.name, VERIFY.name, SOLVE.name, CHECK_LEAN.name, RUN_FILE.name];
 
 /// Whether this is one of them, in whatever version of Lemma.
 pub fn is_own(name: &str) -> bool {
@@ -187,29 +208,66 @@ pub fn is_own(name: &str) -> bool {
 
 /// What a model is told once it can no longer use what its history still offers.
 fn off(name: &str) -> String {
-    format!("Lemma note: `{name}` cannot be used now. Go on without it, and say what you could not check.")
+    format!("{NOTE}`{name}`{OFF}")
 }
 
 /// Follows [`off`] once that is over.
 fn on(name: &str) -> String {
-    format!("Lemma note: `{name}` can be used again.")
+    format!("{NOTE}`{name}`{ON}")
+}
+
+const NOTE: &str = "Lemma note: ";
+const OFF: &str = " cannot be used now. Go on without it, and say what you could not check.";
+const ON: &str = " can be used again.";
+
+/// What such a note has said about a tool. Those for work in a folder come and go together, and one note names all of them.
+fn said(note: &str, name: &str) -> Option<bool> {
+    let is_about = |end: &str| {
+        let names = note.strip_prefix(NOTE).and_then(|rest| rest.strip_suffix(end));
+        names.is_some_and(|names| {
+            names.split(", ").any(|one| one.strip_prefix('`').and_then(|one| one.strip_suffix('`')) == Some(name))
+        })
+    };
+    if is_about(ON) { Some(true) } else { is_about(OFF).then_some(false) }
 }
 
 /// What the model has to be told about what it can use, given what is there for its next response.
-pub fn untold(items: &[Item], served: &[Tool]) -> Vec<String> {
-    let news = |name: &&str| {
-        let is_served = served.iter().any(|tool| tool.name == *name);
-        let (off, on) = (off(name), on(name));
+pub fn untold(items: &[Item], served: &[Tool], ceiling: Option<Ceiling>) -> Vec<String> {
+    // Whether it can be used from here on, if that is not what the model thinks.
+    let news = |name: &str| {
+        let is_served = served.iter().any(|tool| tool.name == name);
         let is_thought_so = items.iter().rev().find_map(|item| match item {
-            Item::Offer(tool) if tool.name == *name => Some(true),
-            Item::Guidance(note) if *note == on => Some(true),
-            Item::Guidance(note) if *note == off => Some(false),
+            Item::Offer(tool) if tool.name == name => Some(true),
+            Item::Guidance(note) => said(note, name),
             _ => None,
         })?;
-        (is_served != is_thought_so).then_some(if is_served { on } else { off })
+        (is_served != is_thought_so).then_some(is_served)
     };
+    let one = |name: &&str| news(name).map(|is_served| if is_served { on(name) } else { off(name) });
+    let (mut more, mut less) = (Vec::new(), Vec::new());
+    for tool in crate::workspace::own(true, true) {
+        match news(tool.name) {
+            Some(true) => more.push(tool.name),
+            Some(false) => less.push(tool.name),
+            None => {}
+        }
+    }
+    let files = [(more, on as fn(&str) -> String), (less, off)];
+    let files = files.into_iter().filter(|(names, _)| !names.is_empty()).map(|(names, say)| say(&names.join("`, `")));
     // Whoever cannot have helpers cannot wait for one either.
-    OWN.iter().chain([&crate::helper::DELEGATE.name]).filter_map(news).collect()
+    let news = OWN.iter().chain([&crate::helper::DELEGATE.name]).filter_map(one).chain(files);
+    let runs = served.iter().any(|tool| [PYTHON.name, CPP.name].contains(&tool.name));
+    news.chain(ceiling.filter(|_| runs).and_then(|ceiling| newly(items, ceiling))).collect()
+}
+
+/// How much a program can have, unless the model knows that.
+fn newly(items: &[Item], ceiling: Ceiling) -> Option<String> {
+    let note = ceiling.note();
+    let last = items.iter().rev().find_map(|item| match item {
+        Item::Guidance(said) if said.starts_with(ceiling::NOTE) => Some(said == &note),
+        _ => None,
+    });
+    (!last.unwrap_or(ceiling == Ceiling::default())).then_some(note)
 }
 
 /// The solver, as people read it.
@@ -219,14 +277,11 @@ pub const CADICAL: &str = "CaDiCaL";
 #[cfg(windows)]
 pub const TOOLS: [&depot::Part<'static>; 1] = [&cpp::COMPILER];
 
-/// How long one program may run at most, in seconds.
-#[cfg(windows)]
-const LONGEST: u64 = 300;
 /// How long a program may be. More would not fit into a conversation either.
 #[cfg(windows)]
 const CODE_BYTES: usize = 256 << 10;
 
-/// So much memory may all processes of one program have together, unless it has asked for more.
+/// So much memory has whatever Lemma itself runs for this, unless it needs more.
 #[cfg(windows)]
 const MEMORY: u64 = 1 << 30;
 /// So much may a program leave for good without a question, in all.
@@ -240,6 +295,8 @@ pub struct About {
     call: Call,
     question: u64,
     revision: u32,
+    /// What was in the files of a folder that it is made of.
+    files: String,
 }
 
 /// A program that waits for a decision.
@@ -270,6 +327,8 @@ impl Waiting {
 /// The last program and what has come of it, for whoever asks.
 #[derive(Clone, Debug)]
 pub struct Shown {
+    /// What the program is written in.
+    pub language: &'static str,
     pub code: String,
     pub words: String,
     pub printed: String,
@@ -312,6 +371,8 @@ pub fn unavailable(code: &str) -> &'static str {
             "Not run. exec\\lemma-exec.exe is not the one that belongs to this Lemma, so nothing was started."
         }
         "helper_busy" => "Not run. Another program has exec\\lemma-exec.exe to itself. That can be over in a moment.",
+        "file_changed" => "Not run. Somebody has changed one of its files at this moment.",
+        "file_unfit" => "Not run. Something about its files or its settings does not fit.",
         "runtime_missing" => "Not run. The Python that belongs to this Lemma is missing.",
         "runtime_modified" => {
             "Not run. The Python of this Lemma is not what it was delivered with. The folder of this Lemma has to be replaced."
@@ -455,6 +516,12 @@ pub fn unavailable(code: &str) -> &'static str {
 #[serde(default)]
 pub struct Told {
     tool: String,
+    /// For a program that is a file, what it is written in and where it is.
+    language: String,
+    file: String,
+    /// What has come into the folder, and what has not.
+    placed: Vec<(String, u64)>,
+    unplaced: Vec<String>,
     outcome: String,
     ms: u64,
     exception: Option<String>,
@@ -481,10 +548,21 @@ fn unconfirmed(id: &str, outcome: &str, why: &str) -> String {
 }
 
 /// The same in one line for people, if it is about a program of ours.
+/// Whether that has come to what it was for, or was ended by the user. Otherwise somebody should notice.
+pub fn is_fine(event: &str) -> bool {
+    let event: Value = serde_json::from_str(event).unwrap_or_default();
+    matches!(event["outcome"].as_str(), None | Some("completed" | "independently_rechecked" | "cancelled"))
+}
+
 pub fn line(event: &str) -> Option<String> {
+    if let Some(line) = serde_json::from_str(event).ok().and_then(|event| crate::files::line(&event)) {
+        return Some(line);
+    }
     let Ok(told) = serde_json::from_str::<Told>(event) else { return crate::helper::line(event) };
     match &*told.tool {
-        tool if [PYTHON.name, CPP.name, SOLVE.name, CHECK_LEAN.name].contains(&tool) => Some(words(&told)),
+        tool if [PYTHON.name, CPP.name, SOLVE.name, CHECK_LEAN.name, RUN_FILE.name].contains(&tool) => {
+            Some(words(&told))
+        }
         tool if tool == VERIFY.name => {
             let why = told.why.as_deref().unwrap_or_default();
             let why = if told.outcome == "inconclusive" { undecided(why) } else { unavailable(why).into() };
@@ -502,14 +580,16 @@ pub fn line(event: &str) -> Option<String> {
 
 fn words(told: &Told) -> String {
     let who = match &*told.tool {
-        tool if tool == CPP.name => "C++",
+        tool if tool == CPP.name || told.language == "cpp" => "C++",
         tool if tool == SOLVE.name => CADICAL,
         tool if tool == CHECK_LEAN.name => "Lean",
         _ => "Python",
     };
     let time = match told.ms {
         ms @ ..1_000 => format!("{ms} ms"),
-        ms => format!("{:.1} s", ms as f64 / 1_000.0),
+        ms @ ..600_000 => format!("{:.1} s", ms as f64 / 1_000.0),
+        ms @ ..7_200_000 => format!("{} min", ms / 60_000),
+        ms => format!("{} h {} min", ms / 3_600_000, ms / 60_000 % 60),
     };
     let line = match &*told.outcome {
         "completed" => format!("{who} completed · {time}"),
@@ -559,6 +639,15 @@ fn words(told: &Told) -> String {
     });
     let compiled = told.compiled.map(|ms| format!(" · compiled in {:.1} s", ms as f64 / 1_000.0)).unwrap_or_default();
     let mut line = format!("{line}{compiled}{with}{}", got.unwrap_or_default());
+    if !told.file.is_empty() {
+        let _ = write!(line, " · {}", told.file);
+    }
+    for (name, bytes) in &told.placed {
+        let _ = write!(line, " · wrote {name}, {}", size(*bytes));
+    }
+    if !told.unplaced.is_empty() {
+        let _ = write!(line, " · did not write {}", told.unplaced.join(", "));
+    }
     for (name, bytes) in &told.kept {
         let _ = write!(line, " · kept {name}, {}", size(*bytes));
     }
@@ -605,12 +694,16 @@ pub struct Kit<'a> {
     pub compute: Option<&'a Compute>,
     /// Whoever can have somebody help.
     pub team: Option<&'a dyn Tools>,
+    /// The folder in which somebody works.
+    pub files: Option<&'a crate::files::Desk>,
 }
 
 impl Kit<'_> {
     fn of(&self, name: &str) -> Option<&dyn Tools> {
         let compute = self.compute.map(|compute| compute as &dyn Tools);
-        [compute, self.own, self.team].into_iter().flatten().find(|tools| tools.knows(name))
+        let files = self.files.map(|files| files as &dyn Tools);
+        // One of the programs is a file, so that comes before the others.
+        [files, compute, self.own, self.team].into_iter().flatten().find(|tools| tools.knows(name))
     }
 }
 
@@ -618,7 +711,8 @@ impl Tools for Kit<'_> {
     fn tools(&self) -> Vec<Tool> {
         let compute = self.compute.map(Tools::tools).unwrap_or_default();
         let team = self.team.map(Tools::tools).unwrap_or_default();
-        self.own.map(Tools::tools).unwrap_or_default().into_iter().chain(compute).chain(team).collect()
+        let files = self.files.map(Tools::tools).unwrap_or_default();
+        self.own.map(Tools::tools).unwrap_or_default().into_iter().chain(compute).chain(team).chain(files).collect()
     }
 
     fn permit(&self, ask: &Ask<'_>) -> Permit {
@@ -645,8 +739,36 @@ impl Tools for Kit<'_> {
         self.of(&ask.call.name)?.ask(ask, others)
     }
 
+    fn is_shared(&self) -> bool {
+        self.files.is_some()
+    }
+
+    fn look(&self, control: &Control) -> bool {
+        self.files.is_none_or(|files| files.look(control))
+    }
+
+    fn note(&self) -> Option<String> {
+        self.files?.note()
+    }
+
+    fn findings(&self) -> Option<String> {
+        self.files?.findings()
+    }
+
+    fn is_private(&self) -> bool {
+        self.files.is_some_and(Tools::is_private)
+    }
+
+    fn standing(&self, items: &[Item]) -> Option<String> {
+        self.files?.standing(items)
+    }
+
     fn leave(&self, is_open: bool) {
         self.team.iter().for_each(|team| team.leave(is_open));
+    }
+
+    fn ceiling(&self) -> Option<Ceiling> {
+        self.compute.and_then(Tools::ceiling)
     }
 
     fn stands(&self, cited: &Cited<'_>, control: &Control) -> Result<String, String> {
@@ -656,5 +778,39 @@ impl Tools for Kit<'_> {
             (_, Some(own)) if !cited.id.starts_with("ev-") => own.stands(cited, control),
             _ => Err(unconfirmed(cited.id, "unavailable", "helper_missing")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is usual stands in the tools already. Everything else is said once, and again when it changes.
+    #[test]
+    fn a_model_hears_how_much_a_program_can_have_when_that_is_new() {
+        let usual = Ceiling::default();
+        let more = Ceiling { seconds: 7_200, memory_gb: Some(8) };
+        let mut items = vec![Item::Offer(PYTHON), Item::Offer(CPP)];
+        let mut hear = |ceiling, served: &[Tool]| {
+            let notes = untold(&items, served, ceiling);
+            items.extend(notes.iter().cloned().map(Item::Guidance));
+            notes
+        };
+        let both = [PYTHON, CPP];
+        assert!(hear(Some(usual), &both).is_empty() && hear(None, &both).is_empty());
+        let said = hear(Some(more), &both);
+        assert!(
+            said.len() == 1 && said[0].contains("at most 7200 seconds") && said[0].contains("is at most 8."),
+            "{said:?}"
+        );
+        assert!(hear(Some(more), &both).is_empty());
+        let said = hear(Some(usual), &both);
+        assert!(
+            said.len() == 1 && said[0].contains("at most 300 seconds") && said[0].contains("is at most 4."),
+            "{said:?}"
+        );
+        assert!(hear(Some(usual), &both).is_empty());
+        // Nobody has to know who can run nothing.
+        assert!(hear(Some(more), &[]).iter().all(|note| !note.contains("seconds")));
     }
 }

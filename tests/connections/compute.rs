@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lemma::compute::{Index, Install, Programs};
+use lemma::compute::{Ceiling, Index, Install, Programs};
 use lemma_exec::supervise::Helper;
 
 use support::window::Window;
@@ -16,8 +16,11 @@ use super::experiments::play;
 use super::panels::{at, choose, open as window_of};
 use super::*;
 
-pub const TESTS: &[(&str, fn())] =
-    tests![without_its_parts_nothing_runs_and_everything_else_works, a_model_can_ask_only_where_somebody_has_said_so];
+pub const TESTS: &[(&str, fn())] = tests![
+    without_its_parts_nothing_runs_and_everything_else_works,
+    a_model_can_ask_only_where_somebody_has_said_so,
+    somebody_chooses_how_much_a_program_can_have,
+];
 
 pub const REAL: &[(&str, fn())] = tests![
     a_helper_that_somebody_has_to_themselves_is_not_missing,
@@ -42,6 +45,8 @@ pub const REAL: &[(&str, fn())] = tests![
     the_same_error_again_and_again_is_no_progress,
     a_lemma_that_dies_runs_nothing_again,
     persist_goes_on_after_a_failed_experiment,
+    a_program_gets_what_it_asks_for_up_to_what_the_user_allows,
+    a_change_counts_for_the_next_program_and_the_model_hears_of_it,
 ];
 
 /// What the model does next.
@@ -277,6 +282,146 @@ fn a_model_can_ask_only_where_somebody_has_said_so() {
     let asked = &bodies(&world)[before];
     assert_eq!(Dialect::Responses.offered(asked), 0, "{asked}");
     assert!(!world.home().join("compute").exists());
+}
+
+/// In the panel, in words and after a restart. The model only hears of what is not as usual.
+fn somebody_chooses_how_much_a_program_can_have() {
+    let world = scripted(|_, _| say_so("Good."));
+    let parts = world.scratch.path().join("parts");
+    fs::create_dir(&parts).unwrap();
+    for name in ["lemma-exec.exe", "runtime.txt"] {
+        fs::write(parts.join(name), "").unwrap();
+    }
+    install(&world, &parts.join("lemma-exec.exe"), [0; 32], &parts, [0; 32]);
+    let saved = || settings::load(&world.home()).compute;
+    let has = |panel: &str, name: &str, value: &str| {
+        panel.lines().any(|line| line.contains(name) && line.trim_end().ends_with(&format!(" {value}")))
+    };
+    let can_have = |body: &Value| body.to_string().contains("can have at most");
+    let mut window = at(&world);
+    window.send("nothing was chosen");
+    sees(&mut window, "Good.");
+    assert!(!can_have(&bodies(&world)[0]) && saved().is_none());
+
+    window.write("/compute");
+    window.agree();
+    let panel = window.asks("How much may one program of the model have?");
+    assert!(has(&panel, ". Time ", "5 minutes") && has(&panel, ". Memory ", "automatic"), "{panel}");
+    choose(&mut window, "Time ");
+    let panel = window.asks("How long may one program run?");
+    for time in ["5 minutes", "15 minutes", "30 minutes", "1 hour", "Another time"] {
+        assert!(panel.contains(time), "{panel}");
+    }
+    choose(&mut window, "Another time");
+    window.asks("Type a time from 1m to 24h, such as");
+    window.terminal.press("25h");
+    window.agree();
+    window.until("a hint", |window| window.panel().is_some_and(|panel| panel.matches("Type a time").count() > 1));
+    window.terminal.press("90m");
+    window.agree();
+    window.until("the time", |window| window.panel().is_some_and(|panel| has(&panel, ". Time ", "90 minutes")));
+    choose(&mut window, "Memory ");
+    window.asks("How much memory may one program have?");
+    choose(&mut window, "2 GiB");
+    window.until("the memory", |window| window.panel().is_some_and(|panel| has(&panel, ". Memory ", "2 GiB")));
+    choose(&mut window, "Done");
+    sees(&mut window, "may run for up to 90 minutes and have 2 GiB of memory.");
+    window.until("the setting at the bottom", |window| window.below().contains("Programs up to 90 minutes, 2 GiB"));
+    assert_eq!(saved(), Some(Ceiling { seconds: 5_400, memory_gb: Some(2) }));
+    window.send("more than usual");
+    window.until("an answer", |_| world.questions().len() == 2);
+    let body = bodies(&world)[1].to_string();
+    assert!(
+        body.contains("can have at most 5400 seconds now") && body.contains("`run_python` has up to 2 GiB"),
+        "{body}"
+    );
+    window.until("the end", |window| window.place().is_some());
+
+    for words in ["30", "3gb", "25h", "1h please"] {
+        window.send(&format!("/compute {words}"));
+        sees(&mut window, "Type a time from 1m to 24h, 1gb");
+    }
+    assert_eq!(saved(), Some(Ceiling { seconds: 5_400, memory_gb: Some(2) }));
+    window.send("/status");
+    let most = "One program of the model may run for up to 90 minutes and have 2 GiB of memory.";
+    window.until("the state", |window| {
+        window.terminal.text().rsplit_once("/status").is_some_and(|(_, after)| after.contains(most))
+    });
+    window.leave();
+
+    // Another window has it as well, and can take it back.
+    let mut window = at(&world);
+    assert!(window.below().contains("Programs up to 90 minutes, 2 GiB"), "{}", window.below());
+    window.write("/compute");
+    window.agree();
+    window.asks("How much may one program of the model have?");
+    choose(&mut window, "Restore the defaults");
+    window.until("the defaults", |window| window.panel().is_some_and(|panel| has(&panel, ". Time ", "5 minutes")));
+    // Nothing that was chosen is lost on the way back.
+    window.terminal.press(&support::window::escape());
+    sees(&mut window, "may run for up to 5 minutes and have the usual memory");
+    assert_eq!(saved(), Some(Ceiling::default()));
+    window.leave();
+}
+
+/// The time is what the helper was told, because nobody wants to wait for the end of it here. That it keeps to the time is the
+/// subject of other tests.
+fn a_program_gets_what_it_asks_for_up_to_what_the_user_allows() {
+    const LARGE: &str = "a = bytearray(1500 << 20)\nprint(len(a) >> 20)";
+    let limits = |ceiling: Option<Ceiling>, program: fn() -> Next| {
+        let world = with_pack(scripted(move |_, results| match results.len() {
+            0 => program(),
+            _ => say_so("Done."),
+        }));
+        settings::update(&world.home(), |all| all.compute = ceiling).unwrap();
+        let done = once(&world, &["--compute"], "work it out");
+        assert_eq!(done.code(), 0, "{}", done.stderr);
+        let limits = last_limits(&world);
+        (results(&world).remove(0), ["wall_ms", "cpu_ms", "memory"].map(|name| limits[name].as_u64().unwrap()))
+    };
+    let ceiling = |seconds, memory_gb| Some(Ceiling { seconds, memory_gb });
+    let long = || Next::Run(LARGE.into(), 100_000);
+    let (usual, had) = limits(None, long);
+    assert_eq!((&usual["status"], had), (&json!("memory_limit"), [300_000, 600_000, 1 << 30]), "{usual}");
+    let (more, had) = limits(ceiling(86_400, Some(2)), long);
+    assert_eq!((&more["stdout"], had), (&json!("1500\n"), [86_400_000, 172_800_000, 2 << 30]), "{more}");
+    // Whoever asks for less gets less.
+    let (less, had) = limits(ceiling(3_600, None), || run("print(1)"));
+    assert_eq!((&less["stdout"], had), (&json!("1\n"), [30_000, 60_000, 1 << 30]), "{less}");
+    is_quiet();
+}
+
+/// What the helper was told about the last program.
+fn last_limits(world: &World) -> Value {
+    let db = rusqlite::Connection::open(world.home().join("artifacts/evidence.db")).unwrap();
+    let limits: String = db
+        .query_row("SELECT json_extract(parameters, '$.limits') FROM job ORDER BY key DESC LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    serde_json::from_str(&limits).unwrap()
+}
+
+fn a_change_counts_for_the_next_program_and_the_model_hears_of_it() {
+    let world = with_pack(scripted(|_, results| match results.len() {
+        0 => Next::Run("import time\nprint('begun')\ntime.sleep(4)".into(), 900),
+        1 => Next::Run("print('next')".into(), 900),
+        _ => say_so("That is all."),
+    }));
+    let mut window = at(&world);
+    window.send("work it out");
+    window.until("a program", |window| window.terminal.text().contains("Running Python") && is_running());
+    window.send("/compute 2h 4gb");
+    sees(&mut window, "up to 2 hours and have 4 GiB of memory");
+    sees(&mut window, "That is all.");
+    window.leave();
+    assert_eq!(last_limits(&world)["wall_ms"], 900_000);
+    assert_eq!(last_limits(&world)["memory"], 4_u64 << 30);
+    let bodies = bodies(&world);
+    let heard = |body: &Value| body.to_string().matches("can have at most 7200 seconds now").count();
+    assert_eq!(bodies.iter().map(heard).collect::<Vec<_>>(), [0, 1, 1]);
+    assert_eq!(settings::load(&world.home()).compute, Some(Ceiling { seconds: 7_200, memory_gb: Some(4) }));
+    is_quiet();
 }
 
 fn a_helper_that_somebody_has_to_themselves_is_not_missing() {

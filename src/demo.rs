@@ -11,6 +11,9 @@ use crate::web::Web;
 
 pub const QUESTION: &str = "Find a nonzero element whose square is zero in ℚ[x]/(x²), and check it.";
 
+/// An answer with everything in it that answers about mathematics have: for looking at how that is shown.
+const WRITTEN: &str = include_str!("demo.md");
+
 /// Plays fixed replies. The position in the script is the number of replies since the user's last message,
 /// so it cannot depend on Persist.
 pub struct Script;
@@ -52,6 +55,7 @@ impl Provider for Script {
                 }
                 settled(say("That is all of them.", text))
             }
+            ("write", _) => settled(say(WRITTEN, text)),
             (question, _) if !question.contains("square is zero") => settled(say(
                 &format!("This demo is scripted and cannot answer “{prompt}”. Try “hello”, or: {QUESTION}"),
                 text,

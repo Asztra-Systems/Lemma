@@ -1,12 +1,11 @@
-"""Runs a program of the model as the main module. Lemma starts this with the program, the place for a record, the list of the
-folders with packages, and the files that the program is about."""
+"""Runs a program of the model as the main module. Lemma starts this with the program, what it is called, its home, the place for a
+record, the list of the folders with packages, and whatever the program itself gets."""
 import sys
 
 
-def run(source, record, packages, *files):
+def run(source, name, home, record, packages, *files):
     import os, sitecustomize, types
 
-    name = "program.py"
     main = types.ModuleType("__main__")
     main.__file__ = name
     # By this name the processes of `multiprocessing` find it. Without that they fail and are started again, for ever.
@@ -24,11 +23,11 @@ def run(source, record, packages, *files):
     os.environ["PROCESSOR_ARCHITECTURE"] = "AMD64"
     os.environ["WINDIR"] = os.environ["SYSTEMROOT"]
     # The home of whoever this is. Some packages do not start without one.
-    os.environ["USERPROFILE"] = os.getcwd()
+    os.environ["USERPROFILE"] = home
     # Nothing in here can show a figure, and looking for fonts takes a second that one question should pay once. With this dot
     # nobody takes the folder for the package.
     os.environ["MPLBACKEND"] = "agg"
-    os.environ["MPLCONFIGDIR"] = os.path.join(os.getcwd(), ".matplotlib")
+    os.environ["MPLCONFIGDIR"] = os.path.join(home, ".matplotlib")
     # These are no site directories, so nothing in them runs before somebody imports it.
     with open(packages, encoding="utf-8") as file:
         folders = file.read().splitlines()
@@ -36,7 +35,8 @@ def run(source, record, packages, *files):
     # For every other Python that the program starts, such as the ones of joblib.
     os.environ["PYTHON_PACKAGES"] = os.pathsep.join(folders)
     # What earlier programs have left can be imported, but never in place of a module of Python or of a package.
-    sys.path += [os.path.dirname(source), os.getcwd()]
+    # A file of a folder finds first what lies beside it, as everywhere.
+    sys.path += dict.fromkeys([os.path.dirname(os.path.abspath(name)), os.path.dirname(source), os.getcwd()])
     # Saying how a program has ended takes memory, and when it has used up all of it there is no other. Nobody writes to this, so
     # it costs nothing but the right to have it.
     spare = bytes(16 << 20)

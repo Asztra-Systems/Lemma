@@ -7,14 +7,45 @@ Persist, Lemma keeps working on a question across several attempts instead of st
 
 Conversations are saved on your computer. You can close the window at any time and go on later.
 
-This is an early version. The model can search the web, if its provider offers that, and says where it has looked. If
-you build Lemma [together with its Python](#with-python), the model can also run programs in Python, C++ and C, isolated
-from your files and from the network, with public packages such as NumPy, SciPy and SymPy and with public libraries such
-as GMP, FLINT and Eigen. It cannot read or change your files.
+This is an early version. The model can search the web, if its provider offers that, and says where it has looked. In a
+folder that you allow, it can read and change [your files](#your-files). It can also run programs in Python, C++ and C,
+isolated from everything else of yours and from the network, with public packages such as NumPy, SciPy and SymPy and with
+public libraries such as GMP, FLINT and Eigen.
 
 ## Install
 
-Lemma runs on Windows. Building it takes [Rust](https://rustup.rs) 1.96 or later and the Visual C++ build tools.
+Lemma runs on Windows 10 and 11 with 64 bits. It needs no Python, no compiler and nothing else. Running programs takes a
+Windows 11 that can isolate them strictly enough. On any other, Lemma says so and does everything else.
+
+Nobody has published a download yet. Until then, [build the installer](packaging/windows/README.md) or [Lemma
+alone](#build-it-yourself).
+
+1. Start `Lemma-0.1.0-windows-x64-setup.exe` and choose Install. It is for you alone and asks for no administrator.
+2. Open a new terminal. One that was open before does not know the word `lemma` yet, and neither does one in an editor
+   that was open before.
+3. Go to a folder in which you want to work, and type `lemma`. It asks you to sign in, and then you can begin.
+
+```powershell
+cd C:\Users\you\Research
+lemma
+```
+
+This version is not signed, so Windows can warn you before it starts. If Smart App Control is on, Windows can refuse Lemma,
+or the programs that it compiles for the model, which nobody signs. Lemma does not work around that.
+
+| | |
+| --- | --- |
+| Where it is | `%LOCALAPPDATA%\Programs\Lemma`, with `bin` at the end of your PATH. It changes nothing else there, and nothing for other users |
+| A newer version | Close Lemma and start the newer installer. It replaces the program as a whole, or not at all. If Lemma is running, it says so and changes nothing |
+| Remove it | In the settings of Windows, under Installed apps. Your conversations, keys, packages and kept results stay in `%LOCALAPPDATA%\Lemma`. Sign out with `/logout` first if your account should not stay, and delete that folder yourself if nothing should |
+| Without a window | `Lemma-0.1.0-windows-x64-setup.exe /S`, and also `/NOPATH`, `/STARTMENU` and, as the last word, `/D=C:\SOME\FOLDER`. `"%LOCALAPPDATA%\Programs\Lemma\uninstall.exe" /S` removes it. The exit code is 0 if it worked and 3 if Lemma is running |
+| Without an installer | Unpack `Lemma-0.1.0-windows-x64.zip` into a folder that belongs to you and start `bin\lemma.exe`. It uses the same conversations. Keep what is in `bin` together |
+
+`LEMMA_HOME` names another folder for what Lemma keeps.
+
+### Build it yourself
+
+Building Lemma takes [Rust](https://rustup.rs) 1.96 or later and the Visual C++ build tools.
 
 ```powershell
 cargo build --release --locked
@@ -89,7 +120,10 @@ Otherwise Lemma keeps it and asks you.
 | `/queue TEXT` | Ask something next. While an answer is coming, a plain message does the same |
 | `/web live`, `/web cached`, `/web off` | Choose [how far the model may look around](#the-web) |
 | `/sources` | Show what was looked up for this conversation |
-| `/permissions` | Choose [what the model may run by itself](#programs) |
+| `/workspace` | See or change what the model may do with [your files](#your-files) |
+| `/changes`, `/undo` | Show what Lemma has changed in your files, and take it back |
+| `/permissions` | Choose [what the model may do by itself](#programs), with programs and with your files |
+| `/compute` | Choose [how long one program may run](#how-much-a-program-can-have) and how much memory it may have |
 | `/python` | Show the last program of the model and what it printed |
 | `/lean`, `/lean on`, `/lean off` | See what there is of [Lean](#proofs-in-lean), and choose whether the model can have proofs checked with it |
 | `/research TEXT`, `/back` | Ask something in a new conversation that knows nothing of this one, and return |
@@ -109,6 +143,82 @@ gets one answer again.
 
 The model can keep notes while it works. If three replies in a row only keep notes or call tools without getting any
 further, it has to go on without tools. If two such replies do not help either, the question ends there.
+
+### Your files
+
+Go to a folder and start Lemma there. It can be empty or hold a project that you have had for years. Nothing has to be
+set up in it, and Git is not needed:
+
+```powershell
+cd C:\Users\you\Research\sum-free-sets
+lemma
+```
+
+`lemma --cd PATH` does the same from anywhere else. Where `lemma.exe` itself lies makes no difference. Lemma shows the
+folder at the top, and the first time it asks what the model may do there:
+
+| Choice | What it means |
+| --- | --- |
+| Yes, and remember that | The model reads, writes and changes files in this folder, and runs programs from it, as `/permissions` allows. The next time, nobody asks |
+| Yes, this time only | The same until you leave |
+| Only read, and remember that | It reads, and changes and runs nothing from here |
+| No | The conversation goes on without files |
+
+It only counts for this folder and what is in it, and never for one above it. Until you have said yes, no file in it is
+read. If the web is on and something is in the folder, Lemma asks one thing more: whether a search may contain what the
+model has read there. Without your yes, the conversation searches the web no more once the model has read a file of
+yours.
+
+Then say what you want. This is one request, and it can leave `research.md`, a program, a table and a figure in the
+folder, under the names that you or the model choose:
+
+> Investigate this problem. Write a C++ program that looks for counterexamples, run it, save the results as a CSV, draw
+> a figure, and write a summary in research.md.
+
+| | `auto` | `ask` | `read-only` |
+| --- | --- | --- | --- |
+| Look for files, search and read them | yes | yes | yes |
+| Write, change, move and rename them | yes | asks each time | no |
+| Run a program from the folder | yes | asks each time | no |
+| Delete a file, or change `LEMMA.md` | asks each time | asks each time | no |
+
+| Command | Effect |
+| --- | --- |
+| `/workspace` | Show the folder, what the model may do in it, and what is remembered |
+| `/workspace on`, `off`, `forget` | Ask you again, go on without files, or forget what you have said about this folder |
+| `/workspace web on`, `web off` | Choose whether searches can contain what was read here |
+| `/changes`, `/changes FILE` | List what Lemma has changed in this conversation, or show what is different in one file since Lemma first changed it |
+| `/undo`, `/undo FILE` | Take back what the last question has changed, or all changes of one file |
+
+- **Nothing is overwritten that the model has not seen.** To change a file it has to have read it as it is now. If you
+  or another program have changed it since, nothing happens, and the model reads it again. `/undo` also leaves alone
+  what somebody else has changed since. A file is complete before it takes the place of the old one. Its line ends and
+  its encoding stay as they were: UTF-8, UTF-16, or the old Western one of Windows.
+- `/undo` needs no Git. Lemma keeps what was there before among its own data, up to 512 MiB for one file, until you
+  delete the conversation. It is meant for what Lemma has just done and is no backup.
+- The model reads and writes text: Markdown, LaTeX, Typst, Python, C++, Lean, BibTeX, CSV, JSON and whatever else is
+  text. Of an image, a PDF or an archive it learns only what it is. But its programs can read any file, and write one.
+- A program of the folder runs in the [sandbox](#programs) like every other one. It gets **copies** of the files that
+  the model names, at most 300 with 1 GiB, and never sees the folder itself. What it may leave is named before it runs.
+  Lemma keeps an exact copy of each such result with its [hash and where it comes from](#kept-files-and-checks), and
+  puts it into the folder. It takes the place of an earlier result, but not of a file that somebody has changed and that
+  the model has not read. A check counts for that copy, and not for the file if you change it later. `lemma artifacts
+  ID` says which is which.
+- If you write a `LEMMA.md` into the folder, the model follows it there as it does what you say, for example how you
+  want your notation or your proofs. It cannot allow anything that you have not allowed. Lemma never makes one by
+  itself.
+- In a whole disk or your whole user folder, the model gets no files, and neither in the folders of Windows, of programs
+  or of Lemma itself. For your whole Desktop, Documents or Downloads, Lemma advises against it, and Enter alone is a no.
+  A folder in there is fine.
+- No link, junction or `..` leads out of the folder. Names that usually mean passwords or keys, such as `.env`, `.ssh`,
+  `*.pem` and `credentials.json`, are neither read nor written, and neither is `.git`. Lemma can tell them only by their
+  names, so do not keep a password in `notes.txt` in a folder where a model works.
+- Lemma looks at the folder only when the model asks for something, so a large one does not make it slower. It writes
+  nothing of its own there, and a conversation that needs no file leaves none.
+- `lemma resume` goes back to a conversation with its folder, wherever you start it. If the folder is gone, the
+  conversation goes on without files and says so. Start with `--cd` and the new path if it has moved.
+- `/research`, [helpers](#helpers), [Native Persist](#native-persist) and `lemma run` get no files of a folder. They
+  know what the conversation tells them.
 
 ### The web
 
@@ -169,9 +279,9 @@ While programs are allowed, each request also tells the model how to use them. T
 reads each time, or 8 KB with `/lean on`. With `read-only` it is left out.
 
 A program sees Python's standard library, the [packages](#packages) that it has asked for, itself, a folder of its own
-and what Windows shows to every isolated program. It does not see your files, the folder in which you have started
-Lemma, your conversations or the keys and accounts that you have given to Lemma. It has no network, no windows and no
-input.
+and what Windows shows to every isolated program. It does not see your files, except for copies
+of those that [the model names](#your-files), your conversations or the keys and accounts that you have given to Lemma. It
+has no network, no windows and no input.
 
 Your own part of the Windows registry is closed as well, with the environment variables that are saved for your account in
 the settings of Windows or with `setx`. The sandbox of Windows alone would show most of it. So Lemma also takes your own
@@ -188,11 +298,35 @@ The folder of a Python program is kept while the model works on the same questio
 Lemma tells the model. If the window was closed or Lemma has crashed, it stays until that question goes on and ends, or
 until a program runs for another one.
 
+#### How much a program can have
+
+`/compute` shows and changes the most that one program can have, in Python and in C++. You never have to set it.
+
+| | Usually | Possible |
+| --- | --- | --- |
+| Time | 5 minutes | 15 or 30 minutes, 1 hour, or any time from 1 minute to 24 hours |
+| Memory | automatic: 1 GiB in Python, up to 4 GiB in C++ if the program asks for it | 1, 2, 4 or 8 GiB, if the computer has more than that |
+
+`/compute 2h 8gb` does it in one line, `/compute auto` leaves the memory to Lemma again, and `/compute default` brings
+everything back. You can also type this while the model works. Then it counts from the next program on, and what is
+running keeps what it has. Lemma remembers it, also for `lemma run --compute`.
+
+- This is a limit and nothing that is set aside. The model is told what it may ask for, and most programs need far less.
+- It has nothing to do with Persist. But if a question has a time limit, no program goes on after that, so a long one
+  needs `/limits 3h` as well if Persist or helpers are on.
+- `/stop`, and `/permissions read-only`, end a program at any time. One program runs at a time.
+- What a program has worked out and not printed is lost when it is ended or the computer restarts. Nothing continues it.
+- Lemma does not keep Windows awake. The time goes on while the computer sleeps, so set it to stay on for a long program.
+- The compiler, the [solver](#formulas), [Lean](#proofs-in-lean) and Lemma's own checkers have limits of their own, and
+  this changes none of them.
+
+These are all limits of a program:
+
 | | |
 | --- | --- |
-| Kept by Windows | 1 GiB of memory for the program and everything that it starts, or up to 4 GiB if a C++ program asks for it, 4 processes at once |
+| Kept by Windows | the memory for the program and everything that it starts, 4 processes at once |
 | Set by Lemma, and a program can ask for something else | 2 threads for numerical libraries, because each of theirs takes memory |
-| Watched by Lemma, which ends the program shortly after | the time that the model has asked for, at most 5 minutes and never more than the question has left, twice that in processor time, 256 MiB or 2,000 files in its folder, 4 MiB of printed text. It also ends one that writes more than about 2 GiB in all, or that leaves less than 1 GiB free on the disk |
+| Watched by Lemma, which ends the program shortly after | the time that the model has asked for, at most that of `/compute` and never more than the question has left, twice that in processor time, 256 MiB or 2,000 files in its folder, 4 MiB of printed text. It also ends one that writes more than about 2 GiB in all, or that leaves less than 1 GiB free on the disk |
 | Not limited | how fast it reads and writes, how much of the processor it uses in its time, and memory that it only shares |
 
 The model reads at most 24 KiB of what a program prints and as much of its error messages, and is told if something was
@@ -708,9 +842,16 @@ Every run ends with one of these. An answer that has arrived is not an answer th
 | `incomplete` | The reply had no words, or it ended early, for example at the longest one that the model may write |
 | `paused`, `failed` | Something else is in the way, such as a limit of your plan, a missing connection or a request that the provider turned away. The message says what |
 
-Set `LEMMA_THEME` to `dark` or `light` if the colors do not suit your terminal. With `NO_COLOR` there are none. With
-`LEMMA_THEME=lines` the conversation goes on line by line instead of having a place to write at the bottom, which suits
-screen readers, and `plain` is the same without colors. There `/now` does what Ctrl+Enter does otherwise.
+An answer is drawn for reading: headings, lists, quotes, links, tables in boxes, and programs in Python, Rust, C, C++,
+Lean, JSON, PowerShell and Bash with a few quiet colors. Mathematics stays exactly as the model wrote it, and what has no
+clear form stays as it is. A file that changes shows its new lines after `+` in violet and the old ones after `-` in amber.
+Only the look is different. `lemma history ID`, `lemma run` and everything that goes into a file or to another program have
+the text of the model with all its marks.
+
+Set `LEMMA_THEME` to `dark` or `light` if the colors do not suit your terminal. With `NO_COLOR` there are none, and
+the marks of the text stay. With `LEMMA_THEME=lines` the conversation goes on line by line instead of having a place to
+write at the bottom, which suits screen readers, and `plain` is the same without colors. There `/now` does what
+Ctrl+Enter does otherwise.
 
 ## Who pays
 
@@ -749,6 +890,9 @@ however sure the model is.
   the model reads. A program can see in which folder it runs, and usually your Windows user name is a part of that. The
   files of a program are in `compute` in Lemma's folder as long as a question goes on. The code and what the model has
   read of the output stay in the conversation.
+- What the model reads in [your files](#your-files) goes to the provider as well, and stays in the conversation. Lemma
+  remembers in `cli\folders.json` what you have said about which folder, and keeps in `cli\changes` what `/undo` needs.
+  These copies are not encrypted. They go when you delete the conversation.
 - [Files that a program keeps](#kept-files-and-checks) are in `artifacts` in Lemma's folder, together with the text of
   every program, what it has printed and what was checked. None of it is encrypted. It stays until you remove it.
 - When a program needs a [package](#packages) that is not on your computer, Lemma asks pypi.org for it and downloads it from

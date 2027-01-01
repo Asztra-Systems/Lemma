@@ -450,6 +450,9 @@ pub struct Task<'a> {
     /// Where it leaves what shall be kept, and how much of it, and the names.
     pub exit: Option<(&'a Path, u64)>,
     pub outputs: Vec<&'a str>,
+    /// For a program that is a file of somebody's folder: where the copies lie, which of them it is, and what it gets to read as its
+    /// command line.
+    pub room: Option<(&'a Path, &'a str, &'a [String])>,
     pub limits: Limits,
 }
 
@@ -457,7 +460,7 @@ pub struct Task<'a> {
 const LEFT: u64 = 100;
 
 pub fn run(install: &Install, place: &mut Place, task: Task<'_>, halt: &Halt) -> io::Result<Ran> {
-    let Task { operation, code, packages, inputs, exit, outputs, limits } = task;
+    let Task { operation, code, packages, inputs, exit, outputs, room, limits } = task;
     if let Err(why) = install.whole() {
         return Ok(Ran::refused(why));
     }
@@ -472,23 +475,33 @@ pub fn run(install: &Install, place: &mut Place, task: Task<'_>, halt: &Halt) ->
         fs::File::create_new(input.join(name))?.write_all(text.as_bytes())?;
     }
     let runtime = real(&install.runtime)?;
-    let work = text(&place.directory.join("work"))?;
+    let home = text(&place.directory.join("work"))?;
+    let name = room.map_or("program.py", |(_, name, _)| name);
+    // What leaves something for a folder writes it where that belongs, and Lemma takes it from there.
+    let (work, exit) = match room {
+        Some((folder, ..)) => (text(folder)?, None),
+        None => (home.clone(), exit),
+    };
     let library = text(&runtime.join("Lib"))?;
     let record = end.join("end.json");
     // Nothing of the user's: no variables, no packages, no startup files, nothing written beside the program.
     // It may use twice its time on processors, so more of them than two would only end it earlier.
     let words = ["-I", "-B", "-u", "-X", "utf8", "-X", "int_max_str_digits=0", "-X", "cpu_count=2"].map(str::to_owned);
-    let files = [&input.join(RUNNER), &input.join(PROGRAM), &record, &input.join("packages.txt")];
+    let files = [&input.join(RUNNER), &input.join(PROGRAM)];
     let mut files = files.into_iter().map(|path| text(path)).collect::<Result<Vec<_>, _>>()?;
+    files.extend([name.to_owned(), home.clone(), text(&record)?, text(&input.join("packages.txt"))?]);
     let brought = inputs.iter().map(|(path, id)| Ok((text(path)?, &**id))).collect::<io::Result<Vec<_>>>()?;
     files.extend(brought.iter().map(|(path, _)| path.clone()));
     let left = exit.map(|(folder, _)| text(folder)).transpose()?;
     files.extend(left.iter().flat_map(|folder| outputs.iter().map(move |name| format!("{folder}\\{name}"))));
+    files.extend(room.iter().flat_map(|(_, _, arguments)| arguments.iter().cloned()));
     // The model is told which file it was, and not where that is on this computer.
-    let folders = [text(&input)?, library, text(&runtime)?, work.clone()].into_iter().chain(packages.iter().cloned());
+    let folders = [text(&input)?, library, text(&runtime)?, work.clone(), home.clone()]
+        .into_iter()
+        .chain(packages.iter().cloned());
     let above = |(path, _): &(String, &str)| Some(Path::new(path).parent()?.to_str()?.to_owned());
     let folders: Vec<_> = folders.chain(left.clone()).chain(brought.iter().filter_map(above)).collect();
-    let names: Vec<_> = [(files[1].clone(), "program.py")].into_iter().chain(brought.iter().cloned()).collect();
+    let names: Vec<_> = [(files[1].clone(), name)].into_iter().chain(brought.iter().cloned()).collect();
     let mut readable = vec![&*runtime, &*input];
     readable.extend(packages.iter().map(Path::new));
     readable.extend(folders_of(inputs.iter().map(|(path, _)| &**path)));
@@ -497,7 +510,11 @@ pub fn run(install: &Install, place: &mut Place, task: Task<'_>, halt: &Halt) ->
         program: &runtime.join("python.exe"),
         words: words.into_iter().chain(files).collect(),
         readable,
-        writable: [Path::new(&work), &end].into_iter().chain(exit.map(|(folder, _)| folder)).collect(),
+        writable: [Path::new(&work), &end]
+            .into_iter()
+            .chain(room.map(|_| Path::new(&home)))
+            .chain(exit.map(|(folder, _)| folder))
+            .collect(),
         limits,
     };
     let exits = Exits { place: exit.map(|(folder, bytes)| (folder, bytes, LEFT)), stream: None };

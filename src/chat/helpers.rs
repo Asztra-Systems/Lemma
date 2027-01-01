@@ -9,6 +9,7 @@ use crate::cancel::lock;
 use crate::compute::Trouble;
 use crate::connect::{self, Connection};
 use crate::engine::{Control, Failure, Mode, Tool, Tools};
+use crate::files::Desk;
 #[cfg(windows)]
 use crate::helper::Verdict;
 use crate::helper::{self, Delegation, Lead, Proposal, Sight, Team};
@@ -60,6 +61,9 @@ impl Chat {
     pub(super) fn tools(&self, connection: &Connection, mode: Mode) -> Vec<Tool> {
         let mut tools = self.kit(connection, mode).tools();
         tools.extend(helper::TOOLS.iter().filter(|_| self.has_helpers(connection, mode)));
+        if let Some(folder) = self.folder_for(connection, mode) {
+            tools.extend(Desk::tools_for(folder, self.permission, self.compute.as_deref()));
+        }
         tools
     }
 

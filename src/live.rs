@@ -6,7 +6,11 @@
 //! no timer unless something on the screen changes by itself.
 
 mod canvas;
+mod change;
+mod code;
 mod edit;
+mod markdown;
+mod table;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,11 +21,12 @@ use zeroize::Zeroizing;
 
 use crate::cancel::lock;
 use crate::engine::Control;
+use crate::files::Change;
 use crate::helper::{self, Sight};
 use crate::http::has_key;
 use crate::os::{self, Held, Input, Key, Modes, Ready, Typed, Wake};
 use crate::record::Message;
-use crate::screen::{self, Look};
+use crate::screen::{self, Ink, Look, RESET};
 use canvas::{Canvas, Kind, Panel};
 use edit::Editor;
 
@@ -395,7 +400,7 @@ impl Live {
         }
     }
 
-    fn change<T>(&self, change: impl FnOnce(&mut Face) -> T) -> T {
+    fn alter<T>(&self, change: impl FnOnce(&mut Face) -> T) -> T {
         let mut face = lock(&self.face);
         let result = change(&mut face);
         face.is_changed = true;
@@ -406,7 +411,7 @@ impl Live {
 
     /// Takes the place to write away and leaves the conversation.
     pub fn close(&self) {
-        self.change(|face| {
+        self.alter(|face| {
             face.dialog = None;
             face.is_over = true;
         });
@@ -417,22 +422,22 @@ impl Live {
 
     /// Has everything shown as it is now.
     pub fn refresh(&self) {
-        self.change(|_| ());
+        self.alter(|_| ());
     }
 
     pub fn set_header(&self, lines: &str) {
         let lines: Vec<String> = lines.lines().map(str::to_owned).collect();
-        self.change(|face| face.canvas.set_header(&lines));
+        self.alter(|face| face.canvas.set_header(&lines));
     }
 
     /// Adds what a model says. It has to be safe to print.
     pub fn answer(&self, text: &str) {
-        self.add(text, |face| face.canvas.push(text, Kind::Answer));
+        self.add(size(text), |face| face.canvas.push(text, Kind::Answer));
     }
 
     /// Adds Lemma's own words. They end with a line, and they go into the panel if there is one.
     pub fn say(&self, lines: &str) {
-        self.add(lines, |face| match &mut face.dialog {
+        self.add(size(lines), |face| match &mut face.dialog {
             Some(dialog) => dialog.notes.extend(lines.lines().map(|line| line.trim_start().to_owned())),
             None => {
                 face.canvas.end();
@@ -441,10 +446,32 @@ impl Live {
         });
     }
 
+    /// Whether a program can stand on a ground of its own now.
+    pub fn has_ground(&self) -> bool {
+        self.look != Look::Plain && !self.has_panel()
+    }
+
+    pub fn program(&self, text: &str, language: &str) {
+        self.put(change::program(text, language, self.look));
+    }
+
+    /// Adds what is different in a file.
+    pub fn change(&self, change: &Change) {
+        self.put(change::change(change, self.look));
+    }
+
+    fn put(&self, rows: Vec<(Kind, String)>) {
+        let size = rows.iter().map(|(_, row)| row.len() + 128).sum();
+        self.add(size, |face| {
+            face.canvas.end();
+            rows.iter().for_each(|(kind, row)| face.canvas.push(row, *kind));
+        });
+    }
+
     /// Adds something that has to be there for as long as the conversation, panel or not.
     #[cfg(feature = "chatgpt")]
     pub fn keep(&self, lines: &str) {
-        self.add(lines, |face| {
+        self.add(size(lines), |face| {
             face.canvas.gap();
             face.canvas.push(lines, Kind::Own);
             face.dialog.iter_mut().for_each(|dialog| dialog.is_beside = true);
@@ -453,26 +480,26 @@ impl Live {
 
     /// Adds Lemma's own words while an answer may be in the middle of a line.
     pub fn interject(&self, lines: &str) {
-        self.change(|face| face.canvas.insert(lines));
+        self.alter(|face| face.canvas.insert(lines, Kind::Own));
     }
 
     /// Adds what a person has asked.
     pub fn asked(&self, text: &str) {
-        self.change(|face| {
+        self.alter(|face| {
             face.canvas.gap();
-            face.canvas.push(&said(self.look, text), Kind::Own);
+            face.canvas.push(&said(self.look, text), Kind::On(Ink::Said));
             face.canvas.gap();
         });
     }
 
     /// The same for an addition, while an answer may be in the middle of a line.
     pub fn added(&self, text: &str) {
-        self.change(|face| face.canvas.insert(&said(self.look, text)));
+        self.alter(|face| face.canvas.insert(&said(self.look, text), Kind::On(Ink::Said)));
     }
 
     /// Repeats a command quietly, so that what follows makes sense later.
     pub fn echo(&self, command: &str) {
-        self.change(|face| {
+        self.alter(|face| {
             face.canvas.gap();
             let mark = if self.look == Look::Plain { ">" } else { "›" };
             face.canvas
@@ -480,20 +507,18 @@ impl Live {
         });
     }
 
-    fn add(&self, text: &str, add: impl FnOnce(&mut Face)) {
-        // Short lines take up more than their letters.
-        let size = text.len() + 128 * text.matches('\n').count();
+    fn add(&self, size: usize, add: impl FnOnce(&mut Face)) {
         let is_behind = |face: &mut Face| face.unseen > BEHIND && !face.is_over;
         let wait = self.painted.wait_timeout_while(lock(&self.face), Duration::from_secs(10), is_behind);
         drop(wait.unwrap_or_else(PoisonError::into_inner));
-        self.change(|face| {
+        self.alter(|face| {
             face.unseen += size;
             add(face);
         });
     }
 
     pub fn gap(&self) {
-        self.change(|face| {
+        self.alter(|face| {
             if face.dialog.is_none() {
                 face.canvas.gap()
             }
@@ -501,20 +526,20 @@ impl Live {
     }
 
     pub fn end_line(&self) {
-        self.change(|face| face.canvas.end());
+        self.alter(|face| face.canvas.end());
     }
 
     pub fn set_scene(&self, scene: Scene) {
-        self.change(|face| (face.scene, face.is_idle) = (scene, true));
+        self.alter(|face| (face.scene, face.is_idle) = (scene, true));
     }
 
     pub fn set_menu(&self, menu: Vec<Entry>) {
-        self.change(|face| face.scene.menu = menu);
+        self.alter(|face| face.scene.menu = menu);
     }
 
     /// A question is being worked on from here on. Returns its number.
     pub fn begin(&self, control: Arc<Control>, is_persistent: bool) -> u64 {
-        self.change(|face| {
+        self.alter(|face| {
             (face.begun, face.is_idle) = (face.begun + 1, false);
             let (number, begun) = (face.begun, Instant::now());
             face.run = Some(Run { control, begun, phase: Phase::Thinking, is_persistent, helper: None });
@@ -523,7 +548,7 @@ impl Live {
     }
 
     pub fn set_phase(&self, phase: Phase) {
-        self.change(|face| face.run.iter_mut().for_each(|run| run.phase = phase.clone()));
+        self.alter(|face| face.run.iter_mut().for_each(|run| run.phase = phase.clone()));
     }
 
     pub fn set_helper(&self, sight: Option<&Sight>) {
@@ -531,15 +556,15 @@ impl Live {
             let who = format!("{} {}", helper::title(sight.role), sight.number);
             (screen::escape(&format!("{who} · {}", sight.doing)), sight.since)
         });
-        self.change(|face| face.run.iter_mut().for_each(|run| run.helper = helper.clone()));
+        self.alter(|face| face.run.iter_mut().for_each(|run| run.helper = helper.clone()));
     }
 
     pub fn finish(&self) {
-        self.change(|face| face.run = None);
+        self.alter(|face| face.run = None);
     }
 
     pub fn set_queue(&self, queue: Vec<Message>) {
-        self.change(|face| {
+        self.alter(|face| {
             if face.selected.take_if(|name| !queue.iter().any(|message| message.submission == *name)).is_some() {
                 // It can be the next question now, or somebody has just done something with it.
                 face.slipped = Some((Instant::now() + SLIP, GONE));
@@ -550,7 +575,7 @@ impl Live {
 
     /// Puts a message from the queue back where it was written. What is there now comes back after that.
     pub fn edit(&self, text: String) {
-        self.change(|face| {
+        self.alter(|face| {
             let draft = face.draft();
             (face.selected, face.is_meant) = (None, false);
             face.aside = [draft, std::mem::take(&mut face.aside)].join("\n").trim_matches('\n').to_owned();
@@ -564,17 +589,17 @@ impl Live {
     }
 
     pub fn remark_for(&self, text: &str, time: Duration) {
-        self.change(|face| face.remark = Some((text.to_owned(), Instant::now() + time)));
+        self.alter(|face| face.remark = Some((text.to_owned(), Instant::now() + time)));
     }
 
     /// Puts a message back where it was written, before anything that is there now.
     pub fn give_back(&self, text: String) {
-        self.change(|face| face.give_back(text));
+        self.alter(|face| face.give_back(text));
     }
 
     /// Empties the place to write. The up arrow brings back what was there. Returns false if there was nothing.
     pub fn clear(&self) -> bool {
-        self.change(|face| {
+        self.alter(|face| {
             face.selected = None;
             let text = face.editor.take();
             let is_text = !text.trim().is_empty();
@@ -589,7 +614,7 @@ impl Live {
 
     /// From now on, there is a panel instead of the place to write.
     pub fn open(&self) {
-        self.change(|face| {
+        self.alter(|face| {
             face.canvas.is_dim = true;
             // What was said below the place to write belongs to this now.
             let notes = face.remark.take().map(|(remark, _)| remark).into_iter().collect();
@@ -600,7 +625,7 @@ impl Live {
 
     /// Goes back to the conversation. What was said last and nobody has answered goes there.
     pub fn close_panel(&self) {
-        self.change(|face| {
+        self.alter(|face| {
             face.canvas.is_dim = false;
             let notes = face.dialog.take().map(|dialog| dialog.notes).unwrap_or_default();
             if !notes.is_empty() {
@@ -620,7 +645,7 @@ impl Live {
     }
 
     fn panel(&self, change: impl FnOnce(&mut Dialog)) {
-        self.change(|face| face.dialog.as_mut().map(change));
+        self.alter(|face| face.dialog.as_mut().map(change));
     }
 
     /// Begins another page of the panel. Its first line is the heading.
@@ -667,14 +692,22 @@ fn holds_key(text: &str) -> bool {
 
 /// The words of a person, as the conversation shows them.
 fn said(look: Look, text: &str) -> String {
-    let mark = look.accent(if look == Look::Plain { ">" } else { "›" });
+    let mark = match look {
+        Look::Plain => "> ".to_owned(),
+        _ => format!("{}› {RESET}{}", look.ink(Ink::Mark), look.ink(Ink::Said)),
+    };
     let text = screen::escape(text);
     let lines = text.trim_end().lines().enumerate().map(|(index, line)| match (index, line) {
-        (0, line) => format!("{mark} {}\n", look.bold(line)),
+        (0, line) => format!("{mark}{line}\n"),
         (_, "") => "\n".into(),
-        (_, line) => format!("  {}\n", look.bold(line)),
+        (_, line) => format!("  {line}\n"),
     });
     lines.collect()
+}
+
+/// Short lines take up more than their letters.
+fn size(text: &str) -> usize {
+    text.len() + 128 * text.matches('\n').count()
 }
 
 impl Face {

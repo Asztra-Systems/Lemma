@@ -27,6 +27,7 @@ pub const REAL: &[(&str, fn())] = tests![
     what_gives_other_numbers_than_on_linux_is_told,
     every_standard_header_can_be_checked,
     variables_that_are_too_large_together_are_told_apart_from_everything_else,
+    a_program_gets_no_more_memory_than_the_user_allows,
     the_first_thread_that_ends_a_program_finishes_what_it_says,
     nothing_that_a_source_says_reaches_what_is_not_its_own,
     kept_files_go_in_and_out,
@@ -554,6 +555,33 @@ fn variables_that_are_too_large_together_are_told_apart_from_everything_else() {
         assert_eq!(seen[0]["status"], "memory_limit", "{text} {}", seen[0]);
         assert!(about.contains("take more than about 1.9 GiB") && about.contains("std::vector"), "{text} {about}");
     }
+    is_quiet();
+}
+
+/// It asks for 5 GiB at once and touches little of that.
+fn a_program_gets_no_more_memory_than_the_user_allows() {
+    const LARGE: &str = "#include <cstdio>\n#include <cstdlib>\nint main() {\n  char *volatile a = (char *) std::malloc(5ull << 30);\n  \
+        if (a) a[4ull << 30] = 1;\n  std::puts(a ? \"got it\" : \"nothing\");\n}\n";
+    const STATIC: &str = "#include <cstdio>\nstatic volatile char a[1200u << 20];\nint main(int n, char **) { a[n] = 1; std::puts(\"ran\"); }\n";
+    let run = |memory_gb: Option<u64>, text: &'static str, asked: u64| {
+        let world = equipped(scripted(move |_, results| match results {
+            [] => linked(&[("main.cpp", text)], "fast", &[], &[], &[], [asked, 7_000]),
+            _ => say_so("That is all."),
+        }));
+        let ceiling = lemma::compute::Ceiling { seconds: 7_200, memory_gb };
+        settings::update(&world.home(), |all| all.compute = Some(ceiling)).unwrap();
+        let done = once(&world, &["--compute"], "try");
+        assert_eq!(done.code(), 0, "{}", done.stderr);
+        results(&world).remove(0)
+    };
+    for (allowed, asked, printed) in [(Some(8), 8, "got it\n"), (Some(8), 2, "nothing\n"), (None, 8, "nothing\n")] {
+        let seen = run(allowed, LARGE, asked);
+        assert_eq!(seen["stdout"], printed, "{allowed:?} {asked} {seen}");
+    }
+    let about = run(Some(1), STATIC, 3)["about"].as_str().unwrap().to_owned();
+    assert!(about.contains("it may use 1 GiB. Make them smaller."), "{about}");
+    let about = run(Some(2), STATIC, 1)["about"].as_str().unwrap().to_owned();
+    assert!(about.contains("Set `memory_gb` higher, up to 2, or"), "{about}");
     is_quiet();
 }
 

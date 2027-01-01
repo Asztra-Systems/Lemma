@@ -26,6 +26,7 @@ pub(super) struct Aside {
     withdrawn: Vec<String>,
     unclear: Vec<Message>,
     here: Option<Web>,
+    is_apart: bool,
 }
 
 impl Chat {
@@ -189,15 +190,24 @@ impl Chat {
             return Ok(Err(code));
         }
         let is_open = self.in_panel(Self::ask_to_open)?;
+        if is_open {
+            self.open_folder();
+        }
         Ok(if is_open { self.seal(false).map(|()| true) } else { Ok(false) })
     }
 
     fn ask_to_open(&mut self) -> Result<bool, Leave> {
-        let title = "Can what was said in this conversation be used for a search?\n\nIt was said while the web was off, or \
-            nobody knows. A model that searches can put any of it into what it looks for, and then the provider and the \
-            pages that it opens can see that. /research asks something without any of this.";
+        let files = match self.folder() {
+            Some(_) => " That includes what the model has read in this folder, and what it reads there from now on.",
+            None => "",
+        };
+        let title = format!(
+            "Can what was said in this conversation be used for a search?\n\nIt was said while the web was off, or nobody \
+                knows.{files} A model that searches can put any of it into what it looks for, and then the provider and the pages \
+                that it opens can see that. /research asks something without any of this."
+        );
         let names = ["No, this conversation stays off the web", "Yes, all of this conversation can be used"];
-        Ok(self.choose(title, &names.map(str::to_owned), 0, super::setup::BACK)? == Some(1))
+        Ok(self.choose(&title, &names.map(str::to_owned), 0, super::setup::BACK)? == Some(1))
     }
 
     fn keep_web(&self) {
@@ -246,7 +256,7 @@ impl Chat {
         } else if !is_empty {
             self.aside = Some(front);
         }
-        self.here = Some(web);
+        (self.here, self.is_apart) = (Some(web), true);
         if self.aside.is_some() {
             self.note("This is a conversation of its own. Nothing from the other one is in it, and /back leads there.");
         }
@@ -265,6 +275,7 @@ impl Chat {
             withdrawn: std::mem::take(&mut self.withdrawn),
             unclear: std::mem::take(&mut self.unclear),
             here: self.here.take(),
+            is_apart: std::mem::take(&mut self.is_apart),
         };
         (aside, waits)
     }
@@ -277,6 +288,7 @@ impl Chat {
         let (front, waits) = self.put_aside();
         (self.conversation, self.open, self.is_stale) = (aside.conversation, aside.open, aside.is_stale);
         (self.withdrawn, self.unclear, self.here) = (aside.withdrawn, aside.unclear, aside.here);
+        self.is_apart = aside.is_apart;
         let left = front.open.map(|open| format!("\n{}", left(&open, waits)));
         self.note(&format!(
             "Back in the conversation from before. Nothing from the other one is in it.{}",

@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
-use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows_sys::Win32::System::SystemInformation::{GetSystemWindowsDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::*;
 
 use crate::Limits;
@@ -411,6 +411,13 @@ pub fn is_elevated() -> bool {
     let length = size_of::<TOKEN_ELEVATION>() as u32;
     let is_told = unsafe { GetTokenInformation(token.as_raw_handle(), TokenElevation, into, length, &mut size) } != 0;
     !is_told || elevation.TokenIsElevated != 0
+}
+
+/// How much memory this computer has, in bytes.
+pub fn memory() -> Option<u64> {
+    let mut status: MEMORYSTATUSEX = unsafe { zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys)
 }
 
 /// Where Windows is, without asking the environment.

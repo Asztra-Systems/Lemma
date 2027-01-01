@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::compute::Ceiling;
 use crate::connect::Auth;
 use crate::engine::Limits;
 use crate::helper::Delegation;
@@ -42,6 +43,9 @@ pub struct Settings {
     /// How far a model may have others help it in the terminal, see [`Settings::delegation`].
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "word")]
     pub delegation: Option<String>,
+    /// The most that one program of a model can have. Missing as long as nobody has said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Ceiling>,
 }
 
 /// The words for what a model may do by itself, from the most to the least.

@@ -2,8 +2,9 @@
 
 use std::time::Instant;
 
-use super::{Accepted, KeptFile, Shown, Step, Waiting};
+use super::{Accepted, Ceiling, KeptFile, Shown, Step, Waiting};
 use crate::engine::{Ask, Control, Done, Permit, Tool, Tools};
+use crate::files::Desk;
 use crate::workspace::Permission;
 
 pub enum Install {}
@@ -29,6 +30,35 @@ impl Compute {
         match *self {}
     }
 
+    /// Whether anything can run here right now.
+    pub fn runs(&self) -> bool {
+        match *self {}
+    }
+
+    pub fn keep_file(&self, _: &std::path::Path, _: &str, _: &Control) -> Result<(String, String, u64), String> {
+        match *self {}
+    }
+
+    pub fn open_kept(&self, _: &str, _: &Control) -> Result<std::fs::File, String> {
+        match *self {}
+    }
+
+    pub fn permit_file(&self, _: &Ask<'_>, _: &Desk) -> Permit {
+        match *self {}
+    }
+
+    pub fn carry_file(&self, _: &Ask<'_>, _: &Control, _: &Desk) -> Done {
+        match *self {}
+    }
+
+    pub fn settle_file(&self, _: &Ask<'_>, _: &Control, _: &Desk) -> Done {
+        match *self {}
+    }
+
+    pub fn ask_file(&self, _: &Ask<'_>, _: &Desk) -> Option<String> {
+        match *self {}
+    }
+
     pub fn kept_file(&self, _: &str) -> Option<KeptFile> {
         match *self {}
     }
@@ -46,6 +76,18 @@ impl Compute {
     }
 
     pub fn allow(&self, _: Permission) {
+        match *self {}
+    }
+
+    pub fn ceiling(&self) -> Ceiling {
+        match *self {}
+    }
+
+    pub fn set_ceiling(&self, _: Ceiling) {
+        match *self {}
+    }
+
+    pub fn has_memory(&self, _: u64) -> bool {
         match *self {}
     }
 

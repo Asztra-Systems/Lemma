@@ -1,14 +1,17 @@
 //! Programs in Python.
 
+use lemma_exec::place::remove;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::depot::storage;
 use super::ended::{Bounds, End, Printed, clip};
 use super::lab::{Bench, Record};
 use super::local::{Compute, DISK, FILES, PRINTED, PROCESSES, Work};
 use super::packages::{DOWNLOAD, Ready};
+use super::project::Project;
 use super::sandbox::{self, Limits, Raised, Ran, Task};
-use super::{About, CODE_BYTES, LONGEST, MEMORY, Output, PYTHON, Requirement, Step, Trouble, Waiting, is_sound};
+use super::{About, CODE_BYTES, Ceiling, Output, PYTHON, Requirement, Step, Trouble, Waiting, is_sound};
 use crate::cancel::lock;
 use crate::engine::Reply;
 
@@ -24,15 +27,20 @@ pub const NO_FILES: &str = "Not run. `outputs` takes at most 16 files with diffe
 pub struct Wanted {
     pub code: String,
     pub seconds: u64,
+    /// So much may all of its processes have together, in bytes.
+    memory: u64,
     pub packages: Vec<Requirement>,
     /// The same in the words of the model. Nothing if it cannot name any.
     named: Option<Vec<String>>,
     pub inputs: Vec<String>,
     pub outputs: Vec<Output>,
+    /// It is a file of somebody's folder.
+    pub project: Option<Project>,
 }
 
 impl Wanted {
-    pub fn read(arguments: &str) -> Result<Self, &'static str> {
+    /// It never gets more than the ceiling, whatever the model has asked for.
+    pub fn read(arguments: &str, ceiling: Ceiling) -> Result<Self, &'static str> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Said {
@@ -54,24 +62,40 @@ impl Wanted {
         if !is_sound(&inputs, &outputs) {
             return Err(NO_FILES);
         }
-        Ok(Self { code, seconds: seconds.min(LONGEST), packages, named, inputs, outputs })
+        let (seconds, memory) = (seconds.min(ceiling.seconds), ceiling.python_gb() << 30);
+        Ok(Self { code, seconds, memory, packages, named, inputs, outputs, project: None })
+    }
+
+    pub fn of_file(
+        code: String,
+        seconds: u64,
+        named: Vec<String>,
+        outputs: Vec<Output>,
+        ceiling: Ceiling,
+        project: Project,
+    ) -> Result<Self, String> {
+        let packages = Requirement::read_all(&named).ok_or(NO_PACKAGES)?;
+        let (seconds, memory) = (seconds.min(ceiling.seconds), ceiling.python_gb() << 30);
+        let (named, project) = (Some(named), Some(project));
+        Ok(Self { code, seconds, memory, packages, named, inputs: Vec::new(), outputs, project })
     }
 
     fn bounds(&self) -> Bounds {
-        Bounds { seconds: self.seconds, memory: MEMORY, leaves: !self.outputs.is_empty(), flushes: true }
+        Bounds { seconds: self.seconds, memory: self.memory, leaves: !self.outputs.is_empty(), flushes: true }
     }
 
     fn limits(&self) -> Limits {
-        Limits {
+        let limits = Limits {
             wall_ms: self.seconds * 1_000,
             // A program with several threads can use more than one processor.
             cpu_ms: self.seconds * 2_000,
-            memory: MEMORY,
+            memory: self.memory,
             processes: PROCESSES,
             output: PRINTED,
             disk: DISK,
             files: FILES,
-        }
+        };
+        self.project.as_ref().map_or(limits, |project| project.widened(limits))
     }
 
     /// What a model can do about an exception.
@@ -91,7 +115,7 @@ impl Wanted {
 
     fn end(&self, ran: &Ran, is_withdrawn: impl FnOnce() -> bool) -> End {
         let mut end = End::of(ran, &self.bounds(), |raised| self.hint(raised, &ran.stderr), is_withdrawn);
-        end.memory = (ran.peak_memory > 0).then_some(ran.peak_memory.min(MEMORY));
+        end.memory = (ran.peak_memory > 0).then_some(ran.peak_memory.min(self.memory));
         end
     }
 }
@@ -113,7 +137,7 @@ impl Compute {
         let (run, halt, operation) = (work.run(), &work.halt, work.ask.operation);
         let served = |end, printed| Some(self.served(PYTHON.name, &wanted.code, end, printed));
         let before = |trouble: &Trouble| End::before(trouble, self.is_withdrawn(), work.control.cancel().tripped());
-        let mut printed = Printed::default();
+        let mut printed = Printed { file: wanted.project.as_ref().map(|one| one.main.clone()), ..Printed::default() };
         let ready = match wanted.packages.is_empty() {
             true => None,
             false => {
@@ -155,14 +179,25 @@ impl Compute {
             let whence = self.whence(work);
             // It can read and import whatever these have left in this folder.
             let past = place.past(|| self.lab.earlier(whence.run.as_deref().unwrap_or_default(), "python"));
+            let mut parameters = json!({"packages": wanted.named.as_deref().unwrap_or_default(), "after": past});
+            if let Some(project) = &wanted.project {
+                // It works in a folder of its own, and nothing from before is in there.
+                (parameters["project"], parameters["after"]) = (project.told(), json!([]));
+            }
             let record = Record {
                 kind: "python",
                 program: Some(&wanted.code),
-                parameters: json!({"packages": wanted.named.as_deref().unwrap_or_default(), "after": past}),
+                parameters,
                 environment: json!({"packages": ready.as_ref().map(Ready::list).unwrap_or_default()}),
             };
             self.lab.begin(&mut bench, &whence, record, &limits)?;
             bench.record().into_iter().for_each(|id| place.remember(id));
+            let mut room = None;
+            if let Some(project) = &wanted.project {
+                let folder = place.fresh(&format!("room{operation}")).map_err(storage)?;
+                project.lay(&folder)?;
+                room = Some((folder, project));
+            }
             let task = Task {
                 operation,
                 code: &wanted.code,
@@ -170,9 +205,16 @@ impl Compute {
                 inputs: bench.inputs(),
                 exit: bench.exit(),
                 outputs: bench.names().collect(),
+                room: room.as_ref().map(|(folder, project)| (&**folder, &*project.main, &*project.arguments)),
                 limits,
             };
-            sandbox::run(&self.install, place, task, halt).map_err(|_| Trouble::new("storage"))
+            let ran = sandbox::run(&self.install, place, task, halt).map_err(storage);
+            if let Some((folder, project)) = &room {
+                project.collect(folder, bench.exit().map(|(exit, _)| exit));
+                printed.others = project.others(folder);
+                remove(folder);
+            }
+            ran
         });
         let ran = match done.unwrap_or_else(|| Err(Trouble::new("storage"))) {
             Ok(ran) => ran,
@@ -185,6 +227,7 @@ impl Compute {
         let said = json!({"stdout": clip(&ran.stdout).0, "stderr": clip(&ran.stderr).0});
         (printed.kept, printed.missing) = self.lab.end(bench, &ran, end.outcome, code, said);
         self.count(work, &printed.kept);
+        self.bring_home(work, wanted.project.as_ref(), &mut printed, &ran);
         served(end, Printed { is_short: ran.is_short(), stdout: ran.stdout, stderr: ran.stderr, ..printed })
     }
 
@@ -213,20 +256,13 @@ impl Compute {
                 unfamiliar.join(", ")
             ));
         }
-        notes.extend(self.files(&wanted.inputs, &wanted.outputs));
-        let has_inputs = !wanted.inputs.is_empty();
-        let Wanted { code, seconds, .. } = wanted;
-        Waiting {
-            who: None,
-            about,
-            language: "Python",
-            code,
-            seconds,
-            memory: MEMORY,
-            has_inputs,
-            is_own: false,
-            notes,
-        }
+        notes.extend(match &wanted.project {
+            Some(project) => project.notes(&wanted.outputs),
+            None => self.files(&wanted.inputs, &wanted.outputs),
+        });
+        let has_inputs = !wanted.inputs.is_empty() || wanted.project.is_some();
+        let Wanted { code, seconds, memory, .. } = wanted;
+        Waiting { who: None, about, language: "Python", code, seconds, memory, has_inputs, is_own: false, notes }
     }
 }
 
@@ -241,7 +277,7 @@ mod tests {
     fn a_model_only_hears_of_packages_if_it_can_name_some() {
         let wanted = |packages: Option<&str>| {
             let packages = packages.map(|packages| format!(r#","packages":{packages}"#)).unwrap_or_default();
-            Wanted::read(&format!(r#"{{"code":"1","seconds":60{packages}}}"#)).unwrap()
+            Wanted::read(&format!(r#"{{"code":"1","seconds":60{packages}}}"#), Ceiling::default()).unwrap()
         };
         let raised = Raised { name: "ModuleNotFoundError".into(), is_memory: false, is_own: false };
         let ran = Ran { exception: Some(raised), ..ran(Status::Exited, Some(1), None) };
