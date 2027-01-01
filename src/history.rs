@@ -285,7 +285,7 @@ fn leftover(id: &str) -> String {
 /// Whether programs have left something in a conversation that nobody could make again.
 #[cfg(windows)]
 fn holds(home: &Path, id: &str) -> Result<bool, Refusal> {
-    records::holds(home, id)
+    records::holds(records::At::own(home), id)
 }
 
 #[cfg(not(windows))]
@@ -297,7 +297,7 @@ fn holds(_: &Path, _: &str) -> Result<bool, Refusal> {
 #[cfg(windows)]
 fn forget(home: &Path, id: &str) -> Result<bool, Refusal> {
     // Records without a conversation have no ID that somebody could name here.
-    if id.is_empty() { Ok(false) } else { records::delete(home, id) }
+    if id.is_empty() { Ok(false) } else { records::delete(records::At::own(home), id) }
 }
 
 #[cfg(not(windows))]

@@ -198,6 +198,8 @@ pub fn is_name(name: &str) -> bool {
 pub struct Halt {
     pub cancel: Cancel,
     latest: Arc<Mutex<Option<Instant>>>,
+    /// Nobody allows that anything comes from somewhere else for it.
+    is_kept_here: bool,
     /// What runs for it. Whoever has ended by now does not mind.
     #[cfg(windows)]
     running: Arc<Mutex<Vec<Stop>>>,
@@ -207,6 +209,16 @@ impl Halt {
     /// Over as soon as this is.
     pub fn with(cancel: &Cancel) -> Self {
         Self { cancel: cancel.clone(), ..Self::default() }
+    }
+
+    /// The same for something that may get nothing from anywhere else.
+    pub fn kept_here(self, is_kept_here: bool) -> Self {
+        Self { is_kept_here, ..self }
+    }
+
+    /// Asked right before anything is sent to a server that programs, tools or packages come from.
+    pub fn may_fetch(&self) -> bool {
+        !self.is_kept_here
     }
 
     /// One that ends with this one, and that can be ended before without this one, as long as the second part of this is there.
@@ -311,6 +323,22 @@ pub enum Step {
 }
 
 impl Step {
+    /// The same for a program that shows it in its own words.
+    pub fn about(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::Choosing(from) => json!({"step": "choosing", "from": from}),
+            Self::Getting { name, from, done, all } => {
+                json!({"step": "downloading", "name": name, "from": from, "done": done, "all": all})
+            }
+            Self::Unpacking => json!({"step": "unpacking"}),
+            Self::Building { name, done, all } => json!({"step": "building", "name": name, "done": done, "all": all}),
+            Self::Compiling(language) => json!({"step": "compiling", "language": language}),
+            Self::Running(language) => json!({"step": "running", "language": language}),
+            Self::Checking => json!({"step": "checking"}),
+        }
+    }
+
     /// What to say about it where nobody can see how it goes on.
     pub fn words(&self) -> Option<String> {
         match self {

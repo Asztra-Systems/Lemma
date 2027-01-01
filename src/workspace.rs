@@ -28,7 +28,7 @@ const SEEN: usize = 64;
 const FOUND: usize = 16;
 
 /// What a host can offer, in the order in which it hears what of that counts.
-const CAPABILITIES: [&str; 11] = [
+const CAPABILITIES: [&str; 15] = [
     "models",
     "workspace",
     "selection",
@@ -40,6 +40,10 @@ const CAPABILITIES: [&str; 11] = [
     "notebooks",
     "notebook_edits",
     "artifacts",
+    "creates",
+    "moves",
+    "deletes",
+    "figures",
 ];
 /// Running what a model has written takes an isolation that does not exist yet, so only tests have this.
 pub const EXECUTION: &str = "execution";
@@ -48,7 +52,14 @@ pub const EXECUTION: &str = "execution";
 pub fn capabilities(wants: impl Fn(&str) -> bool, executes: bool) -> Vec<&'static str> {
     let all = CAPABILITIES.into_iter().chain(executes.then_some(EXECUTION));
     // What Lean says holds as long as nothing changes that it has read, and only a host that lists changes can say that.
-    let is_whole = |capability: &&str| *capability != "lean" || wants("changes");
+    let is_whole = |capability: &&str| match *capability {
+        "lean" => wants("changes"),
+        // Somebody has to agree each time.
+        "deletes" => wants("approvals"),
+        // Only Lemma has them, and the host has to get them from there.
+        "figures" => wants("computation") && wants("evidence"),
+        _ => true,
+    };
     all.filter(|capability| wants(capability)).filter(is_whole).collect()
 }
 
@@ -154,7 +165,73 @@ const PASSAGE: &[Field] = &[
     need("text", Shape::Body),
 ];
 
-static SPECS: [Spec; 11] = [
+const EDITS: Shape = Shape::List(&[need("old", Shape::Text(WRITTEN)), need("new", Shape::Text(WRITTEN))], 32);
+
+static SPECS: [Spec; 15] = [
+    Spec {
+        tool: Tool {
+            name: "create_document",
+            about: "Make a new document in the project with this text. name is a file name with its ending, such as proof.tex, and \
+                nothing may have that name yet. kind is tex, markdown or text. A Lean document can only come from the user. Make \
+                one only if the user has asked for something that belongs in a document of its own.",
+            schema: r#"{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["tex","markdown","text"]},"text":{"type":"string"}},"required":["name","kind","text"],"additionalProperties":false}"#,
+        },
+        capability: "creates",
+        kind: Kind::Change,
+        arguments: &[
+            need("name", Shape::Name),
+            need("kind", Shape::One(&["tex", "markdown", "text"])),
+            need("text", Shape::Text(WRITTEN)),
+        ],
+        result: &[need("document", Shape::Name), need("name", Shape::Name), need("revision", Shape::Name)],
+    },
+    Spec {
+        tool: Tool {
+            name: "move_document",
+            about: "Give a document another name, which can begin with another folder of the project. revision is the one that you \
+                read it in. Nothing may have the new name yet.",
+            schema: r#"{"type":"object","properties":{"document":{"type":"string"},"revision":{"type":"string"},"name":{"type":"string"}},"required":["document","revision","name"],"additionalProperties":false}"#,
+        },
+        capability: "moves",
+        kind: Kind::Change,
+        arguments: &[need("document", Shape::Name), need("revision", Shape::Name), need("name", Shape::Name)],
+        result: &[need("document", Shape::Name), need("name", Shape::Name), need("revision", Shape::Name)],
+    },
+    Spec {
+        tool: Tool {
+            name: "delete_document",
+            about: "Delete a document. revision is the one that you read it in. The user has to agree each time.",
+            schema: r#"{"type":"object","properties":{"document":{"type":"string"},"revision":{"type":"string"}},"required":["document","revision"],"additionalProperties":false}"#,
+        },
+        capability: "deletes",
+        kind: Kind::Remove,
+        arguments: &[need("document", Shape::Name), need("revision", Shape::Name)],
+        result: &[need("document", Shape::Name)],
+    },
+    Spec {
+        tool: Tool {
+            name: "insert_figure",
+            about: "Put a figure that a program has left into the project and change a document so that it shows it. artifact is \
+                the ID of the kept file, such as art-1. name is the file name that the figure gets, and nothing may have that \
+                name yet. revision and changes are as for edit_document, and the new text has to name the figure. Both happen \
+                together or nothing does.",
+            schema: r#"{"type":"object","properties":{"document":{"type":"string"},"revision":{"type":"string"},"artifact":{"type":"string"},"name":{"type":"string"},"changes":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false}}},"required":["document","revision","artifact","name","changes"],"additionalProperties":false}"#,
+        },
+        capability: "figures",
+        kind: Kind::Change,
+        arguments: &[
+            need("document", Shape::Name),
+            need("revision", Shape::Name),
+            need("artifact", Shape::Name),
+            need("name", Shape::Name),
+            need("changes", EDITS),
+        ],
+        result: &[
+            need("document", Shape::Name),
+            need("revision", Shape::Name),
+            need("changes", Shape::List(&[need("start", Shape::Count), need("end", Shape::Count)], 32)),
+        ],
+    },
     Spec {
         tool: Tool {
             name: "list_documents",
@@ -655,6 +732,8 @@ impl Spec {
         let is_new = |name: &str| {
             name == "changes"
                 || name == "revision" && (self.kind == Kind::Change || self.tool.name == CHANGES.tool.name)
+                // Where a document is can be what its host calls it.
+                || name == "document" && self.tool.name == "move_document"
         };
         let mut both = arguments.iter().filter_map(|(name, value)| Some((name, value, result.get(name)?)));
         if both.any(|(name, asked, answered)| !is_new(name) && asked != answered) {
@@ -967,6 +1046,11 @@ impl Workspace {
         self.approval.as_ref().is_some_and(|waiting| waiting.id == approval)
     }
 
+    /// What somebody still has to decide about, if anything.
+    pub fn waiting(&self) -> Option<&str> {
+        self.approval.as_ref().map(|approval| &*approval.id)
+    }
+
     /// The tools that a model can have here.
     pub fn tools(&self, capabilities: &[&str]) -> Vec<Tool> {
         let is_there = |spec: &&Spec| {
@@ -995,13 +1079,18 @@ impl Workspace {
         if spec.kind == Kind::Build {
             return Permit::Allow;
         }
-        if self.is_lean(&arguments) {
+        let is_new = spec.tool.name == "create_document";
+        // Whatever a document was before, its name can make one of Lean out of it.
+        let name = word(&arguments, "name").to_ascii_lowercase();
+        // Windows leaves out some of what can follow, and a stream of a file is that file.
+        let is_named_so = name.split(':').any(|part| part.trim_end_matches(['.', ' ', '/', '\\']).ends_with(".lean"));
+        if self.is_lean(&arguments) || is_named_so {
             return Permit::Refuse(LEAN);
         }
-        if !self.knows(&arguments) {
+        if !is_new && !self.knows(&arguments) {
             return Permit::Refuse(UNREAD);
         }
-        if self.permission == Permission::Auto {
+        if self.permission == Permission::Auto && spec.kind != Kind::Remove {
             return Permit::Allow;
         }
         match decision {
@@ -1039,7 +1128,9 @@ impl Workspace {
             let spec = spec(&call.name).or_else(|| own_spec(&call.name)).filter(|spec| spec.kind == Kind::Change);
             spec.and_then(|spec| Some((spec, spec.read(&call.arguments)?))).is_some_and(|(spec, arguments)| {
                 // Whether a file is still what the model has read is found out right before it changes.
-                spec.capability == FILES || self.knows(&arguments) && !self.is_lean(&arguments)
+                spec.capability == FILES
+                    || spec.tool.name == "create_document"
+                    || self.knows(&arguments) && !self.is_lean(&arguments)
             })
         };
         let mut calls = vec![ask.call.clone()];
@@ -1066,14 +1157,14 @@ impl Workspace {
 
     /// The approval that a call goes back to.
     pub fn approved(&self, call: &Call) -> Option<&str> {
-        let approval = self.approval.as_ref().filter(|_| self.permission == Permission::Ask)?;
+        let approval = self.approval.as_ref().filter(|_| self.permission != Permission::ReadOnly)?;
         (approval.decision == Some(true) && approval.calls.contains(call)).then_some(&*approval.id)
     }
 
     /// Takes in what a result shows. A change goes back to a revision that the model has read.
     pub fn learn(&mut self, spec: &Spec, base: &str, result: &Map<String, Value>) {
         let (source, revision) = (source(result).to_owned(), word(result, "revision").to_owned());
-        if spec.kind == Kind::Change {
+        if spec.kind.has_effects() && spec.kind != Kind::Run {
             self.outdate();
         }
         match spec.tool.name {
@@ -1086,7 +1177,7 @@ impl Workspace {
                     self.see(source, revision, vec![(start, start + text.len() as u64)], is_lean);
                 }
             }
-            "edit_document" | "edit_notebook" => {
+            "edit_document" | "edit_notebook" | "insert_figure" | "move_document" => {
                 // What the model has read before still counts, so the new revision is only good as long as that is.
                 let mut is_known = false;
                 let is_notebook = result.contains_key("notebook");
@@ -1104,6 +1195,7 @@ impl Workspace {
                     self.see(source, revision, places, false);
                 }
             }
+            "delete_document" => self.left(&source),
             "read_notebook" => self.see(source, revision, Vec::new(), false),
             name @ ("build_document" | "read_build" | "read_lean" | "run_cell") => {
                 let ended = Some(word(result, "state") == "succeeded");
@@ -1129,6 +1221,11 @@ impl Workspace {
             }
             _ => {}
         }
+    }
+
+    /// The model has written all of a document that is new.
+    pub fn wrote(&mut self, document: &str, revision: &str, length: u64) {
+        self.see(document.to_owned(), revision.to_owned(), vec![(0, length)], false);
     }
 
     /// The model has read or written these bytes of a file.

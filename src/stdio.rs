@@ -22,9 +22,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroize;
 
 use crate::cancel::{Cancel, lock};
-use crate::connect::{Connection, Pick};
+use crate::connect::{Accounts, Connection, Pick};
 use crate::engine::{self, Clock, Control, Conversation, Event, Job, Limits, Outcome};
 use crate::price;
 use crate::provider::Vendor;
@@ -32,8 +33,14 @@ use crate::store::{Party, Refusal, Store, word};
 use crate::turn::{Idle, Reason};
 use crate::workspace;
 
+mod bench;
 mod durable;
+mod errands;
 mod hands;
+#[cfg(windows)]
+mod kept;
+
+pub use bench::Place;
 
 const VERSION: u64 = 1;
 /// The longest accepted line, without its ending.
@@ -53,6 +60,9 @@ const GRACE: Duration = Duration::from_secs(5);
 /// why there is none.
 pub type Open = dyn Fn(&Pick<'_>) -> Result<Connection, Refusal> + Send + Sync;
 
+/// Finds out who pays if this is the method, or says why nobody does.
+pub type Pays = dyn Fn(Option<&str>) -> Result<Party, Refusal> + Send + Sync;
+
 pub struct Host {
     pub demo: bool,
     pub auth_methods: &'static [&'static str],
@@ -65,9 +75,14 @@ pub struct Host {
     /// Only called while no run is active.
     pub open: Box<Open>,
     /// Finds out who pays for the saved conversations of this host.
-    pub party: Box<dyn Fn() -> Result<Party, Refusal> + Send + Sync>,
+    /// The method is one of `auth_methods`, or the usual one if there is none.
+    pub party: Box<Pays>,
     /// Opens them. Only called if the host asks for them.
     pub store: Box<dyn Fn() -> Result<Store, Refusal> + Send + Sync>,
+    /// Where everything else of this host is. Only called if it asks for something that needs that.
+    pub place: Box<dyn Fn() -> Option<Place> + Send + Sync>,
+    /// What the host can do about who pays. Nothing in the demo.
+    pub accounts: Option<Arc<Accounts>>,
     pub clock: Clock,
     /// Ends the process when the host no longer takes output.
     pub give_up: fn(),
@@ -156,6 +171,9 @@ enum Body<'a> {
         state: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<&'a str>,
+        /// What holds for it, for a host that binds that to each question.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings: Option<&'a Value>,
     },
     Text {
         run: &'a str,
@@ -206,6 +224,8 @@ enum Body<'a> {
         state: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings: Option<&'a Value>,
     },
     Error {
         id: Option<&'a str>,
@@ -310,6 +330,14 @@ impl Outbox {
         place.store(0, Ordering::SeqCst);
         self.changed.notify_all();
         true
+    }
+
+    /// Queues something that nobody misses, if there is room right now.
+    fn hint(&self, line: String) {
+        let queue = lock(&self.queue);
+        if !queue.closed && queue.text_bytes + line.len() <= TEXT_BYTES / 4 {
+            self.push(queue, line);
+        }
     }
 
     /// Queues the first or the last event of a run, or that a request is not wanted any more. There is one of each, so they
@@ -513,6 +541,10 @@ impl Session {
                 Ok(Frame::TooLarge) => self.refuse(None, "frame_too_large"),
                 Ok(Frame::End) | Err(_) => break,
             }
+            if frame.windows(9).any(|part| part == b"\"set_key\"") {
+                // Nobody needs that here any more.
+                frame.zeroize();
+            }
             // Do not keep the memory of one large frame.
             frame.shrink_to(64 * 1024);
         }
@@ -581,7 +613,7 @@ impl Session {
             }
             _ if !open => self.refuse(Some(id), "hello_required"),
             Some("shutdown") => {
-                self.reply(Body::Ack { id, run: None, state: "closing", reason: None });
+                self.reply(Body::Ack { id, run: None, state: "closing", reason: None, settings: None });
                 return false;
             }
             op if let Some(desk) = self.desk.get() => {
@@ -614,7 +646,17 @@ impl Session {
             let is_there = head.wants("workspace");
             let executes = is_there && head.wants(workspace::EXECUTION) && (self.host.executes)();
             all.extend(head.wants("web").then_some("web"));
-            all.extend(workspace::capabilities(|name| head.wants(name) && (is_there || name == "models"), executes));
+            let wants = |name: &str| {
+                let is_for_all = match name {
+                    "approvals" => head.wants("computation") || head.wants("delegation"),
+                    _ => name == "models" || durable::MORE.contains(&name),
+                };
+                head.wants(name) && (is_there || is_for_all)
+            };
+            all.extend(durable::offered(&self.host, wants));
+            let can = |name: &str| wants(name) && (!durable::MORE.contains(&name) || all.contains(&name));
+            let documents = workspace::capabilities(can, executes);
+            all.extend(documents.into_iter().filter(|one| is_there || matches!(*one, "models" | "approvals")));
         }
         all
     }
@@ -650,6 +692,7 @@ impl Session {
                 auth: run.auth,
                 state: Some(if run.ended.is_some() { "finished" } else { "active" }),
                 reason: run.ended.map(word),
+                settings: None,
             });
         }
         if state.active.is_some() {
@@ -681,7 +724,16 @@ impl Session {
         state.starts.insert(id.clone(), number);
         state.active = Some(control);
         let (run, conversation, state, reason) = (&name(number), None, None, None);
-        self.outbox.boundary(line(Body::Accepted { id: &id, run, conversation, seq: 1, auth, state, reason }));
+        self.outbox.boundary(line(Body::Accepted {
+            id: &id,
+            run,
+            conversation,
+            seq: 1,
+            auth,
+            state,
+            reason,
+            settings: None,
+        }));
     }
 
     fn stop(&self, id: &str, run: &str) {
@@ -701,6 +753,7 @@ impl Session {
             run: Some(run),
             state: if ended.is_some() { "finished" } else { "stopping" },
             reason: ended.map(word),
+            settings: None,
         });
     }
 
@@ -947,7 +1000,9 @@ mod tests {
                 let provider = Box::new(Flood(signal.clone()));
                 Ok(connection(provider))
             }),
-            party: Box::new(|| Err("internal")),
+            party: Box::new(|_| Err("internal")),
+            place: Box::new(|| None),
+            accounts: None,
             store: Box::new(|| Err("internal")),
             clock: Arc::new(Instant::now),
             give_up,

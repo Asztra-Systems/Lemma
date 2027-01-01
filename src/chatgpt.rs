@@ -64,12 +64,16 @@ pub type Browse = Box<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 
 /// The sign-in service and what is known about its accounts on this computer.
 pub struct ChatGpt {
+    /// Whose accounts these are. Nobody else can find them under another name.
+    application: String,
+    /// What the service calls the program that somebody signs in with.
+    agent: String,
     home: PathBuf,
     vault: Arc<dyn Vault>,
     /// Asks only about accounts. The client for conversations is another one, because Stop would end a renewal there.
-    client: Client,
+    client: Arc<Client>,
     issuer: String,
-    browse: Browse,
+    browse: Arc<Browse>,
     /// How many renewals are under way.
     renewals: Mutex<u32>,
     settled: Condvar,
@@ -146,7 +150,29 @@ struct Tokens {
 
 impl ChatGpt {
     pub fn new(home: PathBuf, vault: Arc<dyn Vault>, client: Client, issuer: String, browse: Browse) -> Self {
-        Self { home, vault, client, issuer, browse, renewals: Mutex::default(), settled: Condvar::new() }
+        let (client, browse) = (Arc::new(client), Arc::new(browse));
+        let (application, agent) = (APPLICATION.to_owned(), AGENT.to_owned());
+        let (renewals, settled) = Default::default();
+        Self { application, agent, home, vault, client, issuer, browse, renewals, settled }
+    }
+
+    /// The same service for another program, which has accounts and a registration of its own and goes by its own name.
+    pub fn of(&self, application: &str, agent: &str) -> Self {
+        Self {
+            application: application.to_owned(),
+            agent: agent.to_owned(),
+            home: self.home.clone(),
+            vault: self.vault.clone(),
+            client: self.client.clone(),
+            issuer: self.issuer.clone(),
+            browse: self.browse.clone(),
+            renewals: Mutex::default(),
+            settled: Condvar::new(),
+        }
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        format!("{}/{id}", self.application)
     }
 
     /// Every account that has signed in on this computer.
@@ -200,7 +226,7 @@ impl ChatGpt {
             Flaw::Other => unverified(),
         })?;
 
-        let name = record_name(&client_id);
+        let name = self.name_of(&account_id(&client_id));
         let lock = self.lock_unless_tripped(&name, cancel)?;
         let existing = match self.read(&name) {
             // What nobody can read any more can still be replaced.
@@ -273,7 +299,7 @@ impl ChatGpt {
             ("code_challenge_method", "S256"),
         ];
         if client_id.is_none() {
-            query.push(("agent_name_hint", AGENT));
+            query.push(("agent_name_hint", &self.agent));
         }
         if saved.is_some_and(|record| matches!(record.standing, Standing::PlanOff)) {
             query.push(("prompt", "consent"));
@@ -322,7 +348,7 @@ impl ChatGpt {
     /// Ends every session of an account, here and at the service, or finishes that. Returns whether the service has
     /// confirmed it.
     pub fn sign_out(&self, id: &str, cancel: &Cancel) -> Result<bool, Failure> {
-        let lock = self.lock_unless_tripped(&format!("{APPLICATION}/{id}"), cancel)?;
+        let lock = self.lock_unless_tripped(&self.name_of(id), cancel)?;
         let mut record = self.record(id)?;
         // Without a refresh token there is nothing to revoke. The access token goes on working for up to an hour.
         let is_out_of_reach = matches!(&record.standing, Standing::SignedIn(Session { refresh: None, .. }));
@@ -394,7 +420,7 @@ impl ChatGpt {
     /// Returns a new token for this person, unless somebody else has already seen to it. `rejected` is a token that
     /// did not work although its time was not up.
     fn renew(&self, id: &str, subject: &str, rejected: Option<&str>) -> Result<Token, Failure> {
-        let lock = self.vault.lock(&format!("{APPLICATION}/{id}"), LOCKED);
+        let lock = self.vault.lock(&self.name_of(id), LOCKED);
         let mut record = self.record(id)?;
         let session = record.session_of(subject)?;
         let is_usable = match rejected {
@@ -484,7 +510,7 @@ impl ChatGpt {
 
     /// Names this computer to the service, always the same way.
     fn host_id(&self) -> io::Result<String> {
-        let path = self.home.join(APPLICATION).join("host-id");
+        let path = self.home.join(&self.application).join("host-id");
         let _lock = vault::lock(&path, LOCKED)?;
         match vault::read(&path).map(String::from_utf8) {
             Ok(Ok(saved)) if saved.starts_with("urn:uuid:") && is_harmless(&saved) => return Ok(saved),
@@ -527,13 +553,13 @@ impl ChatGpt {
 
     /// Records that this user cannot read are left out. Nothing could be done with them.
     fn records(&self) -> Result<Vec<(String, Record)>, Failure> {
-        let mut names = self.vault.list(APPLICATION).map_err(storage)?;
+        let mut names = self.vault.list(&self.application).map_err(storage)?;
         names.retain(|name| name.split_once('/').is_some_and(|(_, id)| is_account(id)));
         Ok(names.into_iter().filter_map(|name| self.read(&name).ok()?.map(|record| (name, record))).collect())
     }
 
     fn record(&self, id: &str) -> Result<Record, Failure> {
-        let record = if is_account(id) { self.read(&format!("{APPLICATION}/{id}")).map_err(storage)? } else { None };
+        let record = if is_account(id) { self.read(&self.name_of(id)).map_err(storage)? } else { None };
         record.ok_or_else(signed_out)
     }
 
@@ -660,7 +686,7 @@ impl Plan {
         if let Some(identity) = &self.identity {
             return Ok(identity.clone());
         }
-        let lock = self.service.vault.lock(&format!("{APPLICATION}/{}", self.id), LOCKED).map_err(storage)?;
+        let lock = self.service.vault.lock(&self.service.name_of(&self.id), LOCKED).map_err(storage)?;
         let mut record = self.record()?;
         let identity = match &record.identity {
             Some(identity) => identity.clone(),
@@ -808,8 +834,8 @@ fn is_account(id: &str) -> bool {
 }
 
 /// Client IDs may contain anything, so the name is only derived from one.
-fn record_name(client_id: &str) -> String {
-    format!("{APPLICATION}/chatgpt-{}", &hex(digest(&SHA256, client_id.as_bytes()).as_ref())[..16])
+fn account_id(client_id: &str) -> String {
+    format!("chatgpt-{}", &hex(digest(&SHA256, client_id.as_bytes()).as_ref())[..16])
 }
 
 fn hex(bytes: &[u8]) -> String {

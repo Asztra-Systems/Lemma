@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use super::{GRACE, Outbox, VERSION};
 use crate::cancel::lock;
+use crate::compute::Compute;
 use crate::engine::{Ask, Call, Control, Done, Permit, Reply, Tool, Tools};
 use crate::store::Refusal;
 use crate::vault::opaque;
@@ -32,6 +33,10 @@ pub(super) struct Hands {
     /// What Lemma can do without the host.
     own: Option<&'static dyn Tools>,
     pub workspace: Shared,
+    /// What the user had selected when they asked, if the host has a name for that.
+    pub selection: Mutex<Option<String>>,
+    /// Where the files are that programs have left.
+    kept: Option<Arc<Compute>>,
     outbox: Arc<Outbox>,
     /// The requests of this session that have no effects.
     numbers: Arc<AtomicU64>,
@@ -100,11 +105,12 @@ impl Hands {
         capabilities: Arc<[&'static str]>,
         own: Option<&'static dyn Tools>,
         workspace: Shared,
+        (selection, kept): (Option<String>, Option<Arc<Compute>>),
         outbox: Arc<Outbox>,
         numbers: Arc<AtomicU64>,
     ) -> Arc<Self> {
-        let (run, slot) = (run.to_owned(), Arc::default());
-        Arc::new(Self { run, capabilities, own, workspace, outbox, numbers, slot })
+        let (run, slot, selection) = (run.to_owned(), Arc::default(), Mutex::new(selection));
+        Arc::new(Self { run, capabilities, own, workspace, selection, kept, outbox, numbers, slot })
     }
 
     /// Takes what the host says about a request. The first answer counts, however often one comes.
@@ -302,6 +308,29 @@ impl Hands {
         exchange
     }
 
+    /// Whether these documents are still what the user has seen when they asked. Returns those that are not, or nothing if
+    /// nobody has said so.
+    pub(super) fn changed<'a>(&self, expected: &'a [(String, String)], control: &Control) -> Option<Vec<&'a str>> {
+        let mut changed = Vec::new();
+        for (document, revision) in expected {
+            let name = |name: &str, value: &str| (name.to_owned(), Value::from(value));
+            let arguments = Map::from_iter([name("document", document), name("revision", revision)]);
+            let is_same = match self.find_out(&CHANGES, arguments, control) {
+                Exchange::Answered(Answer::Completed(now)) => {
+                    let is_moved = now.get("changes").and_then(Value::as_array).is_none_or(|all| !all.is_empty());
+                    let is_reset = now.get("reset").and_then(Value::as_bool).unwrap_or_default();
+                    now.get("revision").and_then(Value::as_str) == Some(revision) || !is_reset && !is_moved
+                }
+                Exchange::Answered(_) => false,
+                Exchange::Never | Exchange::Open => return None,
+            };
+            if !is_same {
+                changed.push(&**document);
+            }
+        }
+        Some(changed)
+    }
+
     /// Asks for something that has no effects.
     fn find_out(&self, spec: &'static Spec, arguments: Map<String, Value>, control: &Control) -> Exchange {
         let (operation, project) = (self.number(), self.workspace.get().project.clone());
@@ -311,13 +340,17 @@ impl Hands {
     }
 
     /// What the answer means for the model, and for whoever looks on.
-    fn served(&self, spec: &Spec, base: &str, operation: &str, answer: Answer) -> Done {
+    fn served(&self, spec: &Spec, (base, written): (&str, u64), operation: &str, answer: Answer) -> Done {
         let mut event = json!({"event": "tool", "tool": spec.tool.name, "operation": operation});
         let (outcome, output, failed) = match answer {
             Answer::Unknown => return Done::Open,
             Answer::Refused(code, text) => (code, text, true),
             Answer::Completed(result) => {
                 self.workspace.get().learn(spec, base, &result);
+                if spec.tool.name == "create_document" {
+                    let part = |name: &str| result.get(name).and_then(Value::as_str).unwrap_or_default();
+                    self.workspace.get().wrote(part("document"), part("revision"), written);
+                }
                 let is_short = |(name, value): &(&String, &Value)| {
                     !matches!(&***name, "text" | "type") && !matches!(value, Value::Array(_) | Value::Object(_))
                 };
@@ -341,9 +374,25 @@ impl Hands {
         format!("{}.{}", self.run, ask.operation)
     }
 
+    /// What a program has left that the model wants to show, if it may use that.
+    fn figure(&self, call: &Call) -> Option<Value> {
+        let arguments: Value = serde_json::from_str(&call.arguments).ok()?;
+        let id = arguments["artifact"].as_str()?;
+        let one = self.kept.as_ref()?.kept_file(id)?;
+        Some(json!({"item": id, "name": one.name, "bytes": one.bytes, "sha256": one.hash}))
+    }
+
     fn number(&self) -> String {
         format!("q{}", self.numbers.fetch_add(1, Ordering::SeqCst) + 1)
     }
+}
+
+const NO_FIGURE: &str = "Not run. There is no kept file with this ID that you can use here.";
+
+/// The revision that a call is about, and how much text it writes.
+fn before(arguments: &Map<String, Value>) -> (String, u64) {
+    let part = |name: &str| arguments.get(name).and_then(Value::as_str).unwrap_or_default();
+    (part("revision").to_owned(), part("text").len() as u64)
 }
 
 impl Tools for Hands {
@@ -358,6 +407,9 @@ impl Tools for Hands {
 
     fn permit(&self, ask: &Ask<'_>) -> Permit {
         match workspace::spec(&ask.call.name) {
+            Some(spec) if spec.tool.name == "insert_figure" && self.figure(ask.call).is_none() => {
+                Permit::Refuse(NO_FIGURE)
+            }
             Some(spec) => self.workspace.get().permit(spec, &self.capabilities, ask),
             None => self.own.map_or(Permit::Deny, |own| own.permit(ask)),
         }
@@ -388,12 +440,20 @@ impl Tools for Hands {
         if spec.has_body() {
             more["most_bytes"] = PIECE.into();
         }
+        if spec.tool.name == "read_selection"
+            && let Some(selection) = &*lock(&self.selection)
+        {
+            more["selection"] = selection.as_str().into();
+        }
+        if spec.tool.name == "insert_figure" {
+            more["figure"] = self.figure(ask.call).into();
+        }
         let line = self.line("request", &operation, more);
         let has_effects = spec.kind.has_effects();
         let is_allowed = || is_due(has_effects, control) && self.permit(ask) == Permit::Allow;
-        let base = arguments.get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let (base, written) = before(&arguments);
         match self.exchange((spec, arguments), &operation, line, false, is_allowed, control) {
-            Exchange::Answered(answer) => self.served(spec, &base, &operation, answer),
+            Exchange::Answered(answer) => self.served(spec, (&base, written), &operation, answer),
             Exchange::Never => Done::Never,
             Exchange::Open => {
                 // It can have happened.
@@ -412,9 +472,9 @@ impl Tools for Hands {
         let more = json!({"tool": spec.tool.name, "project": project, "arguments": arguments});
         let line = self.line("reconcile", &operation, more);
         let is_wanted = || !control.cancel().tripped();
-        let base = arguments.get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let (base, written) = before(&arguments);
         match self.exchange((spec, arguments), &operation, line, true, is_wanted, control) {
-            Exchange::Answered(answer) => self.served(spec, &base, &operation, answer),
+            Exchange::Answered(answer) => self.served(spec, (&base, written), &operation, answer),
             Exchange::Never | Exchange::Open => Done::Open,
         }
     }
@@ -494,7 +554,10 @@ mod tests {
         let passage = json!({"document": "d", "revision": "r", "start": 0, "end": 1, "line": 1, "total": 1, "kind": "tex", "text": "a"});
         workspace.learn(workspace::spec("read_document").unwrap(), "", passage.as_object().unwrap());
         let capabilities = Arc::from(["workspace", "edits"]);
-        (Hands::new("r", capabilities, None, Shared::new(workspace), outbox.clone(), Arc::default()), outbox)
+        (
+            Hands::new("r", capabilities, None, Shared::new(workspace), (None, None), outbox.clone(), Arc::default()),
+            outbox,
+        )
     }
 
     fn edit() -> Call {

@@ -12,7 +12,7 @@ use crate::chat;
 use crate::compute::{Compute, Requirement};
 #[cfg(feature = "demo")]
 use crate::connect::Pick;
-use crate::connect::{self, Auth, Connection, Payer, Services, Wish};
+use crate::connect::{self, Accounts, Auth, Connection, Payer, Services, Wish};
 use crate::engine::{Failure, Limits, Mode};
 use crate::helper::Connect;
 use crate::history;
@@ -36,6 +36,13 @@ const PAYERS: &str = "  --auth chatgpt|api-key      Choose who pays, among what 
 /// There is nothing to choose.
 #[cfg(not(feature = "chatgpt"))]
 const PAYERS: &str = "";
+#[cfg(feature = "chatgpt")]
+const PLANS: &str = "  --allow-chatgpt NAME        Let its users sign in with ChatGPT for this host
+                              program, which they see under this name. Without
+                              it, no ChatGPT plan pays for anything here
+";
+#[cfg(not(feature = "chatgpt"))]
+const PLANS: &str = "";
 const NO_REPORT: &str = "The report needs a new file in a folder that exists, so nothing was sent.";
 const NO_PLACE: &str = "There is no place for settings. Set LEMMA_HOME to a full path.";
 /// Larger than any prompt a model accepts.
@@ -73,6 +80,8 @@ enum Command {
         demo: bool,
         profile: Option<String>,
         vendor: Option<Vendor>,
+        /// What the host program is called, if its users may pay with their ChatGPT plans.
+        plans: Option<String>,
     },
     /// The key of a host program.
     Key {
@@ -170,7 +179,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>, services: fn() -> io::Resu
             with(services, |services| history::delete(&services, demo, &id, insist))
         }
         Command::Run { options, prompt } => answer(&options, prompt, services),
-        Command::Serve { demo, profile, vendor } => serve(demo, profile, vendor, services),
+        Command::Serve { demo, profile, vendor, plans } => serve((demo, profile, vendor, plans), services),
         Command::Key { profile, vendor, act } => with(services, |services| key::run(&services, &profile, vendor, act)),
         Command::Packages(act) => with(services, |services| shelf::run(&services, &act)),
         Command::Tools(act) => with(services, |services| tools::run(&services, &act)),
@@ -281,7 +290,7 @@ Options for run:
 Options for serve:
   --profile NAME              Use the API key saved for this host program
   --provider NAME             Use its key for openai or anthropic, else openai
-
+{PLANS}
 Options for key:
   --profile NAME              The host program that uses this key
   --provider NAME             Whose key it is, openai or anthropic
@@ -548,18 +557,24 @@ fn read_prompt(input: impl Read) -> Result<String, &'static str> {
     if text.trim().is_empty() { Err("The prompt on standard input is empty.") } else { Ok(text) }
 }
 
-fn serve(demo: bool, profile: Option<String>, vendor: Option<Vendor>, services: fn() -> io::Result<Services>) -> i32 {
+type Serving = (bool, Option<String>, Option<Vendor>, Option<String>);
+
+fn serve((demo, profile, vendor, plans): Serving, services: fn() -> io::Result<Services>) -> i32 {
     // Nothing is looked for before a host needs it.
     static OPENED: OnceLock<Option<Services>> = OnceLock::new();
+    static PAYING: OnceLock<Arc<Accounts>> = OnceLock::new();
     let services = move || OPENED.get_or_init(|| services().ok()).as_ref();
     let provider = vendor.map(|vendor| vendor.facts().word);
     let vendor = vendor.unwrap_or(Vendor::OpenAi);
-    let (profile, payer) = (profile.clone(), profile);
     // No profile has this name, because each begins with `host-`.
     let scope = if demo { Some("demo-host".to_owned()) } else { profile.as_ref().map(|name| format!("host-{name}")) };
+    let place = scope.clone();
+    let accounts = Arc::new(Accounts::new(Box::new(services), profile, vendor, plans));
+    let (opening, paying) = (accounts.clone(), accounts.clone());
+    let accounts = PAYING.get_or_init(|| accounts).clone();
     let host = Host {
         demo,
-        auth_methods: if demo { &[] } else { &["api_key"] },
+        auth_methods: if demo { &[] } else { accounts.methods() },
         provider,
         vendor: (!demo).then_some(vendor),
         executes: Box::new(move || services().is_some_and(|services| services.executes)),
@@ -573,14 +588,14 @@ fn serve(demo: bool, profile: Option<String>, vendor: Option<Vendor>, services: 
                     _ => Ok(connect::demo()),
                 };
             }
-            connect::host(services, connect::Host { profile: profile.as_deref(), vendor }, pick)
+            opening.open(pick)
         }),
-        party: Box::new(move || {
+        party: Box::new(move |auth| {
             #[cfg(feature = "demo")]
             if demo {
                 return connect::demo().party.ok_or("internal");
             }
-            connect::host_party(services, connect::Host { profile: payer.as_deref(), vendor })
+            paying.party(auth)
         }),
         store: Box::new(move || {
             // Without a profile there is no key either, so there is nobody whose conversations these would be.
@@ -588,10 +603,30 @@ fn serve(demo: bool, profile: Option<String>, vendor: Option<Vendor>, services: 
             let home = &services().ok_or("history_unavailable")?.home;
             Store::open(home, scope, store::wall())
         }),
+        place: Box::new(move || {
+            let (scope, services) = (place.clone()?, services()?);
+            Some(stdio::Place { home: services.home.clone(), scope, install: services.compute.clone() })
+        }),
+        accounts: (!demo).then_some(accounts),
         clock: Arc::new(Instant::now),
-        give_up: || std::process::exit(1),
+        give_up: || {
+            PAYING.get().into_iter().for_each(|accounts| accounts.settle());
+            std::process::exit(1)
+        },
     };
-    stdio::serve(BufReader::new(io::stdin()), io::stdout(), host)
+    let status = stdio::serve(BufReader::new(io::stdin()), io::stdout(), host);
+    PAYING.get().into_iter().for_each(|accounts| accounts.settle());
+    status
+}
+
+/// What a host program is called. Its users see that where they sign in, so it has to be its own name.
+fn program_name(name: Option<String>) -> Result<String, String> {
+    if !cfg!(feature = "chatgpt") {
+        return Err("This Lemma was built without ChatGPT.".into());
+    }
+    let is_name = |name: &String| (1..=64).contains(&name.chars().count()) && !name.chars().any(char::is_control);
+    let name = name.map(|name| name.trim().to_owned()).filter(is_name);
+    name.ok_or_else(|| "`--allow-chatgpt` needs the name of your program, with at most 64 characters.".into())
 }
 
 fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -608,7 +643,7 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
         }
         Some("serve") => {
             arguments.next();
-            let (mut stdio, mut demo, mut profile, mut vendor) = (false, false, None, None);
+            let (mut stdio, mut demo, mut profile, mut vendor, mut plans) = (false, false, None, None, None);
             while let Some(argument) = arguments.next() {
                 match argument.split_once('=').map_or((argument.as_str(), None), |(name, value)| (name, Some(value))) {
                     ("-h" | "--help", None) => return Ok(Command::Help),
@@ -620,6 +655,9 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                     ("--provider", value) => {
                         vendor = Some(provider(value.map(str::to_owned).or_else(|| arguments.next()))?);
                     }
+                    ("--allow-chatgpt", value) => {
+                        plans = Some(program_name(value.map(str::to_owned).or_else(|| arguments.next()))?);
+                    }
                     _ => return Err(unexpected(&argument)),
                 }
             }
@@ -627,7 +665,11 @@ fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 _ if !stdio => Err("`lemma serve` needs --stdio.".into()),
                 Some(_) if demo => Err("The demo needs no key, so it takes no --profile.".into()),
                 _ if demo && vendor.is_some() => Err("The demo has no provider, so it takes no --provider.".into()),
-                profile => Ok(Command::Serve { demo, profile, vendor }),
+                None if plans.is_some() => Err("`--allow-chatgpt` needs --profile.".into()),
+                _ if plans.is_some() && vendor.is_some_and(|vendor| vendor != Vendor::OpenAi) => {
+                    Err("`--allow-chatgpt` only goes with the provider openai.".into())
+                }
+                profile => Ok(Command::Serve { demo, profile, vendor, plans }),
             }
         }
         Some("key") => {
@@ -1021,6 +1063,34 @@ mod tests {
         };
         assert_eq!(parsed("run --persist --time 15m --max-requests 3 hello").as_ref(), Ok(&expected));
         assert_eq!(parsed("run hello --time=15m --max-requests=3 --persist").as_ref(), Ok(&expected));
+    }
+
+    #[test]
+    fn no_host_has_a_plan_unless_its_owner_starts_it_with_one() {
+        let serve = |more: &str| parse(["serve", "--stdio"].into_iter().chain(more.split('|')).map(OsString::from));
+        let plans = |more: &str| match serve(more) {
+            Ok(Command::Serve { plans, .. }) => plans,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(plans("--profile|studio"), None);
+        let named = "--profile|studio|--allow-chatgpt|Synthetic Studio";
+        if cfg!(feature = "chatgpt") {
+            assert_eq!(plans(named).as_deref(), Some("Synthetic Studio"));
+            assert_eq!(plans("--allow-chatgpt=Studio|--profile=studio|--provider=openai").as_deref(), Some("Studio"));
+        } else {
+            assert!(serve(named).unwrap_err().contains("built without ChatGPT"));
+        }
+        assert_eq!(help().contains("--allow-chatgpt"), cfg!(feature = "chatgpt"));
+        let long = format!("--profile|studio|--allow-chatgpt|{}", "x".repeat(65));
+        for wrong in [
+            "--allow-chatgpt|Studio",
+            "--profile|studio|--allow-chatgpt",
+            "--profile|studio|--allow-chatgpt| ",
+            "--profile|studio|--provider|anthropic|--allow-chatgpt|Studio",
+            &long,
+        ] {
+            assert!(serve(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub struct Want<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Miss {
     Stopped,
+    /// Nobody allows that it is fetched.
+    Denied,
     Slow,
     Offline,
     /// The server does not have it any more.
@@ -120,6 +122,9 @@ fn once(
     if done >= want.most {
         done = 0;
     }
+    if !halt.may_fetch() {
+        return Err(Miss::Denied.into());
+    }
     let range = format!("bytes={done}-");
     let headers = [("range", &*range)];
     let headers = if done > 0 { &headers[..] } else { &[] };
@@ -190,6 +195,7 @@ fn once(
 pub fn trouble(miss: Miss, [offline, slow, gone, large, damaged]: [&'static str; 5]) -> Trouble {
     Trouble::new(match miss {
         Miss::Stopped => "stopped",
+        Miss::Denied => "acquire_denied",
         Miss::Slow => slow,
         Miss::Offline => offline,
         Miss::Gone => gone,

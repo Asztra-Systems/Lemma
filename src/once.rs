@@ -45,9 +45,14 @@ struct Shared {
 
 pub fn run(mut once: Once, mut connection: Connection) -> i32 {
     let mut conversation = Conversation::default();
-    let mut tools =
-        Kit { own: connection.checker.map(|own| own as _), compute: once.compute.as_deref(), team: None, files: None }
-            .tools();
+    let mut tools = Kit {
+        own: connection.checker.map(|own| own as _),
+        compute: once.compute.as_deref(),
+        team: None,
+        files: None,
+        asks: None,
+    }
+    .tools();
     tools.extend(helper::TOOLS.iter().filter(|_| once.connect.is_some()));
     let prompt = std::mem::take(&mut once.prompt);
     let work = Work::begin_as(&mut conversation, prompt.clone(), tools, once.mode, &*connection.provider);
@@ -75,7 +80,13 @@ pub fn run(mut once: Once, mut connection: Connection) -> i32 {
     let mut attempt =
         once.attempt.map(|file| Attempt { file, said: String::new(), last: String::new(), is_kept: true });
     let team = shared.as_ref().map(|shared| &shared.team as _);
-    let kit = Kit { own: connection.checker.map(|own| own as _), compute: once.compute.as_deref(), team, files: None };
+    let kit = Kit {
+        own: connection.checker.map(|own| own as _),
+        compute: once.compute.as_deref(),
+        team,
+        files: None,
+        asks: None,
+    };
     if let Some(compute) = &once.compute {
         // That a program runs shows once it has ended. A download is something that takes its time, and it is not on this
         // computer. A search can take an hour.

@@ -160,7 +160,7 @@ fn serve() -> i32 {
             let provider = Box::new(Gated);
             Ok(Connection { provider, checker: Some(&Counted), ..lemma::connect::demo() })
         }),
-        party: Box::new(|| {
+        party: Box::new(|_| {
             // Whatever could cost something asks who pays before it looks at anything.
             gate("party", PARTIES.fetch_add(1, Ordering::SeqCst) + 1);
             let mut party = lemma::connect::demo().party.ok_or("internal")?;
@@ -168,6 +168,8 @@ fn serve() -> i32 {
             party.payer = std::env::var("PAYER").unwrap_or(party.payer);
             Ok(party)
         }),
+        place: Box::new(|| None),
+        accounts: None,
         store: Box::new(move || {
             let home = PathBuf::from(std::env::var_os("LEMMA_HOME").unwrap());
             Store::open(&home, "demo-host", wall.clone())

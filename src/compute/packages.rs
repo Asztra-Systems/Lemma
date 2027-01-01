@@ -340,6 +340,9 @@ impl Shelf {
 
     /// Chooses and downloads what is missing. Only one Lemma does that at a time.
     fn get(&self, wanted: &[Requirement], halt: &Halt, tell: Tell<'_>, got: &mut (usize, u64)) -> Result<(), Trouble> {
+        if !halt.may_fetch() {
+            return Err(Trouble::new("acquire_denied"));
+        }
         self.install.whole().map_err(Trouble::new)?;
         let (locks, new) = (self.at("locks"), self.at("new"));
         let _lock = wait(halt, || Lock::new(&locks, "get"))?;

@@ -197,6 +197,13 @@ impl Install {
         }
     }
 
+    /// The same with the helper, for somebody who wants to know before anything runs.
+    pub fn verified(&self) -> Result<(), &'static str> {
+        self.whole()?;
+        let found = fs::File::open(&self.helper.path).and_then(|mut file| lemma_exec::place::sum(&mut file));
+        if found.is_ok_and(|found| found == self.helper.hash) { Ok(()) } else { Err("helper_modified") }
+    }
+
     /// Whether the runtime has exactly the files that it was delivered with. Python imports whatever is there.
     fn compare(&self) -> Result<(), &'static str> {
         let modified = |error: io::Error| match error.raw_os_error() {

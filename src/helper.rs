@@ -109,7 +109,8 @@ const REVIEW_AGAIN: &str = "The author has answered your report. The answer as i
     reason after it. That the author says so is no reason. New objections go on from there with the next number.";
 
 /// How far whoever leads may have somebody help.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Delegation {
     #[default]
     Off,
@@ -145,6 +146,18 @@ pub struct Proposal {
     pub task: String,
     /// It goes on from what it knows.
     pub is_again: bool,
+}
+
+impl Proposal {
+    /// What the model has asked for, word for word.
+    pub fn call(&self) -> &Call {
+        &self.call
+    }
+
+    /// How often the question had been amended by then.
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
 }
 
 /// What is allowed, and what somebody has decided. This outlives the parts in which a question is worked on.
@@ -659,6 +672,7 @@ fn kit<'a>(connection: &'a Connection, compute: Option<&'a Compute>) -> Kit<'a> 
         compute: compute.filter(|_| connection.traits.tools),
         team: None,
         files: None,
+        asks: None,
     }
 }
 
@@ -703,6 +717,7 @@ impl Job {
             compute: self.compute.as_deref().filter(|_| self.connection.traits.tools),
             team: None,
             files: None,
+            asks: None,
         };
         let answerer = (&mut *self.connection.provider as _, Some(&kit as _));
         let outcome = self.recorder.work(&mut conversation, work, answerer, &control, &mut |event| hub.hear(&event));
@@ -1929,7 +1944,7 @@ mod tests {
         /// Has whoever leads do what this script says.
         fn lead(&self, team: &Team, play: &Play) -> Outcome {
             let (mut conversation, work) = self.begun.take().expect("somebody has done this already");
-            let kit = Kit { own: None, compute: None, team: Some(team), files: None };
+            let kit = Kit { own: None, compute: None, team: Some(team), files: None, asks: None };
             let answerer = (&mut Player(play.clone()) as _, Some(&kit as _));
             self.recorder.work(&mut conversation, work, answerer, &self.control, &mut |_| {})
         }

@@ -309,7 +309,7 @@ impl Chat {
     /// What was checked here. That of whoever helps counts as much for what it says, and no answer is called supported by it.
     #[cfg(windows)]
     pub(super) fn checks(&self, conversation: &str) -> Result<[Vec<String>; 2], Trouble> {
-        let mut both = records::checks(&self.home, conversation)?;
+        let mut both = records::checks(records::At::own(&self.home), conversation)?;
         let (Some(store), Some(open)) = (&self.store, &self.open) else { return Ok(both) };
         let helpers = lock(store).everybody(open.saved()).unwrap_or_default();
         let mut seen = Vec::new();
@@ -320,7 +320,8 @@ impl Chat {
             }
             seen.push(one.conversation.id.clone());
             let who = helper::name(one.role, one.number);
-            for (all, own) in both.iter_mut().zip(records::checks(&self.home, &one.conversation.id)?) {
+            for (all, own) in both.iter_mut().zip(records::checks(records::At::own(&self.home), &one.conversation.id)?)
+            {
                 if !own.is_empty() {
                     all.extend((!all.is_empty()).then(String::new));
                     all.push(format!("Asked for by {who}, and not by the model that answers:"));

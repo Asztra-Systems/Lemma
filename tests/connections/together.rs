@@ -21,8 +21,10 @@ pub const REAL: &[(&str, fn())] = tests![
     a_late_failure_takes_nothing_with_it,
     persist_does_not_take_a_part_for_the_whole,
     no_tool_opens_a_way_for_another,
-    a_proof_from_before_counts_only_where_lean_may_look_again,
 ];
+
+/// This one needs Lean as well, and nothing of Mathlib.
+pub const PROVED: &[(&str, fn())] = tests![a_proof_from_before_counts_only_where_lean_may_look_again];
 
 /// A graph with these edges, once with three colors and once with two, and its edges in a file of their own.
 const GRAPH: &str = "
@@ -468,7 +470,7 @@ fn a_proof_from_before_counts_only_where_lean_may_look_again() {
         source: "theorem one : ∀ n : Nat, n + 0 = n := fun n => rfl\n",
     };
     for may_look in [true, false] {
-        let world = lean::equipped(scripted(|_, results| match results {
+        let world = lean::with_core(scripted(|_, results| match results {
             [] => lean::check(ONE),
             [_] => keep("import time; time.sleep(100)", &[], &[]),
             [checked, _] => say_so(format!("It holds, by {}.", word(checked, "evidence"))),

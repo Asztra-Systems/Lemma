@@ -40,7 +40,9 @@ pub fn run(_: &Services, _: &Act) -> i32 {
 }
 
 #[cfg(windows)]
-pub use here::{Said, check_again, checks, delete, holds, list, run, show};
+pub use here::{
+    At, Found, Said, check, check_again, checks, delete, export_to, find, holds, list, listing, remove, run, show,
+};
 
 #[cfg(windows)]
 mod here {
@@ -97,6 +99,16 @@ mod here {
             Self { code: OPEN, ..Self::bad(line) }
         }
 
+        /// What it comes to, for programs.
+        pub fn outcome(&self) -> &'static str {
+            match self.code {
+                0 => "confirmed",
+                OPEN => "undecided",
+                _ if self.is_answer => "refuted",
+                _ => "undecided",
+            }
+        }
+
         /// Whether it is what somebody has hoped for.
         pub fn is_good(&self) -> bool {
             self.code == 0
@@ -107,8 +119,28 @@ mod here {
         unavailable(code).trim_start_matches("Not run. ").to_owned()
     }
 
-    fn open(home: &Path) -> Result<Archive, Refusal> {
-        Archive::open(home, SCOPE, store::wall())
+    /// Whose records these are, and where. Those of each host are in a place of their own.
+    #[derive(Clone, Copy)]
+    pub struct At<'a> {
+        pub home: &'a Path,
+        /// Where the tools are that everybody here shares.
+        pub tools: &'a Path,
+        pub scope: &'a str,
+    }
+
+    impl<'a> At<'a> {
+        /// Those of the command line.
+        pub fn own(home: &'a Path) -> Self {
+            Self { home, tools: home, scope: SCOPE }
+        }
+
+        pub fn open(self) -> Result<Archive, Refusal> {
+            Archive::open(self.home, self.scope, store::wall())
+        }
+
+        fn lab(self, install: &Arc<Install>) -> Lab {
+            Lab::at(Arc::clone(install), self.tools, self.home, self.scope)
+        }
     }
 
     pub fn run(services: &Services, act: &Act) -> i32 {
@@ -116,19 +148,19 @@ mod here {
         let cancel = halt.cancel.clone();
         // Files can be large, and a checker can take its time.
         os::on_interrupt(Some(Box::new(move || cancel.trip())));
-        let home = &services.home;
+        let at = At::own(&services.home);
         let done = match act {
-            Act::Show { id: None, all } => list(home, Which::All, *all),
-            Act::Show { id: Some(id), .. } => show(home, id),
-            Act::Add(file) => add(home, file, &halt),
-            Act::Remove { id, insist } => remove(home, id, *insist),
+            Act::Show { id: None, all } => list(at, Which::All, *all),
+            Act::Show { id: Some(id), .. } => show(at, id),
+            Act::Add(file) => add(at, file, &halt),
+            Act::Remove { id, insist } => remove(at, id, *insist),
             Act::Verify(id) => {
                 // A proof in Lean can take many minutes.
                 let tell = |step: Step| step.words().iter().for_each(|words| note(words));
-                check_again(services.compute.as_ref(), home, id, None, &halt, &tell)
+                check_again(services.compute.as_ref(), at, id, None, &halt, &tell)
             }
-            Act::Check { checker, ids } => check(services.compute.as_ref(), home, checker, ids, None, &halt),
-            Act::Export { id, to } => export(home, id, to.as_deref(), &halt),
+            Act::Check { checker, ids } => check(services.compute.as_ref(), at, checker, ids, None, &halt),
+            Act::Export { id, to } => export(at, id, to.as_deref(), &halt),
         };
         os::on_interrupt(None);
         match done {
@@ -154,12 +186,12 @@ mod here {
     }
 
     /// What there is, the latest last, so that it stands where people look first.
-    pub fn list(home: &Path, which: Which<'_>, all: bool) -> Result<Said, Trouble> {
-        Archive::sweep(home);
-        if !Archive::exists(home).map_err(Trouble::new)? {
+    pub fn list(at: At<'_>, which: Which<'_>, all: bool) -> Result<Said, Trouble> {
+        Archive::sweep(at.home);
+        if !Archive::exists(at.home).map_err(Trouble::new)? {
             return Ok(Said::good(vec![NOTHING.into()]));
         }
-        let archive = open(home).map_err(Trouble::new)?;
+        let archive = at.open().map_err(Trouble::new)?;
         let (artifacts, verdicts) = (archive.artifacts(which), archive.verdicts(which));
         let (artifacts, verdicts) = (artifacts.map_err(Trouble::new)?, verdicts.map_err(Trouble::new)?);
         let mut programs = archive.jobs(which).map_err(Trouble::new)?;
@@ -226,7 +258,7 @@ mod here {
     }
 
     /// The program as people read it. One in C++ is kept as a list of files, and for a solver there is what the formula means.
-    fn listing(job: &Job, text: &str) -> String {
+    pub fn listing(job: &Job, text: &str) -> String {
         if job.kind == SOLVER {
             return job.parameters["meaning"].as_str().unwrap_or_default().to_owned();
         }
@@ -264,12 +296,12 @@ mod here {
     }
 
     /// What was checked in a conversation, word for word. First come those that say something, and then those that came to no result.
-    pub fn checks(home: &Path, conversation: &str) -> Result<[Vec<String>; 2], Trouble> {
+    pub fn checks(at: At<'_>, conversation: &str) -> Result<[Vec<String>; 2], Trouble> {
         let mut both = [Vec::new(), Vec::new()];
-        if !Archive::exists(home).map_err(Trouble::new)? {
+        if !Archive::exists(at.home).map_err(Trouble::new)? {
             return Ok(both);
         }
-        let archive = open(home).map_err(Trouble::new)?;
+        let archive = at.open().map_err(Trouble::new)?;
         let verdicts = archive.verdicts(Which::Conversation(conversation)).map_err(Trouble::new)?;
         let now = (store::wall())();
         for verdict in &verdicts {
@@ -316,13 +348,13 @@ mod here {
             .with(format!("There is nothing with {id}. `lemma artifacts` lists what there is."))
     }
 
-    enum Found {
+    pub enum Found {
         Artifact(Artifact),
         Verdict(Verdict),
         Job(Job),
     }
 
-    fn find(archive: &Archive, id: &str) -> Result<Found, Trouble> {
+    pub fn find(archive: &Archive, id: &str) -> Result<Found, Trouble> {
         let found = match id.split_once('-').map(|(kind, _)| kind) {
             Some("art") => archive.find(id).map(|one| one.map(Found::Artifact)),
             Some("ev") => archive.verdict(id).map(|one| one.map(Found::Verdict)),
@@ -332,9 +364,9 @@ mod here {
         found.map_err(Trouble::new)?.ok_or_else(|| unknown(id))
     }
 
-    fn existing(home: &Path, id: &str) -> Result<Archive, Trouble> {
-        let is_there = Archive::exists(home).map_err(Trouble::new)?;
-        if is_there { open(home).map_err(Trouble::new) } else { Err(unknown(id)) }
+    fn existing(at: At<'_>, id: &str) -> Result<Archive, Trouble> {
+        let is_there = Archive::exists(at.home).map_err(Trouble::new)?;
+        if is_there { at.open().map_err(Trouble::new) } else { Err(unknown(id)) }
     }
 
     fn line(name: &str, text: impl AsRef<str>) -> String {
@@ -342,8 +374,8 @@ mod here {
     }
 
     /// One thing, where it comes from and what else has to do with it.
-    pub fn show(home: &Path, id: &str) -> Result<Said, Trouble> {
-        let archive = existing(home, id)?;
+    pub fn show(at: At<'_>, id: &str) -> Result<Said, Trouble> {
+        let archive = existing(at, id)?;
         let now = (store::wall())();
         let mut lines = Vec::new();
         match find(&archive, id)? {
@@ -656,9 +688,9 @@ mod here {
         text
     }
 
-    fn add(home: &Path, file: &Path, halt: &Halt) -> Result<Said, Trouble> {
+    fn add(at: At<'_>, file: &Path, halt: &Halt) -> Result<Said, Trouble> {
         let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let kept = open(home).and_then(|mut archive| archive.add(file, &name, FLOOR, halt));
+        let kept = at.open().and_then(|mut archive| archive.add(file, &name, FLOOR, halt));
         match kept {
             Ok(one) => {
                 // Whoever reads this in a script wants the first line.
@@ -676,8 +708,8 @@ mod here {
         }
     }
 
-    fn remove(home: &Path, id: &str, insist: bool) -> Result<Said, Trouble> {
-        let mut archive = existing(home, id)?;
+    pub fn remove(at: At<'_>, id: &str, insist: bool) -> Result<Said, Trouble> {
+        let mut archive = existing(at, id)?;
         let one = match find(&archive, id)? {
             Found::Artifact(one) => one,
             Found::Verdict(one) => {
@@ -743,20 +775,19 @@ mod here {
     /// again is something else, and nothing here does that.
     pub fn check_again(
         install: Option<&Arc<Install>>,
-        home: &Path,
+        at: At<'_>,
         id: &str,
         conversation: Option<&str>,
         halt: &Halt,
         tell: &dyn Fn(Step),
     ) -> Result<Said, Trouble> {
-        let archive = existing(home, id)?;
+        let archive = existing(at, id)?;
         let verdict = match find(&archive, id)? {
             Found::Artifact(one) if one.gone.is_some() => {
                 return Ok(Said::open(format!("{id} was removed. Only its record is left.")));
             }
             Found::Artifact(one) => {
-                drop(archive);
-                return match Lab::intact(home, &one, halt)? {
+                return match Lab::intact(&archive, &one, halt)? {
                     true => Ok(Said::good(vec![
                         format!("{id} is what was kept, byte for byte: {}, SHA-256 {}.", size(one.bytes), one.hash),
                         "This says nothing about what it means.".into(),
@@ -787,7 +818,7 @@ mod here {
                 return Err(Trouble::new("evidence_damaged"));
             };
             let conversation = conversation.map(str::to_owned).or(job.conversation);
-            prove(install, home, &[statement, source], conversation, halt, tell)?
+            prove(install, at, &[statement, source], conversation, halt, tell)?
         } else {
             let Some(checker) = adapter(&job.kind) else {
                 return Ok(Said::open(format!("This Lemma has no checker with the name {}.", escape(&job.kind))));
@@ -795,11 +826,11 @@ mod here {
             let [Some(problem), Some(witness)] = checker.roles.map(of) else {
                 return Err(Trouble::new("evidence_damaged"));
             };
-            check(install, home, checker.name, &[problem, witness], conversation, halt)?
+            check(install, at, checker.name, &[problem, witness], conversation, halt)?
         };
         let about = |text: &str| -> Value { serde_json::from_str(text).unwrap_or_default() };
         if let Some(again) = said.lines.first().and_then(|line| line.split(' ').next()).map(str::to_owned) {
-            let archive = open(home).map_err(Trouble::new)?;
+            let archive = at.open().map_err(Trouble::new)?;
             if let Some(again) = archive.verdict(&again).map_err(Trouble::new)? {
                 let (now, then) = (about(&again.about), about(&verdict.about));
                 // Somebody has changed the records since. What the checker says now is right, and about something else.
@@ -830,7 +861,7 @@ mod here {
     /// Has Lean and its two checkers go through a proof again. Nobody has to have switched that on, because no model has a part in it.
     fn prove(
         install: Option<&Arc<Install>>,
-        home: &Path,
+        at: At<'_>,
         ids: &[String; 2],
         conversation: Option<String>,
         halt: &Halt,
@@ -840,9 +871,9 @@ mod here {
             return Ok(Said::open("This Lemma came without the parts that run programs, so it cannot run Lean."));
         };
         let whence = Whence { conversation, ..Whence::default() };
-        let verdict = Lab::new(Arc::clone(install), home).prove_again(home, ids, &whence, halt, tell)?;
+        let verdict = at.lab(install).prove_again(at.tools, ids, &whence, halt, tell)?;
         let mut said = said_of(&verdict);
-        said.lines.extend(proof_lines(&open(home).map_err(Trouble::new)?, &verdict, usize::MAX)?);
+        said.lines.extend(proof_lines(&at.open().map_err(Trouble::new)?, &verdict, usize::MAX)?);
         Ok(said)
     }
 
@@ -857,9 +888,9 @@ mod here {
         Said { lines, code, is_answer: true }
     }
 
-    fn check(
+    pub fn check(
         install: Option<&Arc<Install>>,
-        home: &Path,
+        at: At<'_>,
         checker: &str,
         ids: &[String; 2],
         conversation: Option<&str>,
@@ -874,7 +905,7 @@ mod here {
         };
         // It goes with the conversation in which somebody asks for it, or else with the one that has made the files. Otherwise it
         // would keep them when that one is deleted.
-        let archive = existing(home, &ids[0])?;
+        let archive = existing(at, &ids[0])?;
         let conversation = conversation.map(str::to_owned).or_else(|| {
             ids.iter().find_map(|id| {
                 let one = archive.find(id).ok()??;
@@ -883,28 +914,28 @@ mod here {
         });
         drop(archive);
         let whence = Whence { conversation, ..Whence::default() };
-        let lab = Lab::new(Arc::clone(install), home);
+        let lab = at.lab(install);
         let (verdict, _) = lab.check(checker, ids, &whence, true, halt)?;
         Ok(said_of(&verdict))
     }
 
     /// Whether there is something of a conversation that nobody could make again: files, or checks that were accepted.
-    pub fn holds(home: &Path, conversation: &str) -> Result<bool, Refusal> {
-        if !Archive::exists(home)? {
+    pub fn holds(at: At<'_>, conversation: &str) -> Result<bool, Refusal> {
+        if !Archive::exists(at.home)? {
             return Ok(false);
         }
-        let (archive, which) = (open(home)?, Which::Conversation(conversation));
+        let (archive, which) = (at.open()?, Which::Conversation(conversation));
         Ok(archive.artifacts(which)?.iter().any(|one| one.gone.is_none())
             || archive.verdicts(which)?.iter().any(|one| one.verdict == "accepted"))
     }
 
     /// Removes everything that belongs to a conversation. Returns whether there was anything.
-    pub fn delete(home: &Path, conversation: &str) -> Result<bool, Refusal> {
-        Archive::sweep(home);
-        if !Archive::exists(home)? {
+    pub fn delete(at: At<'_>, conversation: &str) -> Result<bool, Refusal> {
+        Archive::sweep(at.home);
+        if !Archive::exists(at.home)? {
             return Ok(false);
         }
-        let mut archive = open(home)?;
+        let mut archive = at.open()?;
         let is_there = !archive.jobs(Which::Conversation(conversation))?.is_empty();
         if is_there {
             archive.delete(conversation)?;
@@ -984,14 +1015,48 @@ mod here {
         }
     }
 
-    fn export(home: &Path, id: &str, to: Option<&Path>, halt: &Halt) -> Result<Said, Trouble> {
-        let archive = existing(home, id)?;
+    fn export(at: At<'_>, id: &str, to: Option<&Path>, halt: &Halt) -> Result<Said, Trouble> {
+        let archive = existing(at, id)?;
+        let to = to.map_or_else(|| PathBuf::from(format!("lemma-{id}")), Path::to_owned);
+        let place = escape(&to.display().to_string());
+        let Exported { files, records, checks, missing } = match export_to(&archive, id, &to, halt) {
+            Err(trouble) if trouble.code == "place_taken" => {
+                return Ok(Said::bad(format!("{place} has to be a new folder in one that exists.")));
+            }
+            done => done?,
+        };
+        let mut lines = vec![format!(
+            "{place}: {}, {}, {}",
+            screen::count(files as i64, "file"),
+            screen::count(records as i64, "record"),
+            screen::count(checks as i64, "check"),
+        )];
+        if missing > 0 {
+            let files = screen::count(missing as i64, "file");
+            lines.push(format!(
+                "{files} could not be added, because somebody has removed or changed them. record.json says which."
+            ));
+        }
+        lines.push("README.txt says how anybody can check this. The conversation itself is not in there.".into());
+        Ok(Said::good(lines))
+    }
+
+    /// What is in an export.
+    pub struct Exported {
+        pub files: usize,
+        pub records: usize,
+        pub checks: usize,
+        pub missing: usize,
+    }
+
+    /// Writes one thing, or everything of a conversation, into a new folder, with all that it comes from.
+    pub fn export_to(archive: &Archive, id: &str, to: &Path, halt: &Halt) -> Result<Exported, Trouble> {
         let mut parcel = Parcel::default();
         let of = Which::Conversation(id);
         let gathered = match id.contains('-') {
-            true => parcel.add(&archive, find(&archive, id)?),
+            true => parcel.add(archive, find(archive, id)?),
             false => (|| {
-                archive.jobs(of)?.iter().try_for_each(|job| parcel.add_job(&archive, job.key))?;
+                archive.jobs(of)?.iter().try_for_each(|job| parcel.add_job(archive, job.key))?;
                 parcel.verdicts.extend(archive.verdicts(of)?.into_iter().map(|one| (one.key, one)));
                 Ok(())
             })(),
@@ -1000,41 +1065,24 @@ mod here {
         if parcel.jobs.is_empty() && parcel.artifacts.is_empty() {
             return Err(unknown(id));
         }
-        let to = to.map_or_else(|| PathBuf::from(format!("lemma-{id}")), Path::to_owned);
         let bytes = parcel.artifacts.values().filter(|one| one.gone.is_none()).map(|one| one.bytes).sum::<u64>();
         // Whatever is there already is not ours.
-        if fs::create_dir(&to).is_err() || !fs::symlink_metadata(&to).is_ok_and(|about| about.is_dir()) {
-            return Ok(Said::bad(format!(
-                "{} has to be a new folder in one that exists.",
-                escape(&to.display().to_string())
-            )));
+        if fs::create_dir(to).is_err() || !fs::symlink_metadata(to).is_ok_and(|about| about.is_dir()) {
+            return Err(Trouble::new("place_taken"));
         }
-        let written = match free(&to).is_some_and(|free| free >= bytes.saturating_add(FLOOR / 8)) {
-            true => write_parcel(&archive, &parcel, id, &to, halt),
+        let written = match free(to).is_some_and(|free| free >= bytes.saturating_add(FLOOR / 8)) {
+            true => write_parcel(archive, &parcel, id, to, halt),
             false => Err(Trouble::new("disk_low")),
         };
         match written {
             Ok(states) => {
                 let missing = states.values().filter(|state| **state != "present").count();
-                let mut lines = vec![format!(
-                    "{}: {}, {}, {}",
-                    escape(&to.display().to_string()),
-                    screen::count(parcel.artifacts.len() as i64 - missing as i64, "file"),
-                    screen::count(parcel.jobs.len() as i64, "record"),
-                    screen::count(parcel.verdicts.len() as i64, "check"),
-                )];
-                if missing > 0 {
-                    let files = screen::count(missing as i64, "file");
-                    lines.push(format!("{files} could not be added, because somebody has removed or changed them. record.json says which."));
-                }
-                lines.push(
-                    "README.txt says how anybody can check this. The conversation itself is not in there.".into(),
-                );
-                Ok(Said::good(lines))
+                let (records, checks) = (parcel.jobs.len(), parcel.verdicts.len());
+                Ok(Exported { files: parcel.artifacts.len() - missing, records, checks, missing })
             }
             Err(trouble) => {
                 // Half of it would look like all of it.
-                lemma_exec::place::remove(&to);
+                lemma_exec::place::remove(to);
                 Err(trouble)
             }
         }

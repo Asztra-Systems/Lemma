@@ -665,6 +665,7 @@ impl Chat {
             compute: compute.as_deref(),
             team: team.as_deref().map(|team| team as _),
             files: desk.as_deref(),
+            asks: None,
         };
         let answerer = (&mut *connection.provider as _, Some(&kit as _));
         let mut unsent = 0;

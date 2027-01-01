@@ -211,11 +211,13 @@ pub fn serve() -> i32 {
                 Ok(Connection { checker: Some(checker), ..connection? })
             })
         },
-        party: Box::new(move || match who {
+        party: Box::new(move |_| match who {
             #[cfg(feature = "chatgpt")]
             Who::Plan => Ok(plan(&services)?.party.unwrap()),
             Who::Key(vendor) => connect::host_party(|| Some(&services), of(vendor)),
         }),
+        place: Box::new(|| None),
+        accounts: None,
         store: Box::new(move || Store::open(&home, "ring", store::wall())),
         clock: Arc::new(|| {
             // After something was done, the second look at the clock belongs to the decision about what comes next. By

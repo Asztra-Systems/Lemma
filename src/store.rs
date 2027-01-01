@@ -129,6 +129,8 @@ pub struct Run {
     pub conversation: String,
     /// Who pays for it. This never changes once it has begun, whoever pays for what comes later.
     pub payer: String,
+    /// How that is paid.
+    pub auth: Option<String>,
     pub submission: String,
     pub prompt: String,
     pub request: String,
@@ -365,7 +367,8 @@ const RUN: &str = concat!(
     max_time, seq, amendments, generation, ",
     pays!(),
     ", submission, deadline, cap, \
-    coalesce(CASE WHEN json_valid(work) THEN json_extract(work, '$.is_native') END, 0) FROM run JOIN conversation ON conversation.key = run.conversation"
+    coalesce(CASE WHEN json_valid(work) THEN json_extract(work, '$.is_native') END, 0), \
+    coalesce(CASE WHEN json_valid(work) THEN json_extract(work, '$.auth') END, conversation.auth) FROM run JOIN conversation ON conversation.key = run.conversation"
 );
 
 fn run(row: &Row<'_>) -> rusqlite::Result<Run> {
@@ -382,6 +385,7 @@ fn run(row: &Row<'_>) -> rusqlite::Result<Run> {
         id: row.get(1)?,
         conversation: row.get(2)?,
         payer: row.get(14)?,
+        auth: row.get(19)?,
         submission: row.get(15)?,
         prompt: row.get(3)?,
         request: row.get(4)?,
@@ -588,6 +592,12 @@ impl Store {
         self.db.query_row(&sql, [id], saved).optional().map_err(refusal)?.ok_or("unknown_conversation")
     }
 
+    /// Whether there is anything under this ID, also one that nobody but a helper has worked in.
+    pub fn has(&self, id: &str) -> Result<bool, Refusal> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM conversation WHERE id = ?1)";
+        self.db.query_row(sql, [id], |row| row.get(0)).map_err(refusal)
+    }
+
     pub fn run(&self, id: &str) -> Result<Run, Refusal> {
         self.one("run.id = ?1", id)?.ok_or("unknown_run")
     }
@@ -643,6 +653,15 @@ impl Store {
             Place::In(saved) => {
                 if let Some(payer) = &work.payer {
                     hand_over(&transaction, saved.key, payer)?;
+                }
+                if let Some(auth) = &work.auth {
+                    // What was paid in another way before stays like that.
+                    let sql = "UPDATE run SET work = json_set(work, '$.auth', conversation.auth) FROM conversation \
+                        WHERE run.conversation = ?1 AND conversation.key = ?1 AND conversation.auth <> ?2 \
+                        AND json_valid(work) AND json_extract(work, '$.auth') IS NULL";
+                    transaction.execute(sql, params![saved.key, auth]).map_err(refusal)?;
+                    let sql = "UPDATE conversation SET auth = ?2 WHERE key = ?1";
+                    transaction.execute(sql, params![saved.key, auth]).map_err(refusal)?;
                 }
                 saved.key
             }
@@ -1767,6 +1786,11 @@ pub fn provisional(draft: Draft) -> Value {
 }
 
 /// The limits of a run, as programs see them.
+/// The version of the schema, for whoever has to know whether another Lemma can read it.
+pub fn format() -> usize {
+    MIGRATIONS.len()
+}
+
 pub fn bounds(limits: &Limits) -> Value {
     let mut bounds = json!({"requests": limits.requests, "seconds": limits.time.map(|time| time.as_secs())});
     if let Some(cost) = limits.cost {

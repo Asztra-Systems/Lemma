@@ -90,7 +90,7 @@ $out = (New-Item -ItemType Directory $Out).FullName
 $archive = (Resolve-Path -LiteralPath $Python).Path
 $source = Split-Path $PSScriptRoot
 $triple = 'x86_64-pc-windows-msvc'
-$names = 'LEMMA_EXEC_SHA256', 'LEMMA_RUNTIME_SHA256', 'LEMMA_SAT_SHA256', 'CARGO_ENCODED_RUSTFLAGS',
+$names = 'LEMMA_EXEC_SHA256', 'LEMMA_RUNTIME_SHA256', 'LEMMA_SAT_SHA256', 'LEMMA_SOURCE_REVISION', 'CARGO_ENCODED_RUSTFLAGS',
     'CFLAGS_x86_64_pc_windows_msvc', 'CC_SHELL_ESCAPED_FLAGS'
 $before = $names | ForEach-Object { [Environment]::GetEnvironmentVariable($_) }
 Push-Location $source   # Cargo reads .cargo\config.toml from here, and the helper does not build without that
@@ -171,6 +171,7 @@ try {
 
     $env:LEMMA_EXEC_SHA256 = Get-Sum $helper
     $env:LEMMA_RUNTIME_SHA256 = Get-Sum (Join-Path $runtime 'runtime.txt')
+    $env:LEMMA_SOURCE_REVISION = Get-Revision $source
     $words = @('build') + $where + @('-p', 'lemma', '--bin', 'lemma')
     if ($KeyOnly) { $words += '--no-default-features' }
     Invoke-Cargo $words

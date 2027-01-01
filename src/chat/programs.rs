@@ -79,7 +79,7 @@ impl Chat {
     /// Everything that the model can ask for here.
     pub(super) fn kit<'a>(&'a self, connection: &'a Connection, mode: Mode) -> Kit<'a> {
         let compute = self.compute.as_deref().filter(|_| computes(connection, mode));
-        Kit { own: connection.checker.map(|own| own as _), compute, team: None, files: None }
+        Kit { own: connection.checker.map(|own| own as _), compute, team: None, files: None, asks: None }
     }
 
     /// `/permissions`
@@ -384,16 +384,25 @@ impl Chat {
                 let install = self.services.as_ref().and_then(|services| services.compute.as_ref());
                 self.note("Checking. Ctrl+C ends this.");
                 self.keyboard.attend(|cancel| {
-                    records::check_again(install, &self.home, id, conversation.as_deref(), &Halt::with(cancel), &|_| {})
+                    records::check_again(
+                        install,
+                        records::At::own(&self.home),
+                        id,
+                        conversation.as_deref(),
+                        &Halt::with(cancel),
+                        &|_| {},
+                    )
                 })
             }
             (Command::Artifacts, "", None) | (Command::Evidence, _, None) => {
                 return self
                     .note("Nothing is kept in this conversation. `lemma artifacts` lists everything that there is.");
             }
-            (Command::Artifacts, "", Some(id)) => records::list(&self.home, Which::Conversation(id), false),
+            (Command::Artifacts, "", Some(id)) => {
+                records::list(records::At::own(&self.home), Which::Conversation(id), false)
+            }
             (Command::Evidence, _, Some(id)) => self.checks(id).map(|checks| self.evidence(checks)),
-            (_, id, _) => records::show(&self.home, id),
+            (_, id, _) => records::show(records::At::own(&self.home), id),
         };
         match done {
             Ok(said) => {

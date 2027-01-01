@@ -3,14 +3,22 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "chatgpt")]
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::cancel::Cancel;
 #[cfg(feature = "chatgpt")]
-use crate::chatgpt::{ChatGpt, Plan};
+use crate::cancel::lock;
+#[cfg(feature = "chatgpt")]
+use crate::chatgpt::{ChatGpt, Plan, State};
 use crate::compute::Install;
 use crate::engine::{Failure, Limits, Mode, Provider, Tool, Tools};
 use crate::http::Client;
@@ -22,6 +30,8 @@ use crate::turn::Reason;
 use crate::vault::{Locked, MOMENT, Protected, Vault, is_plain, opaque};
 use crate::web::Web;
 use crate::{anthropic, openai};
+#[cfg(feature = "chatgpt")]
+use std::sync::Mutex;
 
 #[cfg(feature = "chatgpt")]
 const ISSUER: &str = "https://auth.openai.com";
@@ -55,7 +65,7 @@ pub struct Services {
     pub native: bool,
     /// Whether a host may run what a model has written.
     pub executes: bool,
-    /// What the command line needs to run programs by itself. Missing in a build without it. No host gets this.
+    /// What it takes to run programs here. Missing in a build without it. A host only hears of this if it asks.
     pub compute: Option<Arc<Install>>,
 }
 
@@ -571,7 +581,20 @@ pub fn host<'a>(
         return Err("auth_not_allowed");
     }
     let (services, key) = host_key(services, host)?;
-    let (auth, choice) = (Auth::ApiKey(host.vendor), host.choice(pick)?);
+    let (identity, workspace) = (key.saved.id.clone(), key.saved.workspace.clone());
+    hosted(services, host, pick, Auth::ApiKey(host.vendor), identity, workspace.as_deref(), Box::new(key))
+}
+
+fn hosted(
+    services: &Services,
+    host: Host<'_>,
+    pick: &Pick<'_>,
+    auth: Auth,
+    identity: Option<String>,
+    workspace: Option<&str>,
+    credential: Box<dyn Credential>,
+) -> Result<Connection, &'static str> {
+    let choice = host.choice(pick)?;
     let traits = choice.traits(host.vendor);
     let effort = EFFORTS.iter().map(|(effort, _)| *effort).find(|effort| choice.effort.as_deref() == Some(effort));
     let tariff = auth.tariff(&choice.model);
@@ -586,14 +609,14 @@ pub fn host<'a>(
     Ok(Connection {
         auth: Some(auth),
         payer: None,
-        party: key.saved.id.clone().map(|identity| party(identity, auth, &choice)),
+        party: identity.map(|identity| party(identity, auth, &choice)),
         effort,
         rejected_effort: None,
         traits,
         unpriced: tariff.err(),
         native: Err("native_unavailable"),
         suggestion: "",
-        provider: services.provider(host.vendor, key.saved.workspace.as_deref(), Box::new(key.clone()), how),
+        provider: services.provider(host.vendor, workspace, credential, how),
         label: choice.name.clone(),
         name: choice.name,
         checker: None,
@@ -615,6 +638,318 @@ pub fn host_key<'a>(
 pub fn host_party<'a>(services: impl FnOnce() -> Option<&'a Services>, host: Host<'_>) -> Result<Party, &'static str> {
     let identity = host_key(services, host)?.1.identify()?;
     Ok(party(identity, Auth::ApiKey(host.vendor), &host.choice(&Pick::default())?))
+}
+
+/// Everybody who can pay for the questions of one host program, and what it can do about that. Nobody in here is one of the
+/// command line, or of another host.
+pub struct Accounts {
+    services: Box<dyn Fn() -> Option<&'static Services> + Send + Sync>,
+    profile: Option<String>,
+    vendor: Vendor,
+    #[cfg(feature = "chatgpt")]
+    plan: Option<PlanUse>,
+}
+
+/// Whoever starts a host session can let it use ChatGPT plans. Without that word nobody gets to an account, and from
+/// then on it can only be taken back.
+#[cfg(feature = "chatgpt")]
+struct PlanUse {
+    /// What OpenAI gets to know the host program as.
+    agent: String,
+    is_allowed: Arc<AtomicBool>,
+    service: OnceLock<Arc<ChatGpt>>,
+    /// Ends the sign-in that is going on.
+    signing: Mutex<Option<Cancel>>,
+}
+
+/// Asked before each request, so that none begins after somebody has taken that back.
+#[cfg(feature = "chatgpt")]
+#[derive(Clone)]
+struct Revocable(Plan, Arc<AtomicBool>);
+
+#[cfg(feature = "chatgpt")]
+impl Credential for Revocable {
+    fn bearer(&mut self, deadline: Option<Instant>, cancel: &Cancel) -> Result<Zeroizing<String>, Failure> {
+        let is_allowed = || if self.1.load(Ordering::SeqCst) { Ok(()) } else { Err(paused("auth_not_allowed")) };
+        // To renew a token is a request as well, and it can take a while.
+        is_allowed()?;
+        let bearer = self.0.bearer(deadline, cancel)?;
+        is_allowed().map(|()| bearer)
+    }
+
+    fn rejected(&mut self, bearer: &str, failure: Failure, deadline: Option<Instant>, cancel: &Cancel) -> Failure {
+        if !self.1.load(Ordering::SeqCst) {
+            return paused("auth_not_allowed");
+        }
+        self.0.rejected(bearer, failure, deadline, cancel)
+    }
+}
+
+const CHATGPT: &str = "chatgpt";
+
+impl Accounts {
+    /// `agent` is the name of the host program if it may use ChatGPT plans, and missing if it may not.
+    pub fn new(
+        services: Box<dyn Fn() -> Option<&'static Services> + Send + Sync>,
+        profile: Option<String>,
+        vendor: Vendor,
+        agent: Option<String>,
+    ) -> Self {
+        #[cfg(feature = "chatgpt")]
+        let plan = agent.filter(|_| vendor == Vendor::OpenAi).map(|agent| PlanUse {
+            agent,
+            is_allowed: Arc::new(AtomicBool::new(true)),
+            service: OnceLock::new(),
+            signing: Mutex::default(),
+        });
+        #[cfg(not(feature = "chatgpt"))]
+        let _ = agent;
+        Self {
+            services,
+            profile,
+            vendor,
+            #[cfg(feature = "chatgpt")]
+            plan,
+        }
+    }
+
+    /// What a host may name as the method that pays. The first one counts if it names none.
+    pub fn methods(&self) -> &'static [&'static str] {
+        #[cfg(feature = "chatgpt")]
+        if self.plan.as_ref().is_some_and(|plan| plan.is_allowed.load(Ordering::SeqCst)) {
+            return &["api_key", CHATGPT];
+        }
+        &["api_key"]
+    }
+
+    fn host(&self) -> Host<'_> {
+        Host { profile: self.profile.as_deref(), vendor: self.vendor }
+    }
+
+    fn named(&self) -> Result<(&'static Services, &str), &'static str> {
+        let profile = self.profile.as_deref().ok_or("api_key_required")?;
+        Ok(((self.services)().ok_or("storage_unavailable")?, profile))
+    }
+
+    pub fn open(&self, pick: &Pick<'_>) -> Result<Connection, &'static str> {
+        if pick.auth == Some(CHATGPT) {
+            #[cfg(feature = "chatgpt")]
+            {
+                let (services, plan, identity) = self.plan()?;
+                let is_allowed = self.plan.as_ref().ok_or("auth_not_allowed")?.is_allowed.clone();
+                let credential = Box::new(Revocable(plan, is_allowed));
+                return hosted(services, self.host(), pick, Auth::ChatGpt, Some(identity), None, credential);
+            }
+            #[cfg(not(feature = "chatgpt"))]
+            return Err("auth_not_allowed");
+        }
+        host(&*self.services, self.host(), pick)
+    }
+
+    /// Who pays with this method. Nobody takes the place of somebody who cannot.
+    pub fn party(&self, auth: Option<&str>) -> Result<Party, &'static str> {
+        match auth {
+            #[cfg(feature = "chatgpt")]
+            Some(CHATGPT) => {
+                let (_, _, identity) = self.plan()?;
+                Ok(party(identity, Auth::ChatGpt, &self.host().choice(&Pick::default())?))
+            }
+            None | Some("api_key") => host_party(&*self.services, self.host()),
+            Some(_) => Err("auth_not_allowed"),
+        }
+    }
+
+    /// The service as this host knows it, if it may.
+    #[cfg(feature = "chatgpt")]
+    fn service(&self) -> Result<(&'static Services, &Arc<ChatGpt>), &'static str> {
+        let plan =
+            self.plan.as_ref().filter(|plan| plan.is_allowed.load(Ordering::SeqCst)).ok_or("auth_not_allowed")?;
+        let (services, profile) = self.named()?;
+        let service =
+            plan.service.get_or_init(|| Arc::new(services.chatgpt.of(&format!("host-{profile}"), &plan.agent)));
+        Ok((services, service))
+    }
+
+    #[cfg(feature = "chatgpt")]
+    fn plan(&self) -> Result<(&'static Services, Plan, String), &'static str> {
+        let (services, service) = self.service()?;
+        let all = service.accounts().map_err(|_| "storage_unavailable")?;
+        let account = all.iter().find(|account| account.state == State::Ready).ok_or_else(|| {
+            let is_off = all.iter().any(|account| account.state == State::PlanOff);
+            if is_off { "plan_off" } else { "signed_out" }
+        })?;
+        let mut plan = Plan::open(service, &account.id).map_err(|_| "signed_out")?;
+        let identity = plan.identify().map_err(|_| "storage_unavailable")?;
+        Ok((services, plan, identity))
+    }
+
+    /// How things stand with each method. This asks nobody.
+    pub fn states(&self) -> serde_json::Value {
+        let key = match host_party(&*self.services, self.host()) {
+            Ok(party) => json!({"state": "ready", "payer": party.payer}),
+            Err("api_key_required") => json!({"state": "missing"}),
+            Err(code) => json!({"state": "unavailable", "code": code}),
+        };
+        json!({"provider": self.vendor.facts().word, "methods": self.methods(),
+            "accounts": {"api_key": key, "chatgpt": self.plan_state()}})
+    }
+
+    #[cfg(not(feature = "chatgpt"))]
+    fn plan_state(&self) -> serde_json::Value {
+        json!({"state": "not_in_this_build"})
+    }
+
+    #[cfg(feature = "chatgpt")]
+    fn plan_state(&self) -> serde_json::Value {
+        let accounts = match self.service() {
+            Ok((_, service)) => service.accounts(),
+            Err("auth_not_allowed") => return json!({"state": "off"}),
+            Err(code) => return json!({"state": "unavailable", "code": code}),
+        };
+        let Ok(accounts) = accounts else {
+            return json!({"state": "unavailable", "code": "storage_unavailable"});
+        };
+        let ready = accounts.iter().find(|account| account.state == State::Ready);
+        match ready.or(accounts.first()) {
+            Some(account) => {
+                let state = match account.state {
+                    State::Ready => "ready",
+                    State::PlanOff => "plan_off",
+                    State::Leaving | State::SignedOut => "signed_out",
+                };
+                let payer = self.party(Some(CHATGPT)).ok().map(|party| party.payer);
+                json!({"state": state, "payer": payer, "label": masked(&account.label)})
+            }
+            None => json!({"state": "signed_out"}),
+        }
+    }
+
+    /// Takes the place of whatever key this host has. Questions that began with that one do not go on with the new one.
+    pub fn set_key(&self, key: &str, workspace: Option<&str>) -> Result<(), &'static str> {
+        let (services, profile) = self.named()?;
+        if !is_key(key) || workspace.is_some_and(|workspace| !is_key(workspace)) {
+            return Err("key_unusable");
+        }
+        SavedKey::save_for(profile, services, self.vendor, key, workspace).map_err(|_| "storage_unavailable")
+    }
+
+    pub fn remove_key(&self) -> Result<(), &'static str> {
+        let (services, profile) = self.named()?;
+        SavedKey::remove_for(profile, services, self.vendor)
+    }
+
+    /// Opens the browser and waits for the user there. Nobody else gets to see the address. `is_other` is for somebody
+    /// who wants another account than the one that was here.
+    pub fn sign_in(&self, is_other: bool, cancel: &Cancel) -> Result<(), &'static str> {
+        #[cfg(feature = "chatgpt")]
+        {
+            let (_, service) = self.service()?;
+            let all = service.accounts().map_err(|_| "storage_unavailable")?;
+            if all.iter().any(|account| account.state == State::Ready) {
+                // Whoever wants to change the payer ends with this one first.
+                return Err("already_signed_in");
+            }
+            // Somebody who comes back has the registration that they had, and so their conversations.
+            let known = all.iter().find(|_| !is_other).map(|account| &*account.id);
+            let plan = self.plan.as_ref().ok_or("auth_not_allowed")?;
+            *lock(&plan.signing) = Some(cancel.clone());
+            if !plan.is_allowed.load(Ordering::SeqCst) {
+                return Err("auth_not_allowed");
+            }
+            let mut has_browser = true;
+            let cancel_it = cancel.clone();
+            let account = service.sign_in(known, cancel, &mut |_| {
+                has_browser = false;
+                cancel_it.trip();
+            });
+            *lock(&plan.signing) = None;
+            match account {
+                _ if !plan.is_allowed.load(Ordering::SeqCst) => Err("auth_not_allowed"),
+                _ if !has_browser => Err("browser_unavailable"),
+                Ok(account) if account.state == State::Ready => Ok(()),
+                Ok(_) => Err("plan_off"),
+                Err(failure) if failure.reason == Reason::Stopped => Err("cancelled"),
+                Err(failure) => Err(known_code(&failure.code)),
+            }
+        }
+        #[cfg(not(feature = "chatgpt"))]
+        {
+            let _ = (is_other, cancel);
+            Err("auth_not_allowed")
+        }
+    }
+
+    /// Waits for a renewal, because leaving during one would lose the session that it brings.
+    pub fn settle(&self) {
+        #[cfg(feature = "chatgpt")]
+        if let Some(service) = self.plan.as_ref().and_then(|plan| plan.service.get()) {
+            service.settle(crate::chatgpt::RENEWAL);
+        }
+    }
+
+    /// Ends every session of this host. Returns whether OpenAI has confirmed that.
+    pub fn sign_out(&self, cancel: &Cancel) -> Result<bool, &'static str> {
+        #[cfg(feature = "chatgpt")]
+        {
+            let (_, service) = self.service()?;
+            let all = service.accounts().map_err(|_| "storage_unavailable")?;
+            let open: Vec<_> =
+                all.iter().filter(|account| matches!(account.state, State::Ready | State::Leaving)).collect();
+            if open.is_empty() {
+                return Err("signed_out");
+            }
+            let mut is_confirmed = true;
+            for account in open {
+                is_confirmed &= service.sign_out(&account.id, cancel).map_err(|failure| known_code(&failure.code))?;
+            }
+            Ok(is_confirmed)
+        }
+        #[cfg(not(feature = "chatgpt"))]
+        {
+            let _ = cancel;
+            Err("auth_not_allowed")
+        }
+    }
+
+    /// From here on nobody uses a plan in this session, and no request begins with one. What is signed in stays so.
+    pub fn forbid_plans(&self) {
+        #[cfg(feature = "chatgpt")]
+        if let Some(plan) = &self.plan {
+            plan.is_allowed.store(false, Ordering::SeqCst);
+            lock(&plan.signing).iter().for_each(Cancel::trip);
+        }
+    }
+}
+
+/// Enough for the user to know which account this is, and too little for anybody who reads it in a log.
+#[cfg(feature = "chatgpt")]
+fn masked(label: &str) -> String {
+    match label.split_once('@') {
+        Some((name, place)) => format!("{}…@{place}", name.chars().take(1).collect::<String>()),
+        None => label.to_owned(),
+    }
+}
+
+/// What can have happened while somebody has signed in or out. Nothing of what a server has said gets any further.
+#[cfg(feature = "chatgpt")]
+fn known_code(code: &str) -> &'static str {
+    const KNOWN: [&str; 9] = [
+        "storage_unavailable",
+        "no_listener",
+        "sign_in_timed_out",
+        "sign_in_declined",
+        "registration_incomplete",
+        "identity_unverified",
+        "clock_wrong",
+        "other_account",
+        "signed_out",
+    ];
+    KNOWN.into_iter().find(|known| *known == code).unwrap_or("sign_in_failed")
+}
+
+/// Whether this can be a key or the name of a workspace. What is wrong with it stays here.
+pub fn is_key(text: &str) -> bool {
+    (1..=4_096).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 /// Whether this can name a host program's key.

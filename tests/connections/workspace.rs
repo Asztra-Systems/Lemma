@@ -99,7 +99,7 @@ pub const TESTS: &[(&str, fn())] = tests![
 ];
 
 /// Everything that a host can offer.
-const ALL: [&str; 15] = [
+pub const ALL: [&str; 15] = [
     "durable",
     "attach",
     "history",
@@ -119,45 +119,45 @@ const ALL: [&str; 15] = [
 
 /// What a scripted model says next.
 #[derive(Default)]
-struct Say {
+pub struct Say {
     text: String,
     calls: Vec<(String, &'static str, Value)>,
     /// The provider says instead that it cannot read the conversation any more. The next request begins with a new window.
     is_wrong: bool,
 }
 
-fn says(text: &str) -> Say {
+pub fn says(text: &str) -> Say {
     Say { text: text.into(), ..Say::default() }
 }
 
-fn calls(tool: &'static str, arguments: Value) -> Say {
+pub fn calls(tool: &'static str, arguments: Value) -> Say {
     says("").and(tool, arguments)
 }
 
 impl Say {
-    fn and(mut self, tool: &'static str, arguments: Value) -> Self {
+    pub fn and(mut self, tool: &'static str, arguments: Value) -> Self {
         self.calls.push((String::new(), tool, arguments));
         self
     }
 }
 
 /// What a request shows to the model.
-struct Seen {
+pub struct Seen {
     body: Value,
     dialect: Dialect,
 }
 
 impl Seen {
-    fn results(&self) -> Vec<String> {
+    pub fn results(&self) -> Vec<String> {
         self.dialect.results(&self.body).into_iter().map(|(_, result)| result).collect()
     }
 
-    fn last(&self) -> String {
+    pub fn last(&self) -> String {
         self.results().pop().unwrap()
     }
 
     /// The first line of the latest result that has one with this in it, as JSON.
-    fn head(&self, name: &str) -> Value {
+    pub fn head(&self, name: &str) -> Value {
         let heads = self.results().into_iter().rev().filter_map(|result| {
             let line = result.lines().next().unwrap_or_default().to_owned();
             serde_json::from_str::<Value>(&line).ok().filter(|head| head.get(name).is_some())
@@ -165,20 +165,24 @@ impl Seen {
         heads.into_iter().next().unwrap_or_else(|| panic!("no result has {name}"))
     }
 
-    fn revision(&self) -> String {
+    pub fn revision(&self) -> String {
         self.head("revision")["revision"].as_str().unwrap().into()
     }
 
+    pub fn body_text(&self) -> String {
+        self.body.to_string()
+    }
+
     /// Whether the user or Lemma has said something that contains this.
-    fn hears(&self, words: &str) -> bool {
+    pub fn hears(&self, words: &str) -> bool {
         self.body.to_string().contains(words)
     }
 }
 
-type Step = fn(&Seen) -> Say;
+pub type Step = fn(&Seen) -> Say;
 
 /// A world in which a model takes these steps, one for each request.
-fn world(script: &'static [Step]) -> World {
+pub fn world(script: &'static [Step]) -> World {
     let next = AtomicUsize::new(0);
     let world = World::new(move |request, reply| {
         let dialect = if request.path == Dialect::Messages.path() { Dialect::Messages } else { Dialect::Responses };
@@ -217,13 +221,13 @@ fn play(dialect: Dialect, reply: &mut Reply, number: usize, say: Say) {
 }
 
 /// The host program. It answers what it is asked, unless a test wants to do that itself.
-struct Desk {
-    host: Host,
-    project: Project,
+pub struct Desk {
+    pub host: Host,
+    pub project: Project,
     /// Everything that Lemma has said in this session.
-    log: Vec<Value>,
+    pub log: Vec<Value>,
     /// The same with what the host has said, from the first line on.
-    talk: Vec<(char, Value)>,
+    pub talk: Vec<(char, Value)>,
 }
 
 /// Lets somebody watch. `SHOW=1 cargo test --test connections the_whole_way` is a host at work.
@@ -243,7 +247,7 @@ impl Desk {
         Self::begin(&mut world.lemma(&all), project, capabilities)
     }
 
-    fn begin(command: &mut Command, project: Project, capabilities: &[&str]) -> Self {
+    pub fn begin(command: &mut Command, project: Project, capabilities: &[&str]) -> Self {
         let mut host = Host::start(command);
         let hello = json!({"v": 1, "op": "hello", "id": "h1", "capabilities": capabilities});
         host.send(&hello.to_string());
@@ -258,21 +262,21 @@ impl Desk {
     }
 
     /// Ends the session and keeps what the host has.
-    fn close(self) -> Project {
+    pub fn close(self) -> Project {
         let Self { host, project, .. } = self;
         assert_eq!(shut_down(host), "");
         project
     }
 
     /// The host ends without a word, and Lemma notices that.
-    fn leave(self) -> Project {
+    pub fn leave(self) -> Project {
         let Self { mut host, project, .. } = self;
         drop(host.stdin.take());
         assert!(host.child.wait().unwrap().success());
         project
     }
 
-    fn send(&mut self, mut command: Value) -> String {
+    pub fn send(&mut self, mut command: Value) -> String {
         command["v"] = 1.into();
         if command.get("id").is_none() {
             // Nothing that was asked in one session has the name of something in another.
@@ -287,7 +291,7 @@ impl Desk {
     }
 
     /// The next thing that Lemma says. Its acknowledgements of results are left out.
-    fn next(&mut self) -> Value {
+    pub fn next(&mut self) -> Value {
         loop {
             let event = self.host.event();
             self.talk.push(('←', event.clone()));
@@ -300,7 +304,7 @@ impl Desk {
         }
     }
 
-    fn answer(&mut self, request: &Value) {
+    pub fn answer(&mut self, request: &Value) {
         let mut answer = self.project.answer(request);
         for name in ["run", "operation"] {
             answer[name] = request[name].clone();
@@ -310,7 +314,7 @@ impl Desk {
     }
 
     /// Does what it is asked until something of this kind comes.
-    fn until(&mut self, kind: &str) -> Value {
+    pub fn until(&mut self, kind: &str) -> Value {
         loop {
             let event = self.next();
             if event["event"] == kind {
@@ -324,7 +328,7 @@ impl Desk {
     }
 
     /// The same, up to the question what has become of an operation. That is left to the test.
-    fn until_reconcile(&mut self) -> Value {
+    pub fn until_reconcile(&mut self) -> Value {
         loop {
             let event = self.next();
             assert!(!matches!(event["event"].as_str(), Some("error" | "finished" | "paused")), "{event}");
@@ -337,7 +341,7 @@ impl Desk {
     }
 
     /// Like that, and leaves the first request for this tool to the test.
-    fn request(&mut self, tool: &str) -> Value {
+    pub fn request(&mut self, tool: &str) -> Value {
         loop {
             let event = self.next();
             assert!(!matches!(event["event"].as_str(), Some("error" | "finished" | "paused")), "{event}");
@@ -351,7 +355,7 @@ impl Desk {
     }
 
     /// Sends a command and returns its reply. Requests go on being answered.
-    fn call(&mut self, command: Value) -> Value {
+    pub fn call(&mut self, command: Value) -> Value {
         let id = self.send(command);
         loop {
             let event = self.next();
@@ -364,7 +368,7 @@ impl Desk {
         }
     }
 
-    fn refusal(&mut self, command: Value) -> String {
+    pub fn refusal(&mut self, command: Value) -> String {
         let reply = self.call(command);
         assert_eq!(reply["event"], "error", "{reply}");
         reply["code"].as_str().unwrap().into()
@@ -376,7 +380,7 @@ impl Desk {
         self.start(json!({"prompt": prompt, "workspace": workspace}))
     }
 
-    fn start(&mut self, mut start: Value) -> String {
+    pub fn start(&mut self, mut start: Value) -> String {
         start["op"] = "start".into();
         let accepted = self.call(start);
         assert_eq!(accepted["event"], "accepted", "{accepted}");
@@ -384,7 +388,7 @@ impl Desk {
     }
 
     /// The tools for which there were requests, in order.
-    fn requests(&self) -> Vec<&str> {
+    pub fn requests(&self) -> Vec<&str> {
         let requests = self.log.iter().filter(|event| event["event"] == "request");
         requests.map(|event| event["tool"].as_str().unwrap()).collect()
     }
@@ -2019,19 +2023,33 @@ fn a_stop_of_an_open_question_says_that_it_is_open() {
 }
 
 /// Gives everything that has another name each time the name that the page uses.
-fn named(talk: &[(char, Value)]) -> Vec<String> {
+pub fn named(talk: &[(char, Value)]) -> Vec<String> {
     let mut names: Vec<(String, String)> = Vec::new();
     let mut commands = 0;
-    for (_, line) in talk {
-        for (field, letter) in [("run", 'r'), ("conversation", 'c'), ("approval", 'a'), ("payer", 'k')] {
-            if let Some(name) = line[field].as_str().filter(|name| !names.iter().any(|(known, _)| known == name)) {
+    for (side, line) in talk {
+        for (field, letter) in
+            [("/run", 'r'), ("/conversation", 'c'), ("/approval", 'a'), ("/payer", 'k'), ("/settings/payer", 'k')]
+        {
+            let name = line.pointer(field).and_then(Value::as_str);
+            if let Some(name) = name.filter(|name| !names.iter().any(|(known, _)| known == name)) {
                 let number = names.iter().filter(|(_, new)| new.starts_with(letter)).count() + 1;
                 names.push((name.into(), format!("{letter}{number}")));
             }
         }
-        if line["op"].is_string() && line["op"] != "hello" {
+        // What is kept is named wherever somebody speaks of it.
+        for name in
+            line.to_string().split('"').filter(|word| ["art-", "ev-", "job-"].iter().any(|kind| word.starts_with(kind)))
+        {
+            let kind = &name[..=name.find('-').unwrap()];
+            if !names.iter().any(|(known, _)| known == name) {
+                let number = names.iter().filter(|(_, new)| new.starts_with(kind)).count() + 1;
+                names.push((name.into(), format!("{kind}{number}")));
+            }
+        }
+        if *side == '→' && line["op"] != "hello" {
             commands += 1;
-            names.push((line["id"].as_str().unwrap().into(), format!("n{commands}")));
+            // These come first, because what a conversation gets to be called can be the name of a command.
+            names.insert(0, (line["id"].as_str().unwrap().into(), format!("n{commands}")));
         }
     }
     let rename = |(side, line): &(char, Value)| {
@@ -2044,6 +2062,9 @@ fn named(talk: &[(char, Value)]) -> Vec<String> {
         let mut line = serde_json::from_str::<Value>(&line).unwrap();
         for listed in line.get_mut("conversations").and_then(Value::as_array_mut).into_iter().flatten() {
             listed["updated"] = 1_790_000_000_000_u64.into();
+        }
+        if let Some(created) = line.pointer_mut("/result/created") {
+            *created = 1_790_000_000_000_u64.into();
         }
         format!("{side} {line}")
     };
@@ -2129,7 +2150,7 @@ fn the_protocol_page_shows_what_really_happens() {
 }
 
 /// Whether all of these lines, and at least so many, have really been said.
-fn is_said(part: &str, talk: &[String], least: usize) {
+pub fn is_said(part: &str, talk: &[String], least: usize) {
     let mut lines = 0;
     for line in part.lines().filter(|line| line.starts_with(['→', '←'])) {
         let (side, line) = line.split_once(' ').unwrap();

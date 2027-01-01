@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use super::{Accepted, Ceiling, KeptFile, Shown, Step, Waiting};
+use super::{Accepted, Allowed, Ceiling, KeptFile, Shown, Step, Waiting};
 use crate::engine::{Ask, Control, Done, Permit, Tool, Tools};
 use crate::files::Desk;
 use crate::workspace::Permission;
@@ -20,6 +20,26 @@ pub enum Compute {}
 impl Compute {
     pub fn new(install: std::sync::Arc<Install>, _: &std::path::Path, _: Permission) -> Self {
         match *install {}
+    }
+
+    pub fn hosted(install: std::sync::Arc<Install>, _: &std::path::Path, _: &str) -> Self {
+        match *install {}
+    }
+
+    pub fn bind(&self, _: Permission, _: Ceiling, _: bool, _: Allowed) {
+        match *self {}
+    }
+
+    pub fn rebind(&self, _: Permission, _: Ceiling, _: bool, _: Allowed) {
+        match *self {}
+    }
+
+    pub fn solves(&self) -> bool {
+        match *self {}
+    }
+
+    pub fn proves(&self) -> bool {
+        match *self {}
     }
 
     pub fn unattended(self) -> Self {

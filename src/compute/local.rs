@@ -29,8 +29,8 @@ use super::solver;
 use super::sources::Sources;
 use super::wanted::is_id;
 use super::{
-    About, Accepted, CHECK_LEAN, CPP, Ceiling, Halt, KeptFile, Output, PYTHON, RUN_FILE, SOLVE, Shown, Step, UNASKED,
-    VERIFY, Waiting, is_own, size, unavailable, undecided,
+    About, Accepted, Allowed, CHECK_LEAN, CPP, Ceiling, Halt, KeptFile, Output, PYTHON, RUN_FILE, SOLVE, Shown, Step,
+    UNASKED, VERIFY, Waiting, is_own, size, unavailable, undecided,
 };
 use crate::cancel::lock;
 use crate::engine::{Ask, Call, Checked, Control, Done, Permit, Reply, Tool, Tools};
@@ -54,6 +54,11 @@ const FOREIGN: &str = "Not run. Public source code that is not here yet is only 
     can be asked here. Use `libraries` instead, or say in your answer that `lemma tools add OWNER/NAME@TAG` gets it.";
 const MUCH: &str = "Not run. With this, programs could leave more than 1,024 MB for good, and only the user can allow that. \
     Nobody can be asked here. Keep less, or say in your answer what is missing.";
+/// For those whose user allows less than that on the command line.
+const NOT_KEPT: &str = "Not run. The user does not allow that anything is kept here. Leave `outputs` empty and print what matters, or \
+    say in your answer what is missing.";
+const TOO_MUCH: &str = "Not run. With this, programs could leave more than 1,024 MB for good, and the user does not allow that here. \
+    Keep less, or say in your answer what is missing.";
 const REJECTED: &str = "Not run. The user has seen this and has said no.";
 pub(super) const WITHDRAWN: &str = "The user has taken back the permission.";
 const NO_CHECK: &str = "Not run. This takes a `checker` and the IDs of two kept files, `problem` and `witness`.";
@@ -186,6 +191,7 @@ struct Running {
 /// What counts for everybody who works in this window.
 pub(super) struct Common {
     permission: Permission,
+    allowed: Allowed,
     ceiling: Ceiling,
     /// Somebody wants the model to have Lean.
     pub(super) lean: bool,
@@ -207,12 +213,15 @@ pub(super) struct Common {
 struct Turn {
     is_taken: Mutex<bool>,
     is_free: Condvar,
+    /// Where several processes of hosts take turns. Whoever dies leaves it free.
+    shared: Option<PathBuf>,
 }
 
-pub(super) struct Taken<'a>(&'a Turn);
+pub struct Taken<'a>(&'a Turn, Option<File>);
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
+        drop(self.1.take());
         *lock(&self.0.is_taken) = false;
         self.0.is_free.notify_all();
     }
@@ -230,7 +239,23 @@ impl Turn {
             is_taken = self.is_free.wait_timeout(is_taken, LOOK).unwrap_or_else(PoisonError::into_inner).0;
         }
         *is_taken = true;
-        Some(Taken(self))
+        drop(is_taken);
+        let mut taken = Taken(self, None);
+        if let Some(path) = &self.shared {
+            let _ = path.parent().map(std::fs::create_dir_all);
+            // Without this file nobody takes turns, and everything else is as it should be.
+            let Ok(file) = File::options().create(true).truncate(false).write(true).open(path) else {
+                return Some(taken);
+            };
+            while let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+                if !is_wanted() {
+                    return None;
+                }
+                std::thread::sleep(LOOK);
+            }
+            taken.1 = Some(file);
+        }
+        Some(taken)
     }
 }
 
@@ -319,6 +344,7 @@ impl Compute {
     pub fn new(install: Arc<Install>, home: &Path, permission: Permission) -> Self {
         let common = Common {
             permission,
+            allowed: Allowed::default(),
             ceiling: Ceiling::default(),
             lean: false,
             trouble: None,
@@ -344,6 +370,45 @@ impl Compute {
             granted: None,
             who: None,
         }
+    }
+
+    /// For one host. It shares the tools with everybody here, and what its programs read, write and leave is in a place of its own.
+    /// Nothing is allowed before somebody says so, see [`Compute::bind`].
+    pub fn hosted(install: Arc<Install>, home: &Path, scope: &str) -> Self {
+        let own = home.join(scope);
+        let lab = Arc::new(Lab::at(install.clone(), home, &own, scope));
+        let turn = Arc::new(Turn { shared: Some(home.join("compute").join("turn")), ..Turn::default() });
+        Self { lab, turn, root: own.join("compute"), ..Self::new(install, home, Permission::ReadOnly) }
+    }
+
+    /// What counts for the question that begins or goes on now. Nothing that somebody has decided before does.
+    pub fn bind(&self, permission: Permission, ceiling: Ceiling, lean: bool, allowed: Allowed) {
+        let mut common = lock(&self.common);
+        (common.permission, common.ceiling, common.lean, common.allowed) = (permission, ceiling, lean, allowed);
+        (common.waiting, common.decisions) = (Vec::new(), Vec::new());
+    }
+
+    /// The same while the question is being worked on. If that allows less in any way, what is running ends.
+    pub fn rebind(&self, permission: Permission, ceiling: Ceiling, lean: bool, allowed: Allowed) {
+        let is_less = {
+            let common = lock(&self.common);
+            let memory = |ceiling: &Ceiling| (ceiling.python_gb(), ceiling.cpp_gb());
+            let is_lower = ceiling.seconds < common.ceiling.seconds
+                || memory(&ceiling).0 < memory(&common.ceiling).0
+                || memory(&ceiling).1 < memory(&common.ceiling).1;
+            common.allowed.exceeds(&allowed) || common.lean && !lean || is_lower
+        };
+        let before = self.permission();
+        self.bind(permission, ceiling, lean, allowed);
+        if is_less {
+            self.withdraw(|_| true);
+        } else if permission > before {
+            self.allow(permission);
+        }
+    }
+
+    pub fn allowed(&self) -> Allowed {
+        lock(&self.common).allowed.clone()
     }
 
     /// For somebody who helps whoever has this one. What is allowed here is allowed there at any moment and nothing more, and one
@@ -379,6 +444,15 @@ impl Compute {
     }
 
     /// For a Lemma that cannot ask anybody.
+    /// Whether it can solve formulas, and whether it has Lean.
+    pub fn solves(&self) -> bool {
+        self.has_solver()
+    }
+
+    pub fn proves(&self) -> bool {
+        self.has_lean()
+    }
+
     pub fn unattended(self) -> Self {
         Self { is_attended: false, ..self }
     }
@@ -396,14 +470,19 @@ impl Compute {
             common.permission = permission;
             (common.waiting, common.decisions) = (Vec::new(), Vec::new());
         }
-        let is_over = |running: &&Running| match permission {
+        self.withdraw(|running| match permission {
             Permission::Auto => false,
             Permission::Ask => running.is_program && !running.is_agreed,
             Permission::ReadOnly => true,
-        };
+        });
+    }
+
+    /// Ends what is running here if it may not any more. Only after what is allowed has changed: whoever begins looks at that with
+    /// their own state locked.
+    fn withdraw(&self, is_over: impl Fn(&Running) -> bool) {
         for desk in self.desks() {
             let mut state = lock(&desk);
-            if let Some(running) = state.running.as_ref().filter(is_over) {
+            if let Some(running) = state.running.as_ref().filter(|running| is_over(running)) {
                 running.halt.cancel.trip();
                 state.is_withdrawn = true;
             }
@@ -456,7 +535,7 @@ impl Compute {
     }
 
     /// Somebody else can have something running here. Only one thing runs at a time, whoever wants it.
-    pub(super) fn after_others(&self, halt: &Halt) -> Option<Taken<'_>> {
+    pub fn after_others(&self, halt: &Halt) -> Option<Taken<'_>> {
         self.turn.take(|| !halt.is_over())
     }
 
@@ -626,8 +705,15 @@ impl Compute {
 
     pub fn kept_file(&self, id: &str) -> Option<KeptFile> {
         let found = is_id(id).then(|| self.lab.with(|archive| archive.find(id)).ok())???;
-        let is_there = found.gone.is_none();
-        is_there.then(|| KeptFile { name: found.name, bytes: found.bytes, is_brought: found.job.is_none() })
+        // Nobody gives somebody else what they could not use themselves.
+        let conversation = self.allowed().inputs.map(|(conversation, _)| conversation);
+        let is_there = found.gone.is_none() && self.may_read(conversation.as_deref(), &[id]);
+        is_there.then(|| KeptFile {
+            name: found.name,
+            hash: found.hash,
+            bytes: found.bytes,
+            is_brought: found.job.is_none(),
+        })
     }
 
     /// The accepted checks of a conversation that somebody cites.
@@ -665,24 +751,56 @@ impl Compute {
         }
     }
 
+    /// Whether it needs something that is certainly not here.
+    fn misses(&self, wish: &Wish) -> bool {
+        match wish {
+            Wish::Python(wanted) => !wanted.packages.is_empty() && !self.shelf.has(&wanted.packages),
+            Wish::Cpp(wanted) => {
+                let has_compiler = !wanted.libraries().is_empty() || self.depot.has(&cpp::COMPILER);
+                !has_compiler || wanted.sources.iter().any(|one| !self.sources.has(one))
+            }
+            Wish::Solve(_) | Wish::Lean(_) | Wish::Check(..) => false,
+        }
+    }
+
     /// Whether these are its own files, or files that it was given. Whoever leads can use all that is kept.
     fn may_use(&self, ask: &Ask<'_>, files: &[&str]) -> bool {
-        let Some(granted) = &self.granted else { return true };
-        let conversation = ask.origin.as_ref().map(|origin| &*origin.conversation);
-        let is_own = |id: &str| {
+        self.may_read(ask.origin.as_ref().map(|origin| &*origin.conversation), files)
+    }
+
+    fn may_read(&self, conversation: Option<&str>, files: &[&str]) -> bool {
+        let lead = lock(&self.common).allowed.inputs.clone();
+        let inputs = || lead.clone().map(|(_, inputs)| inputs);
+        let Some(granted) = self.granted.clone().or_else(inputs) else { return true };
+        let is_of = |id: &str, conversation: Option<&str>| {
             let maker = |archive: &mut Archive| match archive.find(id)?.and_then(|one| one.job) {
                 Some(job) => archive.job(job).map(|job| job.conversation),
                 None => Ok(None),
             };
             conversation.is_some() && self.lab.with(maker).is_ok_and(|maker| maker.as_deref() == conversation)
         };
-        files.iter().all(|id| granted.iter().any(|one| one == id) || is_own(id))
+        // Whoever leads can have been told since that they may not use something. Then nobody uses it for them.
+        let is_left = |id: &str| match &lead {
+            Some((lead, inputs)) => inputs.iter().any(|one| one == id) || is_of(id, Some(lead)),
+            None => true,
+        };
+        files.iter().all(|id| is_of(id, conversation) || granted.iter().any(|one| one == id) && is_left(id))
+    }
+
+    /// What a host allows at most holds for Lemma's own programs as well.
+    fn read(&self, ask: &Ask<'_>, desk: Option<&Desk>) -> Result<Wish, Cow<'static, str>> {
+        let (ceiling, is_hosted) = (self.ceiling(), self.allowed().inputs.is_some());
+        Wish::read_in(ask.call, ceiling, desk).map(|wish| match wish {
+            Wish::Solve(wanted) if is_hosted => Wish::Solve(wanted.within(ceiling)),
+            Wish::Lean(wanted) if is_hosted => Wish::Lean(wanted.within(ceiling)),
+            wish => wish,
+        })
     }
 
     fn permits(&self, ask: &Ask<'_>, desk: Option<&Desk>) -> Permit {
-        let (permission, lean, trouble, unasked) = {
+        let (permission, lean, trouble, unasked, allowed) = {
             let common = lock(&self.common);
-            (common.permission, common.lean, common.trouble, common.unasked)
+            (common.permission, common.lean, common.trouble, common.unasked, common.allowed.clone())
         };
         if permission == Permission::ReadOnly {
             return Permit::Refuse(READ_ONLY);
@@ -690,7 +808,7 @@ impl Compute {
         if let Some(code) = trouble.or_else(|| self.install.missing()) {
             return Permit::Refuse(unavailable(code));
         }
-        let wish = match Wish::read_in(ask.call, self.ceiling(), desk) {
+        let wish = match self.read(ask, desk) {
             Ok(wish) => wish,
             Err(Cow::Borrowed(why)) => return Permit::Refuse(why),
             // Nothing will run, and only whoever carries it out can say all of this.
@@ -706,6 +824,16 @@ impl Compute {
             return Permit::Refuse(lean::OFF);
         }
         let is_much = wish.leaves() > 0 && unasked.saturating_add(wish.leaves()) > UNASKED;
+        match &wish {
+            // The statement and the proof stay as well.
+            _ if !allowed.keep && (wish.leaves() > 0 || matches!(wish, Wish::Lean(_))) => {
+                return Permit::Refuse(NOT_KEPT);
+            }
+            _ if !allowed.keep_large && is_much => return Permit::Refuse(TOO_MUCH),
+            // Nobody has to decide about what could not begin. Whatever else is missing shows once it is looked for.
+            _ if !allowed.acquire && self.misses(&wish) => return Permit::Refuse(unavailable("acquire_denied")),
+            _ => {}
+        }
         let is_free = permission == Permission::Auto || !wish.is_program();
         if is_free && !is_much && self.unfamiliar(&wish).is_empty() {
             return Permit::Allow;
@@ -765,7 +893,7 @@ impl Compute {
     }
 
     pub(super) fn carry(&self, ask: &Ask<'_>, control: &Control, desk: Option<&Desk>) -> Done {
-        let mut wish = match Wish::read_in(ask.call, self.ceiling(), desk) {
+        let mut wish = match self.read(ask, desk) {
             Ok(wish) => wish,
             Err(Cow::Owned(about)) => {
                 let event =
@@ -776,13 +904,14 @@ impl Compute {
             }
             Err(Cow::Borrowed(_)) => return Done::Never,
         };
-        let mut work = Work { ask, control, halt: Halt::default(), is_check: wish.is_check(), is_agreed: false, desk };
+        let halt = Halt::default().kept_here(!lock(&self.common).allowed.acquire);
+        let mut work = Work { ask, control, halt, is_check: wish.is_check(), is_agreed: false, desk };
         let Some(_turn) = self.turn.take(|| work.is_wanted()) else { return Done::Never };
         {
             // Whoever changes what is allowed comes before this, or finds something to stop.
             let mut state = lock(&self.state);
             // That can have taken long. If somebody changes the ceiling after this, whatever they have agreed to is gone.
-            match Wish::read_in(ask.call, self.ceiling(), desk) {
+            match self.read(ask, desk) {
                 Ok(now) => wish = now,
                 Err(_) => return Done::Never,
             }
@@ -804,6 +933,8 @@ impl Compute {
                     state.seen = Some((work.run(), false));
                 }
             }
+            // And for whoever does not want anything to be downloaded any more.
+            work.halt = work.halt.clone().kept_here(!lock(&self.common).allowed.acquire);
             let (halt, has_begun, is_program) = (work.halt.clone(), wish.is_ready(), wish.is_program());
             state.running = Some(Running { halt, has_begun, is_program, is_agreed: work.is_agreed });
             state.is_withdrawn = false;
@@ -909,7 +1040,7 @@ impl Compute {
     }
 
     fn ask_about(&self, ask: &Ask<'_>, desk: Option<&Desk>) -> Option<String> {
-        let wish = Wish::read_in(ask.call, self.ceiling(), desk).ok()?;
+        let wish = self.read(ask, desk).ok()?;
         let about = About::of(ask, &wish);
         let waiting = match wish {
             Wish::Python(wanted) => self.show_python(about, wanted),

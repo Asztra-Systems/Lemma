@@ -30,7 +30,11 @@ pub const SCOPE: &str = "cli";
 
 pub struct Lab {
     pub(super) install: Arc<Install>,
+    /// Where the tools are that everybody here shares.
+    tools: PathBuf,
+    /// Where the kept files are, and whose.
     home: PathBuf,
+    scope: String,
     archive: Mutex<Option<Archive>>,
 }
 
@@ -115,13 +119,19 @@ type Left = (Vec<Kept>, Vec<(String, &'static str)>);
 
 impl Lab {
     pub fn new(install: Arc<Install>, home: &Path) -> Self {
-        Self { install, home: home.to_owned(), archive: Mutex::default() }
+        Self::at(install, home, home, SCOPE)
+    }
+
+    /// For somebody who shares the tools and nothing else.
+    pub fn at(install: Arc<Install>, tools: &Path, home: &Path, scope: &str) -> Self {
+        let (tools, home, scope) = (tools.to_owned(), home.to_owned(), scope.to_owned());
+        Self { install, tools, home, scope, archive: Mutex::default() }
     }
 
     pub(super) fn with<T>(&self, work: impl FnOnce(&mut Archive) -> Result<T, Refusal>) -> Result<T, Refusal> {
         let mut held = lock(&self.archive);
         if held.is_none() {
-            *held = Some(Archive::open(&self.home, SCOPE, store::wall())?);
+            *held = Some(Archive::open(&self.home, &self.scope, store::wall())?);
         }
         let Some(archive) = held.as_mut() else { return Err("evidence_unavailable") };
         let done = work(archive);
@@ -153,8 +163,7 @@ impl Lab {
     }
 
     /// Whether a file is still what was kept. This reads all of it.
-    pub fn intact(home: &Path, artifact: &Artifact, halt: &Halt) -> Result<bool, Trouble> {
-        let archive = Archive::open(home, SCOPE, store::wall()).map_err(Trouble::new)?;
+    pub fn intact(archive: &Archive, artifact: &Artifact, halt: &Halt) -> Result<bool, Trouble> {
         hold(&archive.content(&artifact.hash), artifact, halt).map(|file| file.is_some())
     }
 
@@ -416,7 +425,7 @@ impl Lab {
             }
             // Lean carries out what a model has written while it reads that.
             None if job.kind == LEAN_CHECK && has_lean => {
-                self.prove_again(&self.home, &files(["statement", "source"])?, &whence, halt, tell)?
+                self.prove_again(&self.tools, &files(["statement", "source"])?, &whence, halt, tell)?
             }
             None if job.kind == LEAN_CHECK => return Err(Trouble::new("evidence_formal")),
             None => return Err(Trouble::new("evidence_unknown")),

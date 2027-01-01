@@ -156,6 +156,13 @@ pub fn equipped(world: World) -> World {
     world
 }
 
+/// The same for whoever needs nothing of Mathlib. If Lean is there already, nothing else has to be.
+pub fn with_core(world: World) -> World {
+    let parts = real_lean().unwrap().join("kept/parts");
+    let is_there = entries(&parts).iter().any(|name| name.starts_with("lean"));
+    if is_there { linked(with_pack(world), "kept") } else { equipped(world) }
+}
+
 fn entries(path: &Path) -> Vec<String> {
     let entries = fs::read_dir(path).into_iter().flatten().flatten();
     let mut names: Vec<_> = entries.map(|entry| entry.file_name().into_string().unwrap()).collect();
@@ -1147,7 +1154,7 @@ fn somebody_is_asked_and_sees_statement_meaning_and_source() {
     let panel = window.asks("Run this program?").split_whitespace().collect::<Vec<_>>().join(" ");
     for part in [
         "The model says that the statement means: What the test wants.",
-        "It gets up to 1710 seconds and 8 GiB of memory.",
+        "It gets up to 1,710 seconds and 8 GiB of memory.",
         "That has 120 seconds, and 150 more",
     ] {
         assert!(panel.contains(part), "{part}: {panel}");

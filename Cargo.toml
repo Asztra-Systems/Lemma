@@ -8,7 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/Asztra-Systems/Lemma"
 readme = "README.md"
 publish = false
-include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/src/**/*.lean", "/src/**/*.py", "/src/**/*.cpp", "/src/**/*.h", "/src/**/*.txt", "/tests/**/*.rs", "/tests/**/*.py", "/tests/**/*.c", "/tests/**/*.cpp", "/tests/**/*.hpp", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/docs/report.md", "/THIRD-PARTY-NOTICES.txt"]
+include = ["/.cargo/config.toml", "/src/**/*.rs", "/src/**/*.sql", "/src/**/*.lean", "/src/**/*.py", "/src/**/*.cpp", "/src/**/*.h", "/src/**/*.txt", "/tests/**/*.rs", "/tests/**/*.py", "/tests/**/*.c", "/tests/**/*.cpp", "/tests/**/*.hpp", "/Cargo.lock", "/rustfmt.toml", "/LICENSE", "/README.md", "/docs/protocol.md", "/docs/report.md", "/examples/**/*.rs", "/THIRD-PARTY-NOTICES.txt"]
 
 [workspace]
 members = ["exec"]
@@ -16,13 +16,13 @@ members = ["exec"]
 [features]
 default = ["chatgpt"]
 # Sign in with a ChatGPT plan. Standalone builds only.
-chatgpt = ["dep:base64", "dep:percent-encoding"]
+chatgpt = ["dep:percent-encoding"]
 # A scripted provider for trying Lemma without an account. Never part of a release.
 demo = []
 
 [dependencies]
 aws-lc-rs = { version = "1", default-features = false }
-base64 = { version = "0.23", optional = true }
+base64 = "0.23"
 # Switched off for the whole build: no dependency may write a header or an address to a log.
 log = { version = "0.4", features = ["max_level_off"] }
 percent-encoding = { version = "2", optional = true }

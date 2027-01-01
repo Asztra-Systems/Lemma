@@ -2,7 +2,10 @@
 //! that programs have used, for whoever wants to see, prepare or remove any of it.
 
 #[cfg(windows)]
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
+
+#[cfg(windows)]
+use serde_json::{Value, json};
 
 #[cfg(windows)]
 use crate::compute::{
@@ -38,10 +41,7 @@ pub fn run(_: &Services, _: &Act) -> i32 {
 #[cfg(windows)]
 pub fn run(services: &Services, act: &Act) -> i32 {
     let Some(install) = &services.compute else { return nothing() };
-    let depot = Depot::new(Arc::clone(install), &services.home);
-    let libraries = Libraries::new(Arc::clone(install), &services.home);
-    let sources = Sources::new(Arc::clone(install), &services.home);
-    let all = All { depot, libraries, sources };
+    let all = All::at(install, &services.home);
     match act {
         Act::Show => all.show(install),
         Act::Add(names) => all.add(install, names),
@@ -57,8 +57,61 @@ struct All {
     sources: Sources,
 }
 
+/// Everything that is here or could be, for a program that shows it in its own words.
+#[cfg(windows)]
+pub fn list(install: &Arc<Install>, home: &Path) -> Value {
+    let all = All::at(install, home);
+    let kept = all.kept().into_iter().map(|one| {
+        let state = match one.state {
+            State::Current => "ready",
+            State::Old => "old",
+            State::Damaged => "damaged",
+            State::Unfinished => "unfinished",
+        };
+        json!({"name": one.name, "title": one.title, "state": state, "bytes": one.bytes})
+    });
+    let parts = TOOLS.iter().filter(|part| !all.depot.has(part)).map(|part| {
+        json!({"name": part.name, "title": part.title, "state": "absent", "downloads": part.download(), "from": part.from,
+            "terms": part.terms, "comes_when_needed": true})
+    });
+    let lean = lean::absent(&all.depot, install).into_iter().map(|one| {
+        json!({"name": one.name, "title": one.title, "state": "absent", "about": one.way, "comes_when_needed": false})
+    });
+    kept.chain(parts).chain(lean).collect()
+}
+
+/// Gets these, with all that they need. Returns what there is to say about each, such as its terms.
+#[cfg(windows)]
+pub fn add(
+    install: &Arc<Install>,
+    home: &Path,
+    names: &[String],
+    halt: &Halt,
+    tell: &dyn Fn(Step),
+) -> Result<Vec<String>, Trouble> {
+    let wanted = Wanted::read(names).ok_or_else(|| Trouble::new("tool_unknown"))?;
+    install.missing().map_or(Ok(()), |why| Err(Trouble::new(why)))?;
+    let mut said = Vec::new();
+    All::at(install, home).get(install, &wanted, halt, tell, &mut |text| said.push(text.trim_end().to_owned()))?;
+    Ok(said)
+}
+
+/// Returns whether it was there.
+#[cfg(windows)]
+pub fn remove(install: &Arc<Install>, home: &Path, name: &str) -> Result<bool, &'static str> {
+    All::at(install, home).forget(Some(name))
+}
+
 #[cfg(windows)]
 impl All {
+    fn at(install: &Arc<Install>, home: &Path) -> Self {
+        Self {
+            depot: Depot::new(Arc::clone(install), home),
+            libraries: Libraries::new(Arc::clone(install), home),
+            sources: Sources::new(Arc::clone(install), home),
+        }
+    }
+
     fn show(&self, install: &Install) -> i32 {
         let (depot, kept) = (&self.depot, self.kept());
         let mut text = String::new();
@@ -115,10 +168,18 @@ impl All {
         let halt = Halt::default();
         let cancel = halt.cancel.clone();
         os::on_interrupt(Some(Box::new(move || cancel.trip())));
-        let done = self.get(install, &wanted, &halt);
+        let tell = |step: Step| match step {
+            Step::Unpacking => note("Unpacking. This can take a minute, or a few of them for all of Mathlib."),
+            Step::Checking => {
+                note("Comparing what is here with what it was. For all of Mathlib this can take a minute.");
+            }
+            step => step.words().iter().for_each(|words| note(words)),
+        };
+        let mut code = 0;
+        let done = self.get(install, &wanted, &halt, &tell, &mut |text| code = code.max(crate::cli::print(&text)));
         os::on_interrupt(None);
         match done {
-            Ok(code) => code,
+            Ok(()) => code,
             Err(trouble) if trouble.code == "stopped" => {
                 note(match self.kept().iter().any(|one| one.state == State::Unfinished) {
                     true => "Stopped. What has come by now stays for the next time. `lemma tools` shows it.",
@@ -137,29 +198,30 @@ impl All {
     }
 
     /// One after the other. Whatever has come stays, also if the next one does not.
-    fn get(&self, install: &Install, wanted: &Wanted, halt: &Halt) -> Result<i32, Trouble> {
-        let tell = |step: Step| match step {
-            Step::Unpacking => note("Unpacking. This can take a minute, or a few of them for all of Mathlib."),
-            step => step.words().iter().for_each(|words| note(words)),
-        };
-        let mut code = 0;
-        let mut say = |text: String| code = code.max(crate::cli::print(&text));
+    fn get(
+        &self,
+        install: &Install,
+        wanted: &Wanted,
+        halt: &Halt,
+        tell: &dyn Fn(Step),
+        say: &mut dyn FnMut(String),
+    ) -> Result<(), Trouble> {
         let is_here = wanted.parts.iter().any(|part| self.depot.has(part)) || wanted.modules.is_some();
         if is_here {
-            note("Comparing what is here with what it was. For all of Mathlib this can take a minute.");
+            tell(Step::Checking);
         }
         for part in &wanted.parts {
             match part.name == lean::LEAN.name {
-                true => lean::add_lean(&self.depot, halt, &tell)?,
-                false => drop(self.depot.prepare(part, halt, &tell)?),
+                true => lean::add_lean(&self.depot, halt, tell)?,
+                false => drop(self.depot.prepare(part, halt, tell)?),
             }
             say(format!("{} is ready.\n{}\n", part.title, part.terms));
         }
         if let Some(modules) = &wanted.modules {
-            say(lean::add(&self.depot, install, modules, halt, &tell)? + "\n");
+            say(lean::add(&self.depot, install, modules, halt, tell)? + "\n");
         }
         if !wanted.libraries.is_empty() {
-            let ready = self.libraries.prepare(&wanted.libraries, halt, &tell)?;
+            let ready = self.libraries.prepare(&wanted.libraries, halt, tell)?;
             let terms = ready
                 .libraries
                 .iter()
@@ -172,31 +234,36 @@ impl All {
             ));
         }
         for origin in &wanted.origins {
-            let one = self.sources.get(origin, true, halt, &tell)?;
+            let one = self.sources.get(origin, true, halt, tell)?;
             say(format!(
                 "The source code of {} is ready. A program can compile it now.\n{}\n",
                 one.title(),
                 escape(&one.terms())
             ));
         }
-        Ok(code)
+        Ok(())
+    }
+
+    /// Returns whether any of it was there.
+    fn forget(&self, name: Option<&str>) -> Result<bool, &'static str> {
+        let mut was_there = false;
+        for done in [self.depot.remove(name), self.sources.remove(name), self.libraries.remove(name)] {
+            was_there |= done.map_err(|_| "tools_locked")?.ok_or("tools_busy")?;
+        }
+        Ok(was_there)
     }
 
     fn remove(&self, install: &Install, name: Option<&str>) -> i32 {
-        let mut was_there = false;
-        for done in [self.depot.remove(name), self.sources.remove(name), self.libraries.remove(name)] {
-            match done {
-                Ok(Some(found)) => was_there |= found,
-                Ok(None) => {
-                    note("Another Lemma is using it or getting it, so it was not removed. Try again later.");
-                    return 1;
-                }
-                Err(_) => {
-                    note("It could not be removed. Try again once no other program uses its files.");
-                    return 1;
-                }
+        let was_there = match self.forget(name) {
+            Ok(was_there) => was_there,
+            Err(code) => {
+                note(match code {
+                    "tools_busy" => "Another Lemma is using it or getting it, so it was not removed. Try again later.",
+                    _ => "It could not be removed. Try again once no other program uses its files.",
+                });
+                return 1;
             }
-        }
+        };
         if !was_there && name.is_some() {
             note("There is no such tool, library or source code here.");
             return 1;

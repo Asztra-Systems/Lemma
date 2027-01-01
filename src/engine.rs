@@ -766,6 +766,11 @@ pub trait Tools: Send + Sync {
         None
     }
 
+    /// Something that somebody else has to decide about, also for whoever helps here, as they get to see it. It is handed out once.
+    fn asks(&self) -> Option<String> {
+        None
+    }
+
     /// What was accepted under this name, as far as that is certain now, because an answer cites it. Whoever only knows it from
     /// what is saved checks it again first, and that can take long. Otherwise this says why it does not count, as JSON for
     /// whoever looks on.
@@ -1025,6 +1030,9 @@ pub struct Work {
     /// Who pays for it, if its host has said so. Otherwise that is whoever has begun the conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payer: Option<String>,
+    /// How they pay, if that is not as it was before in this conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
     handled: Vec<Call>,
     last_check: Option<String>,
     /// What the last completed response answered, and whether that was all it did.
@@ -1518,7 +1526,8 @@ struct Hand {
     /// How often somebody has added something.
     additions: u32,
     /// Somebody who helps cannot go on before the user has decided something.
-    is_asking: bool,
+    /// Why this waits for somebody, although nobody has paused it.
+    waits: Option<&'static str>,
 }
 
 impl Control {
@@ -1544,7 +1553,7 @@ impl Control {
             admitting: 0,
             is_last: false,
             additions: 0,
-            is_asking: false,
+            waits: None,
         };
         Self {
             began,
@@ -1603,7 +1612,12 @@ impl Control {
 
     /// Pauses the run because somebody who helps needs a decision of the user.
     pub fn ask_for_helper(&self) {
-        lock(&self.hand).is_asking = true;
+        self.hold_for("approval_required");
+    }
+
+    /// Nothing further begins here before somebody has decided what this names. Whoever goes on later has done that.
+    pub fn hold_for(&self, why: &'static str) {
+        lock(&self.hand).waits = Some(why);
     }
 
     /// Whether the user has paused the run, and not only somebody who helps and has to ask something.
@@ -1616,8 +1630,8 @@ impl Control {
         self.lead.as_ref().is_some_and(|lead| lock(&lead.hand).additions != self.additions)
     }
 
-    fn is_asking(&self) -> bool {
-        lock(&self.hand).is_asking
+    fn waits(&self) -> Option<&'static str> {
+        lock(&self.hand).waits
     }
 
     /// Whether more than one run works on the question, or has.
@@ -1643,8 +1657,8 @@ impl Control {
 
     /// What this run may do. A helper may do nothing that whoever it works for may not.
     fn terms(lead: Option<&Hand>, own: &Hand) -> Grant {
-        let grant = Grant { paused: own.grant.paused || own.is_asking, ..own.grant.clone() };
-        let Some(Hand { grant: lead, is_asking, .. }) = lead else { return grant };
+        let grant = Grant { paused: own.grant.paused || own.waits.is_some(), ..own.grant.clone() };
+        let Some(Hand { grant: lead, waits, .. }) = lead else { return grant };
         Grant {
             requests: lead.requests,
             deadline: lead.deadline,
@@ -1652,7 +1666,7 @@ impl Control {
             alone: lead.alone,
             consent: lead.consent,
             stopped: grant.stopped || lead.stopped,
-            paused: grant.paused || lead.paused || *is_asking,
+            paused: grant.paused || lead.paused || waits.is_some(),
             web: grant.web.min(lead.web),
             ..grant
         }
@@ -2009,11 +2023,15 @@ pub fn go_on(
 
             Next::Hold(hold) => {
                 is_open = true;
+                if control.waits() == Some("approval_required")
+                    && let Some(event) = checker.and_then(Tools::asks)
+                {
+                    emit(Event::Hosted(&event));
+                }
                 let code = match hold {
                     Hold::Resume if control.cancel.tripped() => "interrupted",
                     // Whoever has paused it says when it goes on. The helper asks again then.
-                    Hold::Resume if control.is_asking() && !control.is_held() => "approval_required",
-                    Hold::Resume => "held",
+                    Hold::Resume => control.waits().filter(|_| !control.is_held()).unwrap_or("held"),
                     Hold::Consent => "consent_required",
                 };
                 break (Reason::Paused, Some(code.into()));
@@ -2527,7 +2545,8 @@ pub fn go_on(
                             let permit = checker.filter(|_| !is_outdated).map(permits);
                             if permit == Some(Permit::Wait) {
                                 let ask = work.ask(&call, journal, control);
-                                if let Some(event) = checker.and_then(|checker| checker.ask(&ask, &work.waiting)) {
+                                let event = checker.and_then(|checker| checker.ask(&ask, &work.waiting));
+                                if let Some(event) = event.or_else(|| checker?.asks()) {
                                     emit(Event::Hosted(&event));
                                 }
                                 work.waiting.push_front(call);

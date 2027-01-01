@@ -15,6 +15,8 @@ pub struct Project {
     pub selection: Option<(String, usize, usize)>,
     pub notebook: Notebook,
     pub artifacts: BTreeMap<String, String>,
+    /// Each with the ID of the kept file that it was made from.
+    pub figures: BTreeMap<String, String>,
     pub lean_session: u32,
     pub builds: Vec<Build>,
     /// The user decides when something is built.
@@ -185,6 +187,7 @@ impl Project {
             selection: None,
             notebook: Notebook::default(),
             artifacts: BTreeMap::new(),
+            figures: BTreeMap::new(),
             lean_session: 1,
             builds: Vec::new(),
             is_manual: false,
@@ -213,7 +216,16 @@ impl Project {
         if let Some(known) = self.operations.get(&operation) {
             return known.clone();
         }
-        let has_effects = matches!(request["tool"].as_str(), Some("edit_document" | "edit_notebook" | "run_cell"));
+        const WITH_EFFECTS: [&str; 7] = [
+            "edit_document",
+            "edit_notebook",
+            "run_cell",
+            "create_document",
+            "move_document",
+            "delete_document",
+            "insert_figure",
+        ];
+        let has_effects = request["tool"].as_str().is_some_and(|tool| WITH_EFFECTS.contains(&tool));
         let answer =
             if self.is_revoked || request["project"] != self.id { refused("not_allowed") } else { self.act(request) };
         if has_effects {
@@ -264,6 +276,42 @@ impl Project {
                 completed(result)
             }
             "edit_document" => self.edit(request),
+            "create_document" => {
+                let name = word("name");
+                if self.documents.contains_key(&name) {
+                    return refused("conflict");
+                }
+                let document = Document::new(&word("text"));
+                let revision = document.revision();
+                self.documents.insert(name.clone(), document);
+                completed(json!({"document": name, "name": name, "revision": revision}))
+            }
+            "move_document" | "delete_document" => {
+                let Some(document) = self.documents.get(&name) else { return refused("not_found") };
+                let to = word("name");
+                if document.revision() != word("revision") || self.documents.contains_key(&to) {
+                    return refused("conflict");
+                }
+                let document = self.documents.remove(&name).unwrap();
+                if request["tool"] == "delete_document" {
+                    return completed(json!({"document": name}));
+                }
+                let revision = document.revision();
+                self.documents.insert(to.clone(), document);
+                completed(json!({"document": to, "name": to, "revision": revision}))
+            }
+            "insert_figure" => {
+                let figure = word("name");
+                if self.figures.contains_key(&figure) {
+                    return refused("conflict");
+                }
+                // Both or nothing.
+                let answer = self.edit(request);
+                if answer["outcome"] == "completed" {
+                    self.figures.insert(figure, request["figure"]["item"].as_str().unwrap().into());
+                }
+                answer
+            }
             "build_document" | "read_build" => self.build(&name, request["tool"] == "build_document"),
             "read_lean" => {
                 let Some(document) = self.documents.get(&name) else { return refused("not_found") };

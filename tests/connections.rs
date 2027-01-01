@@ -45,6 +45,9 @@ mod compute;
 #[cfg(windows)]
 #[path = "connections/cpp.rs"]
 mod cpp;
+#[cfg(windows)]
+#[path = "connections/desktop.rs"]
+mod desktop;
 #[path = "connections/diagnostics.rs"]
 mod diagnostics;
 #[cfg(windows)]
@@ -142,6 +145,8 @@ fn main() {
         Some("fetch") => fetch(),
         Some("ring") => ring::serve(),
         #[cfg(windows)]
+        Some("example") => desktop::example(),
+        #[cfg(windows)]
         Some("redirected") => dialogs::redirected(),
         #[cfg(windows)]
         Some("piped") => dialogs::piped(),
@@ -196,22 +201,24 @@ fn run_tests() -> i32 {
         claude::TESTS.iter().chain(panels::TESTS).chain(helpers::TESTS).chain(isolated::TESTS).chain(reviews::TESTS),
     );
     #[cfg(windows)]
-    tests.extend(compute::TESTS.iter().chain(folder::TESTS));
+    tests.extend(compute::TESTS.iter().chain(folder::TESTS).chain(desktop::TESTS));
+    #[cfg(all(windows, feature = "chatgpt"))]
+    tests.extend(desktop::PLANS);
     #[cfg(windows)]
     match compute::pack() {
         Some(_) => {
             tests.extend(compute::REAL.iter().chain(packages::REAL).chain(artifacts::REAL).chain(evidence::REAL));
-            tests.extend(account::REAL.iter().chain(folder::REAL));
+            tests.extend(account::REAL.iter().chain(folder::REAL).chain(desktop::REAL));
         }
         None => {
             let count = compute::REAL.len() + packages::REAL.len() + artifacts::REAL.len() + evidence::REAL.len();
-            let count = count + account::REAL.len() + folder::REAL.len();
+            let count = count + account::REAL.len() + folder::REAL.len() + desktop::REAL.len();
             println!("{count} tests need programs that really run, see compute.rs");
         }
     }
     #[cfg(windows)]
     match compute::pack().filter(|pack| pack.join("sat").exists()) {
-        Some(_) => tests.extend(sat::REAL.iter().chain(helped::REAL)),
+        Some(_) => tests.extend(sat::REAL.iter().chain(helped::REAL).chain(desktop::SOLVED)),
         None => println!("{} tests need a package with the solver, see sat.rs", sat::REAL.len() + helped::REAL.len()),
     }
     #[cfg(windows)]
@@ -231,7 +238,8 @@ fn run_tests() -> i32 {
                 .chain(libraries::REAL)
                 .chain(sources::REAL)
                 .chain(account::COMPILED)
-                .chain(folder::COMPILED),
+                .chain(folder::COMPILED)
+                .chain(desktop::COMPILED),
         ),
         None => println!(
             "{} tests need the C++ compiler, see cpp.rs",
@@ -252,7 +260,14 @@ fn run_tests() -> i32 {
     }
     #[cfg(windows)]
     match lean::real_lean().and(compute::pack()) {
-        Some(_) => tests.extend(lean::REAL.iter().chain(statements::REAL).chain(second::LEAN)),
+        Some(_) => tests.extend(
+            lean::REAL
+                .iter()
+                .chain(statements::REAL)
+                .chain(second::LEAN)
+                .chain(desktop::PROVED)
+                .chain(together::PROVED),
+        ),
         None => {
             let count = lean::REAL.len() + statements::REAL.len();
             println!("{count} tests need Lean and files of Mathlib, see lean.rs");

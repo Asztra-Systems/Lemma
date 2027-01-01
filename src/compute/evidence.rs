@@ -14,9 +14,14 @@ use serde_json::{Value, json};
 
 use super::Halt;
 use super::sandbox::hex;
-use super::wanted::LARGEST;
+pub use super::wanted::LARGEST;
 use crate::store::{Refusal, Wall};
 use crate::vault::{self, MOMENT, opaque};
+
+/// The version of the schema.
+pub fn format() -> usize {
+    MIGRATIONS.len()
+}
 
 const MIGRATIONS: [&str; 1] = [include_str!("evidence/1.sql")];
 /// Marks the file as one of Lemma's, and as this one.

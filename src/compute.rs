@@ -1,7 +1,7 @@
 //! What a model can have worked out on this computer, and what that is called.
 //!
 //! What a model says never changes what is allowed. Its programs run in a sandbox (see `lemma-exec`) or not at all, and what
-//! they print is data. Only the command line puts this into a [`Kit`]. A host session has no way to it.
+//! they print is data. The command line and hosts put the same into a [`Kit`], and a host has to say each thing that is allowed.
 //!
 //! What is in this file is there on every system, because saved conversations are. The rest only is where something can run:
 //! `local` decides what may run and passes it on to those who know how, and each kind of work has a file of its own.
@@ -70,7 +70,7 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub use ceiling::{Ceiling, MEMORIES, TIMES};
+pub use ceiling::{Ceiling, MEMORIES, SECONDS, TIMES};
 #[cfg(windows)]
 pub use cpp::{OWN as OWN_CPP, own as own_cpp};
 #[cfg(windows)]
@@ -94,6 +94,7 @@ pub use sat::programs::Programs;
 pub use solver::KIND as SOLVER;
 #[cfg(windows)]
 pub use sources::{Origin, Sources};
+pub(crate) use wanted::is_id;
 #[cfg(windows)]
 pub(crate) use wanted::is_name;
 pub use wanted::{Halt, Output, Requirement, Step, Trouble};
@@ -299,6 +300,48 @@ pub struct About {
     files: String,
 }
 
+/// The version of the records of programs. There are none on a system without them.
+pub fn evidence_format() -> usize {
+    #[cfg(windows)]
+    return evidence::format();
+    #[cfg(not(windows))]
+    0
+}
+
+/// What the user allows besides that programs run. On the command line that is all of it, and a host says each of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Allowed {
+    /// Programs may get packages, tools and libraries that are not here.
+    pub acquire: bool,
+    /// Programs and the solver may leave files for good.
+    pub keep: bool,
+    /// Also more than Lemma keeps without a question, if somebody agrees.
+    pub keep_large: bool,
+    /// The conversation that this is about, and the only kept files of others that may be used in it. Missing if that can be any.
+    pub inputs: Option<(String, Vec<String>)>,
+}
+
+impl Default for Allowed {
+    fn default() -> Self {
+        Self { acquire: true, keep: true, keep_large: true, inputs: None }
+    }
+}
+
+impl Allowed {
+    /// Whether this allows something that the other one does not.
+    pub fn exceeds(&self, other: &Self) -> bool {
+        let has_more_files = match (&self.inputs, &other.inputs) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some((one, own)), Some((another, others))) => one != another || own.iter().any(|id| !others.contains(id)),
+        };
+        self.acquire && !other.acquire
+            || self.keep && !other.keep
+            || self.keep_large && !other.keep_large
+            || has_more_files
+    }
+}
+
 /// A program that waits for a decision.
 #[derive(Clone, Debug)]
 pub struct Waiting {
@@ -321,6 +364,16 @@ impl Waiting {
     /// The run that this belongs to.
     pub fn run(&self) -> &str {
         &self.about.run
+    }
+
+    /// What the model has asked for, word for word.
+    pub fn call(&self) -> &Call {
+        &self.about.call
+    }
+
+    /// How often the question had been amended by then.
+    pub fn revision(&self) -> u32 {
+        self.about.revision
     }
 }
 
@@ -393,6 +446,10 @@ pub fn unavailable(code: &str) -> &'static str {
                 belongs to somebody else, such as an administrator. Move Lemma to a folder of your own."
         }
         "path_long" => "Not run. The path of Lemma's own folder is too long for the files that it needs.",
+        "acquire_denied" => {
+            "Not run. It needs something that is not on this computer, and the user does not allow downloads here. Use what is here, or \
+                say in your answer what is missing."
+        }
         "disk_low" => "Not run. There is too little free space on this disk.",
         "packages_offline" => {
             "Not run. It wants packages that are not on this computer, and pypi.org cannot be reached now."
@@ -672,6 +729,8 @@ pub fn size(bytes: u64) -> String {
 /// A kept file, for whoever may get to read it.
 pub struct KeptFile {
     pub name: String,
+    /// Of its contents, in hexadecimal.
+    pub hash: String,
     pub bytes: u64,
     /// The user has brought it. Everything else has come from a program.
     pub is_brought: bool,
@@ -696,6 +755,8 @@ pub struct Kit<'a> {
     pub team: Option<&'a dyn Tools>,
     /// The folder in which somebody works.
     pub files: Option<&'a crate::files::Desk>,
+    /// Shows a host what it has to decide about, see [`Tools::asks`]. People see that in their terminal.
+    pub asks: Option<&'a (dyn Fn() -> Option<String> + Send + Sync)>,
 }
 
 impl Kit<'_> {
@@ -739,28 +800,33 @@ impl Tools for Kit<'_> {
         self.of(&ask.call.name)?.ask(ask, others)
     }
 
+    fn asks(&self) -> Option<String> {
+        self.asks?()
+    }
+
     fn is_shared(&self) -> bool {
-        self.files.is_some()
+        self.files.is_some() || self.own.is_some_and(Tools::is_shared)
     }
 
     fn look(&self, control: &Control) -> bool {
-        self.files.is_none_or(|files| files.look(control))
+        // A host has its own documents and no folder.
+        self.files.is_none_or(|files| files.look(control)) && self.own.is_none_or(|own| own.look(control))
     }
 
     fn note(&self) -> Option<String> {
-        self.files?.note()
+        self.files.and_then(Tools::note).or_else(|| self.own?.note())
     }
 
     fn findings(&self) -> Option<String> {
-        self.files?.findings()
+        self.files.and_then(Tools::findings).or_else(|| self.own?.findings())
     }
 
     fn is_private(&self) -> bool {
-        self.files.is_some_and(Tools::is_private)
+        self.files.is_some_and(Tools::is_private) || self.own.is_some_and(Tools::is_private)
     }
 
     fn standing(&self, items: &[Item]) -> Option<String> {
-        self.files?.standing(items)
+        self.files.and_then(|files| files.standing(items)).or_else(|| self.own?.standing(items))
     }
 
     fn leave(&self, is_open: bool) {

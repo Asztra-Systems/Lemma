@@ -33,7 +33,7 @@ use super::evidence::{Archive, Artifact, Begin, Ended, FLOOR, Judged, Verdict, W
 use super::lab::Lab;
 use super::local::{Compute, Install, WITHDRAWN, Work};
 use super::sandbox::hex;
-use super::{About, CHECK_LEAN, CODE_BYTES, Halt, SAID, Shown, Step, Trouble, Waiting, words};
+use super::{About, CHECK_LEAN, CODE_BYTES, Ceiling, Halt, SAID, Shown, Step, Trouble, Waiting, words};
 use crate::cancel::lock;
 use crate::engine::{Checked, Done, Reply};
 
@@ -158,6 +158,11 @@ impl Wanted {
             return Err(NO_TOP);
         }
         Ok(Self { seconds: wanted.seconds.min(LONGEST), ..wanted })
+    }
+
+    pub fn within(self, ceiling: Ceiling) -> Self {
+        let (seconds, memory_gb) = (self.seconds.min(ceiling.seconds), self.memory_gb.min(ceiling.cpp_gb()));
+        Self { seconds, memory_gb, ..self }
     }
 
     /// Both read the same modules, so that every word means the same in both.

@@ -20,7 +20,7 @@ use super::sat::dimacs::{Dropped, Fault, Formula};
 use super::sat::programs::{self, Claim, FORMULA, PROOF, SOLUTION, SOLVER, Task};
 use super::sat::{self, MOST, TEXT};
 use super::wanted::is_id;
-use super::{About, CADICAL, Output, SOLVE, Step, Trouble, Waiting, unavailable, undecided};
+use super::{About, CADICAL, Ceiling, Output, SOLVE, Step, Trouble, Waiting, unavailable, undecided};
 use crate::engine::{Checked, Done, Reply};
 
 const UNREADABLE: &str = "Not run. This takes either `formula`, the ID of a kept DIMACS file such as art-0123456789ab, or `clauses`, \
@@ -57,6 +57,11 @@ impl Wanted {
             && (1..=4_096).contains(&wanted.proof_megabytes)
             && wanted.seed <= 2_000_000_000;
         if is_readable { Ok(wanted) } else { Err(UNREADABLE) }
+    }
+
+    pub fn within(self, ceiling: Ceiling) -> Self {
+        let (seconds, memory_gb) = (self.seconds.min(ceiling.seconds), self.memory_gb.min(ceiling.cpp_gb()));
+        Self { seconds, memory_gb, ..self }
     }
 
     /// The kept file with the formula, if it is not written out here.

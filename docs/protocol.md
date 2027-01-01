@@ -10,7 +10,9 @@ no service to install. `NAME` is up to the host: 1 to 64 lowercase letters, digi
 is [`hello`](#commands-and-replies). What a host is responsible for is [at the end](#what-a-host-has-to-do).
 
 A host pays with the API key saved for its own profile. It never gets the key or the ChatGPT plan of the person who uses
-`lemma` in a terminal, and it cannot see their conversations or those of another profile.
+`lemma` in a terminal, and it cannot see their conversations or those of another profile. A host whose maker may offer that
+can let its own users sign in with ChatGPT. That is off unless it is started for it, see
+[below](#who-pays-and-signing-in).
 
 `--provider openai` or `--provider anthropic` says whose models answer. Without it, that is OpenAI. A profile has one
 key for each. The choice holds for the whole process, and nothing a host sends can change it. If one of the two has no
@@ -79,11 +81,13 @@ conversations can be opened right now. Any other `v` than 1 is `unsupported_vers
 If conversations cannot be saved, `ready` says `"durable":false` and gives the reason in `code`. Lemma then refuses
 everything but `shutdown` with the same code. It never goes on without saving when a host has asked for that.
 
-The rest of this page is about saved conversations.
+The rest of this page is about saved conversations. Programs, kept files, checks, helpers, signing in and deleting have
+[a chapter of their own](#everything-else-that-lemma-can-do). Without the capabilities in there, none of that exists for a
+host, whatever this Lemma can do.
 
 | Command | Fields | Reply |
 | --- | --- | --- |
-| `start` | `prompt`, `conversation`?, `persist`?, `limits`?, `auth`? (`api_key`), `model`?, `effort`?, `workspace`?, `web`?, `payer`? | `accepted` with `run`, `conversation` |
+| `start` | `prompt`, `conversation`?, `persist`?, `limits`?, `auth`? (`api_key`, or `chatgpt` where that is allowed), `model`?, `effort`?, `workspace`?, `web`?, `payer`? | `accepted` with `run`, `conversation` |
 | `queue` | `conversation`, `prompt`, `persist`?, `limits`?, `web`? | `ack` with `run`: `queued` or `held` |
 | `list` | `before`? (a conversation), `limit`? (1–200, usually 50) | `list`, the latest first |
 | `history` | `conversation`, `before`? (`{run, seq}`), `limit`? (1–500, usually 100) | `history`, one page |
@@ -122,7 +126,7 @@ A field that is `null` counts as left out. These are the replies that have more 
   is [`sources`](#looking-around-in-public).
 
 A command for a run that is over changes nothing, except for `revoke_web`. Its `ack` says `finished` and why. `steer` and `set_permission` are
-refused then. No command deletes a conversation.
+refused then. Only `delete` removes a conversation, see [below](#deleting-a-conversation).
 
 A question from `queue` begins by itself, and its events come without `attach`. The first one is `accepted`.
 
@@ -425,6 +429,8 @@ All of this takes `durable`, `recovery` and `workspace`. Everything else is up t
 | `lean` | `read_lean` |
 | `notebooks`, `notebook_edits` | `read_notebook`, `edit_notebook` |
 | `artifacts` | `read_artifact` |
+| `creates`, `moves`, `deletes` | `create_document`, `move_document`, `delete_document`. The last one takes `approvals` |
+| `figures` | `insert_figure`. This takes `computation` and `evidence` |
 
 Four things have to come together before anything happens, and none stands for another: the host **can** do it
 (`capabilities`), the user **trusts** the project (`trusted`), the user **allows** it (`permission`), and the host finds
@@ -465,7 +471,7 @@ refused with `trust_required`, and nothing begins. `ask` is for users who choose
 notebook or Lean. The host may go on keeping its own books, such as an index or what it has shown.
 
 A question without `workspace` gets no tools of the host. A question from `queue` has the project and the permission of
-the one before it.
+the one before it, unless a host with [`binding`](#what-holds-for-a-question) says something else.
 
 `set_permission` changes the permission of an active run at once: after its `ack`, no request arrives that is not
 allowed any more. To allow more, it needs `"trusted":true` and the key that pays for the run. If a request has arrived
@@ -554,6 +560,10 @@ These are the codes of `refused`. The model gets a sentence of Lemma about each 
 | `read_notebook` | `notebook`, `after` | `notebook`, `revision`, `session`?, `cells`: `cell`, `kind`, `source`, `current`?, `execution`?, `outputs`?. `next`? |
 | `edit_notebook` | `notebook`, `revision`, `changes`: `cell`, `after`, `kind`, `source` | `notebook`, `revision`, `cells`: `cell` |
 | `read_artifact` | `artifact`, `start` | `artifact`, `media`, `from`, `revision`?, `start`, `end`, `total`, `text`? |
+| `create_document` | `name`, `kind`, `text` | `document`, `name`, `revision` |
+| `move_document` | `document`, `revision`, `name` | `document`, `name`, `revision` |
+| `delete_document` | `document`, `revision` | `document` |
+| `insert_figure` | `document`, `revision`, `artifact`, `name`, `changes` | `document`, `revision`, `changes`: `start`, `end` |
 | `read_changes` | `document`, `revision` | `document`, `revision`, `reset`?, `session`?, `changes`: `start`, `end`, `length`, `own`? |
 
 `diagnostics` and `messages` have `severity` (`error`, `warning`, `information`), `message`, and `document`, `start` and
@@ -601,6 +611,20 @@ opened again.
 For a new cell of a notebook, `cell` is empty and `after` names the one before it, or is empty for the beginning. For an
 earlier cell, `cell` is its name. To write a cell runs nothing. Lemma does not ask what others have changed in a
 notebook. If anything in it has changed since `revision`, the host answers `conflict`.
+
+### New documents, other names and figures
+
+These are changes like any other: with an `operation`, an entry, an undo, and a `reconcile` after a lost answer.
+
+- `create_document` and `move_document` name what does not exist yet. The result repeats the `name` as it was asked for. If something has that `name` when it happens, the
+  answer is `conflict`, and nothing is ever written over. A `name` is what the model would like. The host decides where that
+  is and whether it may be, and says `not_allowed` if it would be outside the project.
+- `delete_document` needs somebody to agree each time, also with `auto`. The host keeps what it takes to bring it back.
+- `insert_figure` puts a file that a program has left into the project and changes the text that shows it. Both happen or
+  neither. The `request` has the file as `figure`: `item`, `sha256`, `bytes` and `name`. The host gets the content with
+  [`read_kept`](#files-and-checks) and compares the hash. That a program has left a file gives nobody the right to put it there.
+- Nobody makes a document of Lean like that, or gives one such a name.
+- To undo something, or to copy something into another project, is up to the user and the host. Lemma has no tool for that.
 
 ### What the host keeps about a change
 
@@ -768,6 +792,296 @@ What is `outdated` is about text that has changed since, as far as Lemma knew at
 host that shows this later compares the revisions. Lemma counts none of this as evidence: `supported` needs a check of
 its own, and what the model says about its work stays what the model says.
 
+## Everything else that Lemma can do
+
+With these a host can do what the command line can do. Each takes `durable` and `recovery`, and a host that asks for none
+of them notices nothing of this.
+
+| Capability | What it brings |
+| --- | --- |
+| `services` | `services`, `cancel` |
+| `binding` | `settings` in answers, and more that a question can be bound to. See [below](#what-holds-for-a-question) |
+| `computation` | `computation` in `start`, `queue`, `resume`, `approve` and `reject`, and `set_computation`. See [below](#programs) |
+| `evidence` | `evidence`, `inspect`, `read_kept`, `import`, `import_data`, `drop_import`, `keep`, `remove_kept`, `verify`, `check`, `export`. See [below](#files-and-checks) |
+| `tools` | `tools`, `add_tool`, `remove_tool`, `check_installation`. See [below](#packages-compilers-and-lean) |
+| `delegation` | `delegation` as with `computation`, and `review`, `set_delegation`, `stop_helper`, `helpers`, `report`. See [below](#helpers) |
+| `deletion` | `delete`. See [below](#deleting-a-conversation) |
+| `accounts` | `accounts`, `set_key`, `remove_key`, `sign_in`, `sign_out`, `disable_chatgpt`. See [below](#who-pays-and-signing-in) |
+
+`computation`, `evidence` and `tools` are there only if all parts that they take are. They take Windows and a Lemma that
+came with its helper program and its Python. `ready` says what there is. **That something is there allows nothing.** What
+a question may do is said with each question.
+
+Seven things are easily taken for one: whether this Lemma was built with something (`build` in `services`), whether that
+is installed and in order (`state` of `computation`, `tools`), whether the program that has started Lemma wants it at all
+(`capabilities`, `--allow-chatgpt`), whether the user allows it (`computation`, `delegation`, `permission`), whether
+somebody has agreed to exactly this (`approve`), whether it has been carried out (`tool`), and whether that says
+anything about an answer (`check`).
+
+`services` reads what is here, starts nothing and asks nobody:
+
+```text
+{"v":1,"event":"services","id":"v1","lemma":"0.1.0","revision":"…","protocol":1,
+ "build":{"chatgpt":true,"demo":false,"os":"windows","arch":"x86_64"},"state_formats":{"conversations":7,"evidence":1},
+ "limits":{"frame_bytes":1048576,"page_bytes":262144},
+ "computation":{"state":"ready","code":null,"languages":["python","cpp"],"at_once":1,"memory_gb":[1,2,4,8],
+  "seconds":{"least":60,"usual":300,"most":86400},"solver":true,"lean":false,"checkers":["coloring","…"]},
+ "capabilities":["start","…"]}
+```
+
+`state` is `ready`, `unavailable` with a `code`, or `not_in_this_build`. `revision` is the commit that this Lemma was
+built from, if that is known. `memory_gb` names what fits into this computer. `lean` says whether Lean is installed.
+
+### Commands that take long
+
+Some commands only begin something: `verify`, `check`, `export`, `keep`, `add_tool`, `check_installation`, `sign_in` and
+`sign_out`. Their `ack` says `started`, and `done` follows with the `id` of the command as `chore`. It has either a
+`result` or a `code`, and sometimes what else there is to say as `about`. There is one at a time, and another one is
+`busy`. Questions go on meanwhile. `cancel` with that `chore` ends it, and `done` then says `cancelled`, unless it was
+done already. `delete` is `busy` as long as a `check` for that conversation goes on.
+
+Nothing of this is saved. If the session ends first, it is over, and the host begins it again. That is safe: to add a tool
+that is there already, or to check something once more, changes nothing.
+
+`progress` says how far something has come, with the `chore` or the `run` that this is about:
+
+```text
+{"v":1,"event":"progress","run":"r…","step":"downloading","name":"numpy 2.6.0","from":"pypi.org","done":1048576,"all":12582912}
+```
+
+`step` is `choosing`, `downloading`, `unpacking`, `building`, `compiling`, `running` or `checking`. Such an event has no
+`seq`, is not saved and never comes again. A host that reads slowly gets fewer of them. Nothing depends on them.
+
+### What holds for a question
+
+```text
+→ {"v":1,"op":"start","id":"n1","prompt":"Is this right?","effort":"low","workspace":{"project":"p-synthetic","permission":"read_only"},"expects":[{"document":"main.tex","revision":"r1.0"}]}
+← {"v":1,"event":"accepted","id":"n1","run":"r1","conversation":"c1","seq":1,"auth":"api_key","settings":{"provider":"openai","auth":"api_key","payer":"k1","model":"gpt-6.2-sol","effort":"low","persist":false,"limits":{"requests":24,"seconds":null},"web":"off","workspace":{"project":"p-synthetic","permission":"read_only"}}}
+← {"v":1,"event":"request","run":"r1","operation":"q1","project":"p-synthetic","tool":"read_changes","arguments":{"document":"main.tex","revision":"r1.0"}}
+→ {"v":1,"op":"result","id":"n2","run":"r1","operation":"q1","outcome":"completed","result":{"document":"main.tex","revision":"r1.1","changes":[{"start":9,"end":18,"length":6,"own":false}]}}
+← {"v":1,"event":"progress","run":"r1","changed":["main.tex"]}
+← {"v":1,"event":"paused","run":"r1","seq":2,"code":"input_changed","requests":0,"attempts":1,"checks":0}
+```
+
+- With `binding`, `accepted`, the `ack` of `queue` and `resume`, and `run` have `settings`: what really holds for this
+  question, with everything that the host has left open. `limits`, `model`, `effort`, `auth`, `payer` and `permission` are in
+  there. A host shows these and not what it has asked for.
+- `expects` names up to 64 documents with the revision that the user had in front of them. Right before the first request,
+  Lemma asks with `read_changes` whether they are still like that. If not, nothing is sent, and the run is `paused` with
+  `input_changed`. `resume` asks again, or takes new `expects` after somebody has looked. This takes `changes`.
+- `selection` is a name that the host gives to what was selected then. Each `read_selection` of this question has it as
+  `selection`, and the host answers with that one and never with what is selected by now. `steer` can name another one.
+- `queue` takes `effort`, `workspace`, `payer`, `expects`, `selection`, `computation` and `delegation` as well. With `binding`
+  it keeps to them: a question begins only on the terms that it was given, and never with those of the one before
+  it. Without `workspace` it goes on where that one was, as always.
+- What is allowed is kept only as long as the session. Of a question that had `computation`, `delegation` or a `workspace`
+  of its own, a later session knows only that. It then is `held`, and `resume` without saying them again is `grants_required`.
+  A question with a `workspace` of its own goes on only there, and `resume` always names it.
+- If a queued question cannot begin, it is `held`. The event `held` names the `code`, and `status` has it as `held`.
+
+### Programs
+
+A model can write programs and have them run here, in Python or C++. It can have a solver look at formulas, and
+have proofs checked in Lean. All of that runs in the same isolation as for the command line: without the network, without
+the user's files, without the host's files, without keys and conversations, and with a limit for time and memory. There is
+no way around it. If the isolation cannot be had, nothing runs.
+
+```text
+→ {"v":1,"op":"start","id":"n1","prompt":"What is 6 times 7?","computation":{"permission":"ask","seconds":120}}
+← {"v":1,"event":"accepted","id":"n1","run":"r1","conversation":"c1","seq":1,"auth":"api_key"}
+← {"v":1,"event":"approval_required","run":"r1","seq":2,"approval":"a1","kind":"computation","who":"model","language":"Python","limits":{"seconds":60,"memory_bytes":1073741824},"reads_kept":false,"notes":[],"amendments":0,"operations":[{"tool":"run_python","arguments":{"code":"print(6 * 7)","packages":[],"inputs":[],"outputs":[],"seconds":60}}]}
+← {"v":1,"event":"paused","run":"r1","seq":3,"code":"approval_required","requests":1,"attempts":1,"checks":0}
+→ {"v":1,"op":"approve","id":"n2","run":"r1","approval":"a1"}
+← {"v":1,"event":"ack","id":"n2","run":"r1","state":"active"}
+← {"v":1,"event":"resumed","run":"r1","seq":4}
+← {"v":1,"event":"progress","run":"r1","step":"running","language":"Python"}
+← {"v":1,"event":"text","run":"r1","seq":6,"delta":"It is 42."}
+← {"v":1,"event":"finished","run":"r1","seq":7,"reason":"answered","requests":2,"attempts":1,"checks":0}
+```
+
+`computation` says how far that goes. Whatever is missing is not allowed:
+
+| Field | Meaning |
+| --- | --- |
+| `permission` | `auto` lets programs run, `ask` takes a yes for each, and with `read_only` none runs |
+| `acquire` | Packages, libraries and a compiler may be downloaded for them |
+| `keep` | They may leave files for good |
+| `keep_large` | Also more than is usual, each time after a yes |
+| `lean` | Proofs may be checked with Lean, if it is installed. Nobody installs it in passing, see [below](#packages-compilers-and-lean) |
+| `inputs` | Kept files of other conversations that they may read, up to 64, by their ID |
+| `seconds` | The most that one program may take, 60 to 86400. Usually 300 |
+| `memory_gb` | The most that one may use: 1, 2, 4 or 8. Usually 1 for Python and up to 4 for C++ |
+
+- `ask` is about what a model has written: programs, and proofs in Lean. The solver and the checkers are parts of Lemma. They
+  run without a question, and no longer and with no more memory than is allowed here.
+- None of this follows from anything else: not from a trusted project, a permission for documents, the web, `persist`, a
+  sign-in or a helper. And it allows nothing of those. A program that writes a file changes no document.
+- A program sees only what it names: kept files of its own conversation and those in `inputs`. There are no paths in there.
+- With `ask`, `approval_required` has `"kind":"computation"`, and `operations` has the whole program with its packages,
+  files and limits. `approve` is for exactly this one, once. It is worth nothing after `steer`, after `stop`, for another
+  session, and if what programs may do here has changed since. `approval_outdated` says so. Nobody has to answer, and
+  until somebody does, nothing runs. `status` names an open one as `approval`.
+- `set_computation` changes it during a question. To allow less works at once and always, also with another key. A program
+  that is running and not allowed any more is ended, and so are downloads. Questions that are queued get no more
+  than that either.
+- Limits are of three kinds. Time and memory of each program are enforced. `seconds` and `requests` of the
+  question end programs as well. How much a program writes to the disk is only watched, so it can be somewhat more than
+  it may before it is ended.
+- One program runs at a time, also if several sessions for hosts are open. The others wait for their turn. Two hosts that compute
+  at the same time share this computer, and Lemma does not divide it between them. A host that lets several questions
+  compute at once has to count that itself.
+- If Lemma or the host ends, every program ends as well. The model then hears that it was lost, and a run never begins one
+  again by itself.
+- A question with `inputs` gets no `web`, and the code is `web_sealed`. The same holds for its conversation later on.
+
+### Files and checks
+
+What programs have left with `keep`, what was checked and what a host has brought is in the archive of this profile. Each
+thing has an ID for good: `art-` for a file, `job-` for a program and `ev-` for a check. Nobody else can read them: not the
+command line, no other profile, and no model that was not given them.
+
+```text
+→ {"v":1,"op":"import","id":"n1","sha256":"cabe22aa62d236e510bc34bbb510e79ff9a82a98b0224cb83a8cdbcca76df6e4","bytes":9}
+← {"v":1,"event":"import","id":"n1","transfer":"cabe22aa62d236e510bc34bbb510e79ff9a82a98b0224cb83a8cdbcca76df6e4","offset":0,"bytes":9,"most":524288}
+→ {"v":1,"op":"import_data","id":"n2","transfer":"cabe22aa62d236e510bc34bbb510e79ff9a82a98b0224cb83a8cdbcca76df6e4","offset":0,"data":"MSw0LDksMTYK"}
+← {"v":1,"event":"import_data","id":"n2","transfer":"cabe22aa62d236e510bc34bbb510e79ff9a82a98b0224cb83a8cdbcca76df6e4","offset":9}
+→ {"v":1,"op":"keep","id":"n3","transfer":"cabe22aa62d236e510bc34bbb510e79ff9a82a98b0224cb83a8cdbcca76df6e4","name":"squares.csv"}
+← {"v":1,"event":"ack","id":"n3","state":"started"}
+← {"v":1,"event":"done","chore":"n3","op":"keep","result":{"item":"art-1","name":"squares.csv","bytes":9,"sha256":"cabe22aa62d236e510bc34bbb510e79ff9a82a98b0224cb83a8cdbcca76df6e4","created":1790000000000,"brought":true,"state":"present"}}
+→ {"v":1,"op":"read_kept","id":"n4","item":"art-1"}
+← {"v":1,"event":"read_kept","id":"n4","item":"art-1","name":"squares.csv","offset":0,"total":9,"data":"MSw0LDksMTYK","end":true,"sha256":"cabe22aa62d236e510bc34bbb510e79ff9a82a98b0224cb83a8cdbcca76df6e4"}
+```
+
+| Command | Fields | What comes back |
+| --- | --- | --- |
+| `evidence` | `conversation`?, `offset`?, `limit`? (1–200, usually 50) | `files`, `checks` and `programs`, the latest first, and `totals` |
+| `inspect` | `item` | Everything about one of them: what has made it, what has read it, which checks it was in, and the program itself |
+| `read_kept` | `item`, `offset`?, `most`? (up to 196608) | `data` in Base64, `total`, `sha256`, and whether this was the `end` |
+| `import` | `sha256`, `bytes` | `offset`: how much of it is here already |
+| `import_data` | `transfer` (that hash), `offset`, `data` (up to 524288 bytes) | the next `offset` |
+| `keep` | `transfer`, `name` | `done` with the file and its `item` |
+| `drop_import` | `transfer` | `was_there` |
+| `remove_kept` | `item`, `insist`? | What was removed |
+| `verify` | `item` | `done` with `outcome`, such as `confirmed` |
+| `check` | `checker`, `items` (two), `conversation`? | `done` with `outcome`, such as `accepted` or `rejected`, and `evidence` |
+| `export` | `item` | `done` with `location`, a new folder below `exports` of this profile |
+
+- **Large files** come and go in pieces. None is ever in an event or as a whole in memory. An `import` that was interrupted goes
+  on at its `offset`, also in another session. What does not have the announced hash at the end is `hash_differs` and gone.
+  What nobody has gone on with for a week is removed.
+- **A file** is `present`, `removed` (somebody has, and where it came from stays known) or `missing` (its content is not
+  there, or not what it was). `read_kept` is `item_removed` or `item_damaged` then, and `unknown_item` if there
+  is no such thing in this profile. Nothing is removed by itself. `remove_kept` is `still_needed` if something that is here
+  needs it, and `insist` removes it anyway.
+- **A check** says something about the files that it has read, and nothing else. `claim` is what was checked and
+  `not_checked` what somebody has to see for themselves, for example whether a formula says what the question means. A
+  host shows both. `verify` has the same checker look once more.
+- There are five things that are not the same: what a model says, what its program has printed, what a check has
+  `accepted`, a proof that a checker has gone through (`refutation`), and one that Lean and a second checker have
+  (`independently_rechecked`). Nobody turns one into another: no word of a model, a helper or a host makes a check.
+
+### Packages, compilers and Lean
+
+`tools` lists what there is and what there could be. `add_tool` gets something, with either `names` (`cpp`, `lean`,
+`mathlib` followed by modules, or a library) or `packages` (from PyPI). `remove_tool` takes one `name` or one `package`. These
+are things that the user does, in the settings of a host for example, and no model can. All profiles on this computer share
+them, together with the command line. They contain nothing of anybody. A file counts only if it has the hash that Lemma
+knows or that PyPI names. Two processes never get the same thing twice, and what one of them is using cannot be removed:
+`tools_busy`.
+
+`check_installation` reads every file that came with Lemma again and says `ready` or what is wrong, such as `helper_modified`.
+Programs never run with parts that were changed, whether somebody has asked for this or not.
+
+Lean and Mathlib are large, and only `add_tool` gets them. Lemma never uses the Lean of a host or of the user for a check,
+and what a host shows from its own Lean is no check of Lemma.
+
+### Helpers
+
+An experiment: the model can have somebody look into a part (`explorer`), work the question out alone (`solver`) or look for
+errors in an answer (`reviewer`). That is the same model with the same key. `delegation` is `off`, `ask` or `auto`, and usually
+`off`.
+
+```text
+→ {"v":1,"op":"start","id":"n1","prompt":"Work it out.","delegation":"ask"}
+← {"v":1,"event":"approval_required","run":"r1","seq":2,"approval":"a1","kind":"delegation","role":"explorer","task":"Find the PART.","again":false,"amendments":0,"operations":[{"tool":"delegate","arguments":{"role":"explorer","task":"Find the PART.","files":[],"stands_alone":false}}]}
+→ {"v":1,"op":"approve","id":"n2","run":"r1","approval":"a1"}
+← {"v":1,"event":"helper","run":"r1","seq":5,"act":"begun","role":"explorer","number":1,"task":"Find the PART."}
+← {"v":1,"event":"helper","run":"r1","seq":6,"act":"read","role":"explorer","number":1,"how":"finished","requests":1}
+← {"v":1,"event":"finished","run":"r1","seq":8,"reason":"answered","requests":4,"attempts":1,"checks":0}
+→ {"v":1,"op":"report","id":"n3","run":"r1","helper":"explorer-1"}
+← {"v":1,"event":"report","id":"n3","run":"r1","helper":"explorer-1","complete":true,"offset":0,"total":14,"text":"The PART is 7.","checked":false}
+```
+
+- There is one at a time, and nobody who helps can have help. A helper uses the limits of the question, so nobody gets
+  more in all than it had. What a helper may do with programs is at most what the question may, and it changes no documents.
+- With `ask`, `approval_required` has `"kind":"delegation"`, the `role` and the `task`.
+- `helpers` lists everybody who has helped with a question: what they were asked, whether that is still about the
+  question as it is now (`current`) and about this answer (`about_this_answer`), what they have used, and for a reviewer the
+  `verdict` and the `objections` with what has become of them. `report` has what one of them has written. Both only read.
+- `"checked":false` is always there. That somebody agrees is no evidence. What a check has accepted for a helper counts
+  for an answer only after Lemma has done that check again for the question itself.
+- `stop_helper` ends the one that is at work, and the question goes on. `set_delegation` changes what is allowed, and `off`
+  ends a helper as well.
+- `review` asks a new question in a conversation: somebody is to look for errors in its last answer. It takes `limits`, `effort`,
+  `computation` and `workspace` like `start`, and it costs what a question costs. Nobody begins that by only looking at a report.
+
+### Deleting a conversation
+
+`delete` with a `conversation` removes it with everything that helpers and programs have left in it. If its last question
+is not over, the code is `run_open`, and with files `has_artifacts`. With `"insist":true` both go as well, but never while
+somebody works on it. `deleted` says with `unresolved` how many requests without a known end there were. Of those, Lemma
+keeps that they were sent and nothing that was said. What the host has changed in its documents stays, and so do its own
+entries. The same command again is `unknown_conversation`.
+
+### Who pays, and signing in
+
+`accounts` says what there is to pay with for this profile, and never shows a key or a token:
+
+```text
+{"v":1,"event":"accounts","id":"b1","methods":["api_key"],"provider":"openai",
+ "accounts":{"api_key":{"state":"ready","payer":"k…"},"chatgpt":{"state":"off"}}}
+```
+
+`set_key` with `key` and `workspace`? saves one like `lemma key set`, and `remove_key` removes it. `set_key` is the only
+command with a secret in it, so a host does not write it into a log. What was asked before stays with whoever has
+paid for it, see [above](#another-key).
+
+**A ChatGPT plan can pay for a host only if all of this is so:** this Lemma was built with it, the host was started with
+`--allow-chatgpt "NAME OF THE PROGRAM"`, somebody has signed in for this profile, and `auth` is `chatgpt`. Nothing that comes
+through the protocol, from a model or from a project can switch it on. Without that start option, `chatgpt` is not among
+the `methods`, and whoever asks for it gets `auth_not_allowed` before anything is sent. In a build without it, Lemma does
+not start with that option.
+
+- The name is that of the host's own product. Its users see it where they sign in. It is not Lemma's and nobody else's.
+- **Whether OpenAI allows a program to offer that is between its maker and OpenAI.** Lemma cannot know it, and
+  that it works is no permission. Read [OpenAI's terms](https://openai.com/policies/sign-in-with-chatgpt-terms/) first.
+- `sign_in` opens the browser. Lemma talks to OpenAI itself and the host never sees an address, a code or a token. `cancel`
+  ends it. `done` has the accounts, or a code such as `sign_in_declined`, `sign_in_timed_out`, `browser_unavailable` or `plan_off`.
+  Whoever was signed in here before signs in again. With `"other":true` somebody else can, and that is another payer.
+- `sign_out` ends the session. Here that is so in any case, and `confirmed` says whether OpenAI has said so as well.
+- `disable_chatgpt` ends it for the rest of this process. Runs that a plan pays for get no further request, and nothing takes
+  the place of the plan. To leave it off, the host starts Lemma without the option the next time. Somebody who was signed in
+  stays so, and that cannot be used. Whoever wants that to end as well uses `sign_out` first. Conversations can still be read.
+- A plan and a key are two payers. To change from one to the other takes a word about it like [another key](#another-key). A plan
+  has no limit in dollars: `cost_of_plan`. A plan pays for nothing while nobody is there unless `allow_background` has said so.
+- The sign-in of the command line is not that of a host, and neither can use the other's.
+- OpenAI gives out a new session from time to time. If Lemma is to end just then, it waits for that first, for somewhat more
+  than a minute at most. A host that ends the process by force at that moment can lose the sign-in, and nothing else.
+
+### When something was interrupted
+
+| What | After that |
+| --- | --- |
+| The reply to a command of a run was lost | Send it with the same `id`. It happens once |
+| The reply to one of the commands of this chapter was lost | Look: `evidence`, `tools`, `accounts`, `list` say what is there. To do it again does no harm, except that `check` leaves a second record |
+| A chore, and the session has ended | It has not happened or is complete. Begin it again |
+| An `import` | It goes on at its `offset` |
+| A program, and Lemma has ended | It was ended, and nothing of it is kept. The run is `paused`, and the model hears of it after `resume` |
+| A yes, and Lemma has ended | It is worth nothing. The run is `paused`, and after `resume` somebody is asked again |
+| A helper, and Lemma has ended | It is `paused` with its question. After `resume` it goes on if it is still allowed, else the model hears that it has ended |
+| A request to a provider | It is `unresolved` and never sent again, see [above](#coming-back). That holds for helpers as well |
+| A change in a project | `reconcile`, see [above](#an-answer-that-got-lost) |
+
 ## Usage
 
 ```text
@@ -815,7 +1129,7 @@ has its own `dollars`.
 | `web_unsupported`, `web_not_cached` | The model or its provider has no such search, or an account does not allow it |
 | `web_uncapped` | No limit in dollars is possible together with a search |
 | `trust_required` | `auto`, `ask` and `approve` take a project that the user trusts, see [above](#where-and-what-is-allowed) |
-| `project_required`, `project_changed`, `no_workspace` | `resume` has to name the project that the run began with, or none if it had none. For a question that was held, that is the project of the run before it. If the host has that no more, only `stop` ends it |
+| `project_required`, `project_changed`, `no_workspace` | `resume` has to name the project that the run began with, or none if it had none. For a question that was held, that is its own project, or that of the run before it if it has none. If the host has that no more, only `stop` ends it |
 | `workspace_required` | The key of Anthropic needs to know where it pays, see [above](#the-key-of-a-host) |
 | `approval_required` | The run waits for `approve` or `reject` |
 | `approval_outdated` | That was about something else, or somebody has decided already |
@@ -824,6 +1138,20 @@ has its own `dollars`.
 | `unknown_operation`, `invalid_result` | No request waits for this answer, or it does not fit |
 | `run_finished` | The run is over, so `set_permission` has nothing to change |
 | `unknown_run`, `unknown_conversation` | There is none with this name |
+| `grants_required` | `resume` has to say again what programs and helpers may do, and where, see [above](#what-holds-for-a-question) |
+| `input_changed` | A document is not as the user had it before them. Nothing was sent |
+| `computation_unavailable`, `helper_modified`, `helper_missing`, `runtime_modified` and others | No program can run here, and nothing else runs them instead. `services` says why |
+| `memory_unavailable` | This computer does not have as much memory as one program would get |
+| `tools_unsupported` | This model cannot use tools, so neither programs nor helpers |
+| `evidence_unavailable`, `unknown_item`, `item_removed`, `item_damaged`, `still_needed` | See [above](#files-and-checks) |
+| `unknown_transfer`, `incomplete`, `hash_differs`, `file_unfit`, `disk_full`, `storage` | A file did not arrive. The last two are about the disk, and `file_unfit` is empty or larger than Lemma keeps |
+| `unknown_checker`, `unknown_package`, `unknown_helper` | There is none with this name |
+| `tools_busy`, `tools_locked` | Somebody is using that, or something else has the file open |
+| `has_artifacts` | Programs have left files in this conversation, see [above](#deleting-a-conversation) |
+| `cancelled` | Somebody has ended this before it was done |
+| `signed_out`, `already_signed_in`, `plan_off`, `browser_unavailable`, `sign_in_declined`, `sign_in_timed_out`, `sign_in_failed` and others | See [above](#who-pays-and-signing-in) |
+| `key_unusable` | That cannot be a key |
+| `cost_of_plan` | Nobody knows what a question costs somebody with a plan, so there is no limit in dollars |
 | `payer_changed` | Another key has paid for this so far, or the one that the user has agreed to is not there any more, see [above](#another-key) |
 | `connection_changed` | The key was replaced while the run was active, or what is saved is no key |
 | `storage_unavailable` | The protected storage of this computer cannot be read right now |
@@ -865,14 +1193,16 @@ again, that is a new request.
 
 - Start Lemma by its full path, from where it was installed with the host. A bare `lemma` can be another program.
 - Tie the life of the process to its own, for example with a job object. One process serves one profile and provider and
-  works on one run at a time. It needs no console and starts nothing itself.
+  works on one run at a time. It needs no console. It starts nothing itself, except for its own helper program if a
+  question may run programs, and the browser for `sign_in`. These end with it. Do not keep it from starting children in a job
+  object of their own.
 - A window that closes is no reason to end anything. The program that has started Lemma has to stay for that. If it ends
   or the pipe breaks, the run is saved and waits for `resume`. To stop a run is always a command of its own.
 - Know who sits in front of it, and show a conversation only to somebody who may see its profile and its project.
 - Send `web` only with what may be seen by anybody. Text from a document, a note or an earlier private question is not,
   and neither is what a model has made of it, unless the user has read the words and agreed.
-- Ask the user before a project is trusted, before a changed key pays for an earlier conversation, and before anything
-  of `approval_required` happens. A host that cannot ask uses `read_only`. It shows what `operations` says, not what the
+- Ask the user before a project is trusted, before a changed key pays for an earlier conversation, before programs or
+  helpers are allowed, and before anything of `approval_required` happens. A host that cannot ask uses `read_only`. It shows what `operations` says, not what the
   model says about it.
 - Answer every `request`. For a `request` whose `operation` has no entry yet, check right before anything happens
   whether it still holds: the project is open, trusted and named by this run, the permission allows it, and the revision

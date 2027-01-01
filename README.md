@@ -483,7 +483,7 @@ text sets the seed, and one in Python that depends on the order of a set of word
   artifacts` says how much there is. `lemma delete` tells you if a conversation has left something, and removes it
   together with the conversation only with `--anyway`. What `lemma run --compute` has left belongs to no conversation,
   and `lemma artifacts remove` removes it.
-- Lemma sends none of these files to a provider, a search or a host. But what a program prints goes to the provider,
+- Lemma sends none of these files to a provider or a search, and a host gets only those of its own profile. But what a program prints goes to the provider,
   also if it has read that in a file of yours that you have added.
 
 **A program of a model is no check of what the model says.** For that, Lemma has checkers of its own. A model can name
@@ -930,12 +930,21 @@ however sure the model is.
 ## Other programs
 
 `lemma serve --stdio --profile NAME` lets another program talk to Lemma in lines of JSON. Such a program needs an API
-key of its own, from OpenAI or, with `--provider anthropic`, from Anthropic. It cannot use a ChatGPT plan or the key
-that you saved for yourself, and it cannot see your conversations. `lemma key set --profile NAME --provider openai`
+key of its own, from OpenAI or, with `--provider anthropic`, from Anthropic. It cannot use the account or the key
+that you have set up for yourself, and it cannot see your conversations. `lemma key set --profile NAME --provider openai`
 saves one, and `status` and `remove` in the place of `set` look for it and delete it. [The protocol](docs/protocol.md)
 can start, stop and follow runs, save conversations for hosts that ask for that, let a model read and change what is
-open in a host that offers it, and let it search for questions that contain nothing private. A model that answers a host
-cannot run programs through Lemma. It may still change.
+open in a host that offers it, and let it search for questions that contain nothing private.
+
+A host can also have all that this page describes for the terminal: programs in the same isolation, kept files and
+checks, packages, a compiler and Lean, and helpers. It has to ask for that, and it says with each question what is
+allowed. Your own choices in the terminal count for nothing there. What programs leave for a host belongs to that host, and
+only packages and compilers are shared. If a maker may offer that, their program can start Lemma with
+`--allow-chatgpt "ITS OWN NAME"`, and then its users can sign in with ChatGPT for it. That is a sign-in of its own. A build
+without default features has no such option.
+
+To bring Lemma along with another program, `packaging\windows\host.ps1` makes a folder that is complete and says in
+`manifest.json` what is in it. The protocol may still change.
 
 ## Development
 

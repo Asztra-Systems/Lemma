@@ -18,7 +18,7 @@ pub struct Ceiling {
 /// The times that somebody can pick without typing one.
 pub const TIMES: [u64; 4] = [300, 900, 1_800, 3_600];
 /// Less than this helps nobody, and more than a day is not possible.
-const SECONDS: std::ops::RangeInclusive<u64> = 60..=86_400;
+pub const SECONDS: std::ops::RangeInclusive<u64> = 60..=86_400;
 pub const MEMORIES: [u64; 4] = [1, 2, 4, 8];
 
 impl Default for Ceiling {

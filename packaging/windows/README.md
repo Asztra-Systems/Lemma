@@ -19,6 +19,9 @@ packaging\windows\build.ps1 -Nsis C:\PATH\nsis-3.13 -Out C:\A\NEW\FOLDER -Python
 
 With `-Package FOLDER` instead of the last two it takes what `exec\package.ps1` has made before, and compiles nothing.
 
+`host.ps1` makes the folder that another program brings along instead, for all of Lemma or with `-KeyOnly` without ChatGPT plans. It
+asks that Lemma once what it can do and writes `manifest.json`. [The protocol](../../docs/protocol.md) says the rest.
+
 ## What the installer promises
 
 - It arrives beside what is there, and its `lemma.exe` has to start once. Then `bin` is replaced as a whole by renaming it. If

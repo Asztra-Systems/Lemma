@@ -152,7 +152,9 @@ fn serve() -> i32 {
         vendor: None,
         executes: Box::new(|| false),
         open: Box::new(move |_| Ok(connection(late_by.clone()))),
-        party: Box::new(|| lemma::connect::demo().party.ok_or("internal")),
+        party: Box::new(|_| lemma::connect::demo().party.ok_or("internal")),
+        place: Box::new(|| None),
+        accounts: None,
         store: Box::new(|| {
             let home = std::path::PathBuf::from(std::env::var_os("LEMMA_HOME").unwrap());
             Store::open(&home, "demo-host", store::wall())
