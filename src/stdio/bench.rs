@@ -242,7 +242,8 @@ impl Bench {
         let compute = place.as_ref().and_then(|place| {
             let compute = Compute::hosted(place.install.clone()?, &place.home, &place.scope);
             let is_attended = capabilities.contains(&"approvals");
-            Some(Arc::new(if is_attended { compute } else { compute.unattended() }))
+            let compute = if is_attended { compute } else { compute.unattended() };
+            Some(Arc::new(if capabilities.contains(&"plots") { compute.drawing() } else { compute }))
         });
         Self { place, compute, capabilities, state: Mutex::default() }
     }

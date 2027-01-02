@@ -847,7 +847,8 @@ impl Tools for Kit<'_> {
     }
 
     fn standing(&self, items: &[Item]) -> Option<String> {
-        self.files.and_then(|files| files.standing(items)).or_else(|| self.own?.standing(items))
+        let said = self.files.and_then(|files| files.standing(items)).or_else(|| self.own?.standing(items));
+        said.or_else(|| self.compute?.standing(items))
     }
 
     fn leave(&self, is_open: bool) {

@@ -46,6 +46,10 @@ impl Compute {
         self
     }
 
+    pub fn drawing(self) -> Self {
+        self
+    }
+
     pub fn follow(&self, _: &str) {
         match *self {}
     }

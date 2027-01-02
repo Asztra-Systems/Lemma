@@ -16,7 +16,7 @@ use crate::engine::{
     Tools, Work,
 };
 use crate::price;
-use crate::store::{self, Change, End, Held, Owned, Question, Receipt, Refusal, STOPPING, Status, Store, word};
+use crate::store::{self, Change, End, Held, Owned, Question, Receipt, Refusal, STOPPING, Status, Store, Wall, word};
 use crate::turn::{Grant, Reason};
 use crate::vault::opaque;
 use crate::web::Stage;
@@ -33,6 +33,9 @@ const WAITING_BYTES: usize = 256 * 1024;
 enum Body<'a> {
     Text {
         delta: &'a str,
+        /// When the answer begins here, if anybody wants to know.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
     },
     Check {
         call: &'a str,
@@ -100,6 +103,9 @@ struct Tally<'a> {
     requests: u32,
     checks: u32,
     attempts: u32,
+    /// How long it was worked on, in milliseconds. What it has waited for somebody is not in there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worked_ms: Option<i64>,
     /// Only if there was a limit to it.
     #[serde(skip_serializing_if = "Option::is_none")]
     dollars: Option<String>,
@@ -163,6 +169,8 @@ pub struct Recorder {
     pending: Mutex<Pending>,
     changed: Condvar,
     bell: Arc<Bell>,
+    /// Says what time it is, for a store that wants to know when an answer has begun.
+    wall: Option<Wall>,
 }
 
 /// Nobody holds this while the disk is busy, because Stop would have to wait for that as well.
@@ -171,6 +179,10 @@ struct Pending {
     news: News,
     /// Comes after the events.
     text: String,
+    /// When that has begun, until somebody has been told.
+    at: Option<i64>,
+    /// This attempt has said something.
+    has_said: bool,
     is_over: bool,
     /// Whatever could not be saved has gone back to whoever wanted it.
     is_settled: bool,
@@ -231,7 +243,7 @@ impl Pending {
         let mut rest = self.text.as_str();
         while !rest.is_empty() {
             let (delta, others) = rest.split_at(rest.floor_char_boundary(PIECE_BYTES));
-            self.news.events.push(written(&Body::Text { delta }));
+            self.news.events.push(written(&Body::Text { delta, at: self.at.take() }));
             rest = others;
         }
         self.text.clear();
@@ -245,12 +257,18 @@ impl Recorder {
     }
 
     /// Keeps what this owner does. The clock says how much time passes, and the store knows when that began.
+    /// It does not look into the store, which whoever begins the next question may be holding.
     pub fn new(store: Arc<Mutex<Store>>, owned: Owned, held: &Arc<Held>, clock: Clock, bell: Arc<Bell>) -> Self {
         let (begun, pending, changed) = (clock(), Mutex::default(), Condvar::new());
         let held = Arc::downgrade(held);
-        let mut new = Self { store, owned, held, clock, begun, deadline: None, pending, changed, bell };
+        let mut new = Self { store, owned, held, clock, begun, deadline: None, pending, changed, bell, wall: None };
         new.deadline = owned.deadline.and_then(|deadline| new.moment(deadline));
         new
+    }
+
+    /// From here on it says when an answer has begun, by this clock.
+    pub fn telling(self, wall: Option<Wall>) -> Self {
+        Self { wall, ..self }
     }
 
     /// What the user can change. The time that was set at the beginning is all there is, however often a run goes on.
@@ -367,6 +385,10 @@ impl Recorder {
                     pending = wait.unwrap_or_else(PoisonError::into_inner).0;
                 }
                 let was_empty = pending.is_empty();
+                if !pending.has_said && !text.trim().is_empty() {
+                    pending.has_said = true;
+                    pending.at = self.wall.as_ref().map(|wall| wall());
+                }
                 pending.text.push_str(text);
                 if was_empty || pending.text.len() >= PIECE_BYTES {
                     self.changed.notify_all();
@@ -405,6 +427,7 @@ impl Recorder {
         };
         // What is kept next takes this along.
         pending.settle();
+        pending.has_said &= !matches!(event, Event::Attempt(_));
         pending.news.events.push(written(&body));
     }
 
@@ -535,8 +558,11 @@ impl Recorder {
             news = News::default();
         }
         let shown = news.events.len();
-        news.events.extend(entry.ends.map(|outcome| ending(outcome, entry.grant.cost.is_some(), store.recovers())));
         let now = self.time((self.clock)());
+        let active = self.owned.active + now - self.owned.since;
+        let worked = Some(active).filter(|_| store.tells_times());
+        let has_limit = entry.grant.cost.is_some();
+        news.events.extend(entry.ends.map(|outcome| ending(outcome, has_limit, store.recovers(), worked)));
         // An end that had passed before this began must not move.
         let deadline = match entry.grant.deadline {
             deadline if deadline == self.deadline => self.owned.deadline,
@@ -549,7 +575,7 @@ impl Recorder {
             work: entry.work,
             deadline,
             now,
-            active: self.owned.active + now - self.owned.since,
+            active,
             settled: entry.settled,
             sends: entry.sends,
             told: &told,
@@ -602,14 +628,15 @@ impl Journal for Recorder {
     }
 }
 
-fn ending(outcome: &Outcome, has_limit: bool, recovers: bool) -> String {
+fn ending(outcome: &Outcome, has_limit: bool, recovers: bool, worked: Option<i64>) -> String {
     let Outcome { reason, code, detail, evidence, requests, checks, attempts, .. } = outcome;
     let (requests, checks, attempts) = (*requests, *checks, *attempts);
     let dollars = outcome.cost.filter(|_| has_limit).map(price::bare);
     let unaddressed = Some(outcome.unaddressed).filter(|left| *left > 0);
     let (code, detail) = (code.as_deref(), detail.as_deref());
     let provisional = outcome.draft.filter(|_| recovers).map(store::provisional);
-    let end = Tally { code, detail, requests, checks, attempts, dollars, unaddressed, provisional };
+    let worked_ms = worked.filter(|_| !outcome.is_open);
+    let end = Tally { code, detail, requests, checks, attempts, worked_ms, dollars, unaddressed, provisional };
     written(&if outcome.is_open {
         Body::Paused { reason: Some(word(*reason)).filter(|_| recovers && *reason != Reason::Paused), end }
     } else {

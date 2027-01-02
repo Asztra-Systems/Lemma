@@ -34,8 +34,9 @@ use super::{
     Shown, Step, Trouble, UNASKED, VERIFY, Waiting, is_own, size, unavailable, undecided,
 };
 use crate::cancel::lock;
-use crate::engine::{Ask, Call, Checked, Control, Done, Permit, Reply, Tool, Tools};
+use crate::engine::{Ask, Call, Checked, Control, Done, Item, Permit, Reply, Tool, Tools};
 use crate::files::Desk;
+use crate::plot;
 use crate::turn::cites;
 use crate::workspace::Permission;
 
@@ -311,6 +312,8 @@ pub struct Compute {
     granted: Option<Vec<String>>,
     /// What people call somebody who helps.
     who: Option<&'static str>,
+    /// The host draws figures from what programs leave for that, see [`plot`].
+    draws: bool,
 }
 
 /// One call that is being carried out.
@@ -392,6 +395,7 @@ impl Compute {
             place: Mutex::default(),
             granted: None,
             who: None,
+            draws: false,
         }
     }
 
@@ -460,6 +464,8 @@ impl Compute {
             place: Mutex::default(),
             granted: Some(granted),
             who: Some(who),
+            // Whoever helps shows nobody anything.
+            draws: false,
         })
     }
 
@@ -482,6 +488,27 @@ impl Compute {
 
     pub fn unattended(self) -> Self {
         Self { is_attended: false, ..self }
+    }
+
+    /// For a host that draws figures itself. Nobody else hears of them.
+    pub fn drawing(self) -> Self {
+        Self { draws: true, ..self }
+    }
+
+    /// Which of these files a host can draw, and what is wrong with the others.
+    pub(super) fn plots(&self, kept: &[Kept]) -> Vec<serde_json::Value> {
+        let names: Vec<&str> = kept.iter().map(|one| &*one.name).collect();
+        let all = kept.iter().filter(|one| self.draws && one.name.ends_with(plot::ENDING));
+        let look = |one: &Kept| {
+            let (file, _) = self.lab.open(&one.id, &Halt::default()).map_err(|_| "It cannot be read.".to_owned())?;
+            plot::check(std::io::BufReader::new(file), one.bytes, &names)
+        };
+        all.map(|one| match look(one) {
+            Ok(()) => json!({"name": one.name, "id": one.id, "can_be_shown": true}),
+            Err(why) => json!({"name": one.name, "can_be_shown": false, "why": why,
+                "about": "The picture can be shown nevertheless."}),
+        })
+        .collect()
     }
 
     pub fn permission(&self) -> Permission {
@@ -1260,6 +1287,12 @@ impl Tools for Compute {
 
     fn ceiling(&self) -> Option<Ceiling> {
         Some(self.ceiling())
+    }
+
+    fn standing(&self, items: &[Item]) -> Option<String> {
+        let is_known = || items.iter().any(|item| matches!(item, Item::Guidance(said) if said == plot::NOTE));
+        let can_keep = self.permission() != Permission::ReadOnly && self.trouble().is_none() && self.allowed().keep;
+        (self.draws && can_keep && !is_known()).then(|| plot::NOTE.to_owned())
     }
 
     fn knows(&self, name: &str) -> bool {

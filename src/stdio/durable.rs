@@ -48,7 +48,7 @@ pub(super) fn capabilities(recovers: bool) -> &'static [&'static str] {
 }
 
 /// What a host gets only if it asks for it and there is everything that it takes.
-pub(super) const MORE: [&str; 10] = [
+pub(super) const MORE: [&str; 12] = [
     "services",
     "binding",
     "computation",
@@ -59,6 +59,8 @@ pub(super) const MORE: [&str; 10] = [
     "accounts",
     "unlimited_requests",
     "acquisition",
+    "plots",
+    "timing",
 ];
 
 pub(super) fn offered(host: &Host, wants: impl Fn(&str) -> bool) -> Vec<&'static str> {
@@ -69,7 +71,7 @@ pub(super) fn offered(host: &Host, wants: impl Fn(&str) -> bool) -> Vec<&'static
     };
     let is_there = |capability: &&str| match *capability {
         "computation" | "evidence" | "tools" => has_programs(),
-        "acquisition" => wants("computation") && has_programs(),
+        "acquisition" | "plots" => wants("computation") && has_programs(),
         // The demo has no second model.
         "delegation" => host.vendor.is_some(),
         "accounts" => host.accounts.is_some(),
@@ -797,6 +799,8 @@ pub(super) struct Desk {
     clerk: Mutex<Option<SyncSender<(String, Command)>>>,
     /// The host knows what to do with a question that has come to a stop by itself.
     recovers: bool,
+    /// The clock for a host that wants to know when something has happened.
+    wall: Option<store::Wall>,
     pub(super) capabilities: Arc<[&'static str]>,
     /// How many requests without effects the host has got.
     numbers: Arc<AtomicU64>,
@@ -914,6 +918,7 @@ impl Desk {
         let (send, commands) = sync_channel(COMMANDS);
         let desk = Arc::new(Self {
             recovers: store.recovers(),
+            wall: store.tells_times().then(|| store.wall().clone()),
             provider: host.vendor.map_or("demo", |vendor| vendor.facts().word),
             bench: Bench::new(|| (host.place)(), capabilities.clone()),
             #[cfg(windows)]
@@ -2456,7 +2461,8 @@ impl Desk {
 
     fn activate(&self, job: &Job) -> Active {
         let recorder =
-            Recorder::new(self.store.clone(), job.owned, &job.held, self.host.clock.clone(), self.bell.clone());
+            Recorder::new(self.store.clone(), job.owned, &job.held, self.host.clock.clone(), self.bell.clone())
+                .telling(self.wall.clone());
         let control = recorder.control(job.run.persist, &job.run.limits, job.amendments.clone());
         control.consent(job.consent.and_then(|until| recorder.moment(until)));
         control.set_web(job.web);

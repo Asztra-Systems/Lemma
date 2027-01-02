@@ -74,6 +74,8 @@ pub struct Store {
     directory: Option<PathBuf>,
     wall: Wall,
     recovers: bool,
+    /// Whether a run says when things have happened and how long it has taken.
+    times: bool,
 }
 
 /// Who and what a conversation stays with. Only the user of a host can say that somebody else pays from now on.
@@ -562,14 +564,14 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut db = Connection::open_with_flags(directory.join(FILE), flags).map_err(refusal)?;
         let kept = prepare(&mut db, scope, Some(&directory))?;
-        Ok(Self { kept, db, directory: Some(directory), wall, recovers: false })
+        Ok(Self { kept, db, directory: Some(directory), wall, recovers: false, times: false })
     }
 
     /// The same for a question that nobody wants to have saved. Nothing of it gets to a disk, and it is gone with this.
     pub fn in_memory(scope: &str, wall: Wall) -> Result<Self, Refusal> {
         let mut db = Connection::open_in_memory().map_err(refusal)?;
         let kept = prepare(&mut db, scope, None)?;
-        Ok(Self { kept, db, directory: None, wall, recovers: false })
+        Ok(Self { kept, db, directory: None, wall, recovers: false, times: false })
     }
 
     /// Where the file is as it was, if this has just brought it up to date. An earlier version of Lemma can only read
@@ -600,6 +602,15 @@ impl Store {
 
     pub fn recovers(&self) -> bool {
         self.recovers
+    }
+
+    /// From here on a run says when it was asked and when its answer began, and at its end how long it was worked on.
+    pub fn telling_times(self) -> Self {
+        Self { times: true, ..self }
+    }
+
+    pub fn tells_times(&self) -> bool {
+        self.times
     }
 
     /// Whether there is anything to open. Looking for it leaves nothing behind.
@@ -1220,13 +1231,19 @@ impl Store {
         self.db.query_row(&sql, [owned.run], read).ok()
     }
 
+    /// When a question was asked, for whoever wants to know.
+    fn when_asked(&self, run: i64) -> Result<Option<i64>, Refusal> {
+        let sql = "SELECT created FROM run WHERE key = ?1";
+        self.times.then(|| self.db.query_row(sql, [run], |row| row.get(0))).transpose().map_err(refusal)
+    }
+
     /// The events of a run after this one, up to about this many bytes. The first event says what was asked.
     pub fn events(&self, run: &Run, after: i64, bytes: usize) -> Result<Vec<Shown>, Refusal> {
         let sql = "SELECT seq, body FROM event WHERE run = ?1 AND seq > ?2 ORDER BY seq";
         let mut list = self.db.prepare(sql).map_err(refusal)?;
         let mut events = take(list.query([run.key, after]).map_err(refusal)?, &run.id, u32::MAX, bytes)?;
         if let Some(first) = events.first_mut().filter(|first| first.seq == 1) {
-            first.body = accepted(&run.prompt);
+            first.body = accepted(&run.prompt, self.when_asked(run.key)?);
         }
         Ok(events)
     }
@@ -1259,7 +1276,7 @@ impl Store {
             let mut found = take(rows, &id, limit - page.len() as u32, bytes.saturating_sub(used))?;
             let is_whole = found.last().is_none_or(|first| first.seq == 1);
             if let Some(first) = found.last_mut().filter(|first| first.seq == 1) {
-                first.body = accepted(&prompt);
+                first.body = accepted(&prompt, self.when_asked(key)?);
             }
             page.append(&mut found);
             let used: usize = page.iter().map(|shown| shown.body.len()).sum();
@@ -2022,8 +2039,12 @@ fn offered(body: &str, tools: &[Tool]) -> Result<Tool, Refusal> {
 }
 
 /// The first event of a run. The question itself is kept with the run.
-fn accepted(prompt: &str) -> String {
-    json!({"event": "accepted", "prompt": prompt}).to_string()
+fn accepted(prompt: &str, asked: Option<i64>) -> String {
+    let mut event = json!({"event": "accepted", "prompt": prompt});
+    if let Some(asked) = asked {
+        event["asked"] = asked.into();
+    }
+    event.to_string()
 }
 
 /// Reads events until there are enough, but always one if there is one.

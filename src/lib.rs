@@ -23,6 +23,7 @@ pub mod once;
 pub mod openai;
 pub mod os;
 pub mod picture;
+pub mod plot;
 pub mod price;
 pub mod provider;
 pub mod purse;

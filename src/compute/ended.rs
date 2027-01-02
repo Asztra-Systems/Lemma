@@ -39,6 +39,8 @@ pub struct Printed {
     pub packages: Option<(String, (usize, u64))>,
     /// What was kept of it, and what was not, each with the reason.
     pub kept: Vec<Kept>,
+    /// Which of that a host can draw.
+    pub plots: Vec<Value>,
     pub missing: Vec<(String, &'static str)>,
     /// The program is this file of somebody's folder.
     pub file: Option<String>,
@@ -304,6 +306,9 @@ impl Compute {
                 |one| json!({"name": one.name, "id": one.id, "bytes": one.bytes, "sha256_begins": one.hash.get(..12)}),
             );
             told.insert("kept".into(), kept.collect());
+        }
+        if !printed.plots.is_empty() {
+            told.insert("figures".into(), printed.plots.into());
         }
         if !printed.missing.is_empty() {
             event["missing"] = printed.missing.iter().map(|(name, _)| name.clone()).collect();

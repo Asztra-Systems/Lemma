@@ -31,6 +31,7 @@ pub const TESTS: &[(&str, fn())] = tests![
     a_host_deletes_a_conversation_with_everybody_in_it,
     a_host_keeps_its_key_and_never_hears_it,
     the_protocol_page_shows_how_helpers_and_settings_work,
+    a_host_hears_when_something_was_said_if_it_wants_to,
     #[cfg(windows)]
     the_example_of_a_host_corrects_its_document,
 ];
@@ -52,6 +53,7 @@ pub const REAL: &[(&str, fn())] = tests![
     a_helper_loses_what_the_question_loses,
     a_permission_for_programs_that_is_taken_back_ends_them,
     a_desktop_from_the_question_to_the_figure,
+    a_host_that_draws_gets_data_that_was_looked_at,
     files_of_a_host_come_and_go_in_pieces,
     nobody_reads_the_files_of_others,
     whoever_leaves_or_stops_leaves_no_program_behind,
@@ -768,6 +770,92 @@ pub fn result(seen: &Seen, at: usize) -> Value {
 
 fn programs(permission: &str) -> Value {
     json!({"permission": permission, "keep": true})
+}
+
+fn a_host_hears_when_something_was_said_if_it_wants_to() {
+    let world = workspace::world(&[|_| says("Yes."), |_| says("Still yes.")]);
+    let mut desk = desk(&world, nothing(), &[&PLAIN[..], &["timing"]].concat());
+    let started = desk.call(json!({"op": "start", "prompt": "Is it?"}));
+    let (run, conversation) = (started["run"].as_str().unwrap(), started["conversation"].clone());
+    let end = ends(&mut desk, run);
+    assert!(end["worked_ms"].as_i64().is_some_and(|worked| (0..600_000).contains(&worked)), "{end}");
+    let text = desk.log.iter().find(|event| event["event"] == "text").unwrap().clone();
+    let at = text["at"].as_i64().unwrap();
+    // It is still there when somebody comes back, and the same.
+    let history = json!({"op": "history", "conversation": conversation});
+    let all = desk.call(history.clone());
+    let events = all["events"].as_array().unwrap();
+    let one = |kind: &str| events.iter().find(|event| event["event"] == kind).unwrap();
+    let asked = one("accepted")["asked"].as_i64().unwrap();
+    assert!(asked > 1_700_000_000_000 && asked <= at, "{asked} {at}");
+    assert_eq!((&one("text")["at"], &one("finished")["worked_ms"]), (&json!(at), &end["worked_ms"]));
+    desk.close();
+    // Nobody else hears of it in what comes from here on.
+    let mut desk = again(&world, nothing(), &PLAIN, &[]);
+    let run = desk.start(json!({"prompt": "And now?"}));
+    assert_eq!(ends(&mut desk, &run)["worked_ms"], json!(null));
+    assert!(desk.log.iter().all(|event| event["event"] != "text" || event["at"].is_null()));
+    let all = desk.call(history);
+    assert!(all["events"].as_array().unwrap().iter().all(|event| event["asked"].is_null()), "{all}");
+    desk.close();
+}
+
+const DRAWS: &str = r#"
+import json, sys
+picture, first, second = sys.argv[1:]
+open(picture, "w").write('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>')
+def figure(y):
+    return {"figure": 1, "static": "a.svg", "source": "observed", "plot": {"x": {"label": "step"}, "y": {"scale": "log"},
+        "series": [{"name": "residual", "draw": "both", "x": [0, 1, 2], "y": y}]}}
+json.dump(figure([1, None, 0.01]), open(first, "w"))
+json.dump(figure([1, None, float("nan")]), open(second, "w"))
+"#;
+
+fn a_host_that_draws_gets_data_that_was_looked_at() {
+    const SCRIPT: &[Step] = &[
+        |seen| {
+            assert!(!seen.hears("This application shows figures itself"));
+            says("Programs are off.")
+        },
+        |seen| {
+            assert!(seen.hears("This application shows figures itself"));
+            python(DRAWS, &[], &["a.svg", "a.figure.json", "b.figure.json"])
+        },
+        |seen| {
+            let made = result(seen, 0);
+            let figures = made["figures"].as_array().unwrap_or_else(|| panic!("{made}"));
+            let [good, bad] = &figures[..] else { panic!("{made}") };
+            assert_eq!((&good["name"], &good["can_be_shown"]), (&json!("a.figure.json"), &json!(true)), "{made}");
+            assert_eq!(good["id"], *artifacts::kept(&made, "a.figure.json"));
+            assert_eq!(bad["can_be_shown"], false);
+            assert!(bad["why"].as_str().unwrap().contains("null for a missing value"), "{made}");
+            // It is said once.
+            assert_eq!(seen.body_text().matches("This application shows figures itself").count(), 1);
+            says("Here it is.")
+        },
+        |seen| {
+            assert!(!seen.hears("This application shows figures itself"));
+            python(DRAWS, &[], &["a.svg", "a.figure.json", "b.figure.json"])
+        },
+        |seen| {
+            let made = result(seen, 0);
+            assert!(made["figures"].is_null() && made["kept"].as_array().unwrap().len() == 3, "{made}");
+            says("Three files.")
+        },
+    ];
+    let world = able(SCRIPT);
+    let mut first = desk(&world, nothing(), &[&MORE[..], &["plots"]].concat());
+    let started = first.call(json!({"op": "start", "prompt": "Anything?"}));
+    ends(&mut first, started["run"].as_str().unwrap());
+    let next = first.call(json!({"op": "start", "prompt": "Show it.", "conversation": started["conversation"],
+        "computation": programs("auto")}));
+    assert_eq!(ends(&mut first, next["run"].as_str().unwrap())["event"], "finished");
+    first.close();
+    // Whoever does not draw gets what everybody got before.
+    let mut second = again(&world, nothing(), &MORE, &[]);
+    let run = second.start(json!({"prompt": "Show it.", "computation": programs("auto")}));
+    assert_eq!(ends(&mut second, &run)["event"], "finished");
+    second.close();
 }
 
 fn nothing_runs_for_a_host_before_somebody_has_said_so() {

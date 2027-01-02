@@ -875,6 +875,8 @@ of them notices nothing of this.
 | `accounts` | `accounts`, `set_key`, `remove_key`, `sign_in`, `sign_out`, `disable_chatgpt`. See [below](#who-pays-and-signing-in) |
 | `unlimited_requests` | A question whose requests nobody counts. See [above](#going-on-after-a-failure) |
 | `acquisition` | A question before something is downloaded for a program, or what everybody uses without one. This takes `computation`. See [below](#what-a-program-needs) |
+| `plots` | Checked data for figures that the host draws itself. This takes `computation`. See [below](#figures-that-a-host-draws) |
+| `timing` | When something was asked and answered, and how long it was worked on. See [below](#times) |
 
 `computation`, `evidence` and `tools` are there only if all parts that they take are. They take Windows and a Lemma that
 came with its helper program and its Python. `ready` says what there is. **That something is there allows nothing.** What
@@ -1095,6 +1097,62 @@ command line, no other profile, and no model that was not given them.
 - There are five things that are not the same: what a model says, what its program has printed, what a check has
   `accepted`, a proof that a checker has gone through (`refutation`), and one that Lean and a second checker have
   (`independently_rechecked`). Nobody turns one into another: no word of a model, a helper or a host makes a check.
+
+### Figures that a host draws
+
+This is for a host with a window. Without `plots` nothing here happens, and no model hears of it. The command line never
+asks for it.
+
+With `plots`, and if programs may run and keep files, the model is told once that most answers need no figure, how to
+name a kept file where it belongs, `![what it shows](artifact:art-…)`, and that a program can keep `NAME.figure.json`
+next to its picture, made from the same numbers. Both are kept files like any other: `inspect` lists them, `read_kept`
+reads them, and nothing else is sent. Lemma looks at the data once, when the program has ended, and tells the model in
+`figures` whether it can be shown or what is wrong with it. The picture is kept either way.
+
+```json
+{"figure": 1, "static": "sine.png", "title": "Taylor polynomials of sine", "source": "computed",
+ "about": "In double precision, degrees 1 and 3.",
+ "parameters": [{"name": "n", "label": "degree $n$", "unit": "", "values": [1, 3], "start": 3}],
+ "plot": {"x": {"label": "$x$", "unit": "", "scale": "linear"}, "y": {"label": "$y$"},
+  "series": [
+   {"name": "$\\sin x$", "draw": "line", "x": [0, 1, 2], "y": [0, 0.8415, 0.9093]},
+   {"name": "$P_n(x)$", "draw": "line", "when": {"n": 1}, "x": [0, 1, 2], "y": [0, 1, 2],
+    "columns": [{"label": "absolute error", "values": [0, 0.1585, 1.0907]}]},
+   {"name": "$P_n(x)$", "draw": "line", "when": {"n": 3}, "x": [0, 1, 2], "y": [0, 0.8333, 0.6667],
+    "columns": [{"label": "absolute error", "values": [0, 0.0081, 0.2426]}]}]},
+ "shown": [{"label": "$P_n(x)$", "tex": "x", "when": {"n": 1}},
+           {"label": "$P_n(x)$", "tex": "x - \\frac{x^3}{6}", "when": {"n": 3}}]}
+```
+
+| Field | What it holds |
+| --- | --- |
+| `figure` | The version, 1 |
+| `static` | The name of the picture that the same program has kept. A host never looks for it anywhere else |
+| `source` | `observed`, `estimated`, `computed` or `synthetic`. A host says so next to the figure |
+| `title`, `about` | Plain words on one line each, with mathematics between `$` |
+| `parameters` | Up to 3, each with a `name` and the `values` that are there, which grow. There is nothing between two of them. `start` is the one to begin with, and the first one counts if there is none |
+| `plot` | Axes `x` and `y` with `label`, `unit` and `scale` (`linear` or `log`), and up to 64 `series` |
+| `series` | `x` and `y` of the same length. `null` in `y` is missing. `draw` is `line`, `points` or `both`. Only a line may be read between two points, and then straight. `columns` say more about each point |
+| `surface` | Instead of `plot`: `x` and `y` with `values`, `z`, and `grids` with one row for each `y` |
+| `shown` | Expressions (`tex`) and results (`value` with `unit`, as text so that no digit changes) |
+| `when` | The values of the parameters that something belongs to. Without it, it is always there |
+
+A file has at most 4 MB and 200,000 numbers, a series 20,000 points, a grid 200 by 200. An unknown field makes it
+invalid. **The data come from a program that a model has written.** A host checks all of this again, draws only numbers,
+carries out nothing in it, and shows the picture if something is wrong.
+
+### Times
+
+With `timing`, the first event of a run has `asked`, when the question came, the first `text` of each attempt has `at`,
+when it began, both in milliseconds since 1970, and `finished` has `worked_ms`. That is how long the question was worked
+on by a steady clock, with its programs and across every pause. What it has waited in the queue or for somebody is not in
+there. It is saved with the run and does not change later. What was asked before a host wanted this has `asked` only.
+
+```text
+{"v":1,"event":"accepted","prompt":"…","asked":1798848000000,"run":"r…","seq":1}
+{"v":1,"event":"text","delta":"…","at":1798848004200,"run":"r…","seq":4}
+{"v":1,"event":"finished","reason":"answered","requests":1,"checks":0,"attempts":1,"worked_ms":8140,"run":"r…","seq":9}
+```
 
 ### Packages, compilers and Lean
 

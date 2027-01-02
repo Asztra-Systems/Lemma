@@ -227,6 +227,7 @@ impl Compute {
         let code = end.exception.clone().or_else(|| end.code.as_ref().map(ToString::to_string));
         let said = json!({"stdout": clip(&ran.stdout).0, "stderr": clip(&ran.stderr).0});
         (printed.kept, printed.missing) = self.lab.end(bench, &ran, end.outcome, code, said);
+        printed.plots = self.plots(&printed.kept);
         self.count(work, &printed.kept);
         self.bring_home(work, wanted.project.as_ref(), &mut printed, &ran);
         served(end, Printed { is_short: ran.is_short(), stdout: ran.stdout, stderr: ran.stderr, ..printed })

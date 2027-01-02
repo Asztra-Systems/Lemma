@@ -666,6 +666,7 @@ impl Session {
     fn save(&self, capabilities: &[&'static str]) -> Result<Arc<durable::Desk>, Refusal> {
         let store = (self.host.store)()?;
         let store = if capabilities.contains(&"recovery") { store.recovering() } else { store };
+        let store = if capabilities.contains(&"timing") { store.telling_times() } else { store };
         durable::Desk::open(self.host.clone(), self.outbox.clone(), store, capabilities.into()).map_err(|_| "internal")
     }
 
