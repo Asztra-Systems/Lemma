@@ -440,6 +440,8 @@ impl Transcript {
             return step.words().iter().for_each(|words| self.paper.note(words));
         };
         live.set_phase(match step {
+            // Nobody on the command line waits for a host.
+            Step::Waiting => return,
             Step::Choosing(_) => Phase::Choosing,
             Step::Getting { name, done, all, .. } => {
                 Phase::Getting(name.clone(), done / 1_000_000, all.map(|all| all.div_ceil(1_000_000)))

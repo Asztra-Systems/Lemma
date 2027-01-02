@@ -163,6 +163,21 @@ impl Client {
     }
 
     pub fn send(&self, request: Request<'_>, deadline: Option<Instant>, cancel: &Cancel) -> Result<Response, Trouble> {
+        self.ask(request, false, deadline, cancel)
+    }
+
+    /// The same without the content, for somebody who wants to know how large that is.
+    pub fn head(&self, url: &str, deadline: Option<Instant>, cancel: &Cancel) -> Result<Response, Trouble> {
+        self.ask(Request { url, bearer: None, headers: &[], body: None }, true, deadline, cancel)
+    }
+
+    fn ask(
+        &self,
+        request: Request<'_>,
+        is_head: bool,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Response, Trouble> {
         let begun = Instant::now();
         let left = deadline.map(|deadline| deadline.saturating_duration_since(begun));
         if cancel.tripped() {
@@ -172,6 +187,9 @@ impl Client {
             return Err(Trouble::TooLate);
         }
         let mut head = ureq::http::Request::builder().uri(request.url);
+        if is_head {
+            head = head.method("HEAD");
+        }
         if let Some(bearer) = request.bearer {
             let mut value = HeaderValue::try_from(format!("Bearer {bearer}")).map_err(|_| Trouble::Unreachable)?;
             value.set_sensitive(true);

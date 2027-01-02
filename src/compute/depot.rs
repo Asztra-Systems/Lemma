@@ -128,8 +128,12 @@ impl Held {
 pub struct Kept {
     pub name: String,
     pub title: String,
+    /// Empty for what nobody has finished.
+    pub version: String,
     pub bytes: u64,
     pub state: State,
+    /// Somebody has it right now, so nobody can remove it.
+    pub is_used: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -577,16 +581,20 @@ impl Depot {
             () if self.is_shelf || current.contains(path) || library::is_layer(about) => State::Current,
             () => State::Old,
         };
+        let locks = self.at("locks");
         let kept = |(path, about): (PathBuf, About)| Kept {
             state: state(&path, &about),
+            is_used: Lock::new(&locks, &self.user(&about.name, &path)).is_err(),
             name: about.name,
             title: about.title,
+            version: about.version,
             bytes: about.unpacked,
         };
         let mut all: Vec<_> = self.all().into_iter().map(kept).collect();
         all.extend(self.left().into_iter().map(|name| {
             let bytes = self.remains(&name).iter().map(|folder| weight(folder)).sum();
-            Kept { title: "What was left of getting it".into(), name, bytes, state: State::Unfinished }
+            let (title, version) = ("What was left of getting it".into(), String::new());
+            Kept { title, version, name, bytes, state: State::Unfinished, is_used: false }
         }));
         all
     }

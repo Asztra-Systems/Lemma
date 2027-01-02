@@ -44,6 +44,9 @@ mod local;
 #[cfg(windows)]
 #[path = "compute/packages.rs"]
 mod packages;
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "compute/plan.rs"]
+mod plan;
 #[cfg(windows)]
 #[path = "compute/project.rs"]
 mod project;
@@ -84,6 +87,9 @@ pub use libraries::{Libraries, day};
 pub use local::{Compute, Install};
 #[cfg(windows)]
 pub use packages::{Index, Shelf};
+pub use plan::{Acquire, Plan};
+#[cfg(windows)]
+pub use plan::{Leave, WANTED, usually};
 #[cfg(windows)]
 pub use sandbox::hex;
 #[cfg(windows)]
@@ -93,7 +99,7 @@ pub use sat::programs::Programs;
 #[cfg(windows)]
 pub use solver::KIND as SOLVER;
 #[cfg(windows)]
-pub use sources::{Origin, Sources};
+pub use sources::{DOWNLOAD as LARGEST_SOURCE, Origin, Sources};
 pub(crate) use wanted::is_id;
 #[cfg(windows)]
 pub(crate) use wanted::is_name;
@@ -311,8 +317,8 @@ pub fn evidence_format() -> usize {
 /// What the user allows besides that programs run. On the command line that is all of it, and a host says each of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allowed {
-    /// Programs may get packages, tools and libraries that are not here.
-    pub acquire: bool,
+    /// Whether programs may get packages, tools and libraries that are not here.
+    pub acquire: Acquire,
     /// Programs and the solver may leave files for good.
     pub keep: bool,
     /// Also more than Lemma keeps without a question, if somebody agrees.
@@ -323,7 +329,7 @@ pub struct Allowed {
 
 impl Default for Allowed {
     fn default() -> Self {
-        Self { acquire: true, keep: true, keep_large: true, inputs: None }
+        Self { acquire: Acquire::Yes, keep: true, keep_large: true, inputs: None }
     }
 }
 
@@ -335,11 +341,23 @@ impl Allowed {
             (None, Some(_)) => true,
             (Some((one, own)), Some((another, others))) => one != another || own.iter().any(|id| !others.contains(id)),
         };
-        self.acquire && !other.acquire
+        self.acquire > other.acquire
             || self.keep && !other.keep
             || self.keep_large && !other.keep_large
             || has_more_files
     }
+}
+
+/// What a program that waits for a decision has to do with a [`Plan`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Getting {
+    /// Nothing. Whatever is missing is in the notes.
+    #[default]
+    Nothing,
+    /// Somebody has to decide about this, and not about the program.
+    Asks(Plan),
+    /// Somebody has agreed to this before, and now it is about the program.
+    Agreed(Plan),
 }
 
 /// A program that waits for a decision.
@@ -358,6 +376,7 @@ pub struct Waiting {
     pub is_own: bool,
     /// What else somebody has to know who decides.
     pub notes: Vec<String>,
+    pub getting: Getting,
 }
 
 impl Waiting {
@@ -450,6 +469,8 @@ pub fn unavailable(code: &str) -> &'static str {
             "Not run. It needs something that is not on this computer, and the user does not allow downloads here. Use what is here, or \
                 say in your answer what is missing."
         }
+        // Somebody is asked before the model hears this, see `Trouble::beyond`.
+        "acquire_more" => "Not run. It needs more than what the user has agreed to, and nothing of it was downloaded.",
         "disk_low" => "Not run. There is too little free space on this disk.",
         "packages_offline" => {
             "Not run. It wants packages that are not on this computer, and pypi.org cannot be reached now."

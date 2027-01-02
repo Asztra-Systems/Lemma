@@ -80,11 +80,10 @@ impl Seat {
         lock(&self.purse.0).len() > 1
     }
 
-    /// How many requests are left for somebody who gets a place now.
-    pub fn spare(&self, limit: u32) -> u32 {
-        let shares = lock(&self.purse.0);
-        let used = shares.iter().fold(Share::default(), |sum, share| sum.add(share)).requests;
-        limit.saturating_sub(kept(limit)).saturating_sub(used)
+    /// Whether nothing is left for somebody who gets a place now. Without a limit there always is.
+    pub fn is_empty(&self, limit: Option<u32>) -> bool {
+        let used = self.total().requests;
+        limit.is_some_and(|limit| used >= limit.saturating_sub(kept(limit)))
     }
 
     /// What everybody else has used.
@@ -98,14 +97,15 @@ impl Seat {
     }
 
     /// With how many requests this run alone would be at its end, if all of them together may have so many.
-    fn most(&self, shares: &[Share], limit: u32) -> u32 {
+    fn most(&self, shares: &[Share], limit: Option<u32>) -> Option<u32> {
+        let limit = limit?;
         let kept = if self.at == 0 { 0 } else { kept(limit) };
-        limit.saturating_sub(kept).saturating_sub(self.others(shares).requests)
+        Some(limit.saturating_sub(kept).saturating_sub(self.others(shares).requests))
     }
 
-    /// Has somebody decide about one more request while nobody else can. They are told how many this run may have in all, and
-    /// say how many it has then.
-    pub fn admit<T>(&self, limit: u32, decide: impl FnOnce(u32) -> (T, u32)) -> T {
+    /// Has somebody decide about one more request while nobody else can. They are told how many this run may have in all, if
+    /// there is a limit to that, and say how many it has then.
+    pub fn admit<T>(&self, limit: Option<u32>, decide: impl FnOnce(Option<u32>) -> (T, u32)) -> T {
         let mut shares = lock(&self.purse.0);
         let (decision, requests) = decide(self.most(&shares, limit));
         shares[self.at].requests = requests;
@@ -113,7 +113,7 @@ impl Seat {
     }
 
     /// How many requests this run may have in all as things are now.
-    pub fn limit(&self, limit: u32) -> u32 {
+    pub fn limit(&self, limit: Option<u32>) -> Option<u32> {
         self.most(&lock(&self.purse.0), limit)
     }
 
@@ -165,16 +165,29 @@ mod tests {
 
     use super::*;
 
-    fn take(seat: &Seat, limit: u32) -> bool {
+    fn take(seat: &Seat, limit: impl Into<Option<u32>>) -> bool {
         let own = lock(&seat.purse.0)[seat.at].requests;
-        seat.admit(limit, |most| if own < most { (true, own + 1) } else { (false, own) })
+        let has_more = |most: Option<u32>| most.is_none_or(|most| own < most);
+        seat.admit(limit.into(), |most| if has_more(most) { (true, own + 1) } else { (false, own) })
+    }
+
+    /// Nothing has to stay for the answer, because there is always more.
+    #[test]
+    fn without_a_limit_nobody_goes_without() {
+        let lead = Seat::new();
+        let helper = lead.beside(Share::default());
+        assert!((0..100).all(|_| take(&helper, None) && take(&lead, None)));
+        assert_eq!((lead.limit(None), helper.limit(None), lead.is_empty(None)), (None, None, false));
+        assert_eq!((lead.total().requests, lead.is_empty(Some(203)), lead.is_empty(Some(202))), (200, false, true));
+        // Once there is a limit, what was used before counts.
+        assert!(!take(&helper, 202) && take(&lead, 202) && take(&lead, 202) && !take(&lead, 202));
     }
 
     #[test]
     fn whoever_is_alone_has_everything() {
         let seat = Seat::new();
         assert_eq!((0..5).map(|_| take(&seat, 3)).collect::<Vec<_>>(), [true, true, true, false, false]);
-        assert_eq!((seat.limit(3), seat.total().requests), (3, 3));
+        assert_eq!((seat.limit(Some(3)), seat.total().requests), (Some(3), 3));
         assert_eq!(seat.reserve(10, 0, |left| (left >= 7).then_some((left, 7))), Some((10, 7)));
         assert_eq!(seat.reserve(10, 0, |left| (left >= 7).then_some((left, 7))), None);
         seat.book(Share { requests: 3, spent: 2, ..Share::default() });
@@ -287,7 +300,7 @@ mod tests {
         let lead = Seat::new();
         let helper = lead.beside(Share::default());
         let is_alone = || lead.purse.0.try_lock().is_err();
-        assert!(helper.admit(3, |most| (is_alone(), most)));
+        assert!(helper.admit(Some(3), |most| (is_alone(), most.unwrap())));
         assert_eq!(helper.reserve(10, 0, |left| Some((is_alone(), left))), Some((true, 10)));
         assert_eq!((lead.total().requests, lead.total().spent), (2, 10));
     }

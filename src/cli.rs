@@ -200,6 +200,7 @@ fn with(services: fn() -> io::Result<Services>, run: impl FnOnce(Services) -> i3
 fn help() -> String {
     let Limits { requests, time, cost } = Preset::default().limits();
     let (minutes, dollars) = (time.unwrap_or_default().as_secs() / 60, price::dollars(cost.unwrap_or_default(), false));
+    let requests = requests.unwrap_or_default();
     format!(
         "\
 Lemma, a command-line agent for research conversations.
@@ -493,7 +494,7 @@ fn connect(options: &Options, services: fn() -> io::Result<Services>) -> Result<
         let is_plain = options.mode == Mode::Usual && !options.delegation;
         let usual = if is_plain { Limits::standard(false) } else { preset.limits() };
         Limits {
-            requests: options.requests.unwrap_or(usual.requests),
+            requests: options.requests.or(usual.requests),
             time: options.time.or(usual.time),
             cost: options.cost.or(usual.cost).filter(|_| !options.is_uncapped),
         }

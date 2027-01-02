@@ -20,6 +20,7 @@ use crate::engine::{
     Call, Failure, Fate, Item, Naming, Provider, REMARK, REPORT, Request, Sample, Served, Show, Told, Usage,
 };
 use crate::http::{self, Client, Trouble, is_harmless};
+use crate::picture::{self, LEFT_OUT};
 use crate::price::{self, Rates, Tariff};
 use crate::provider::{
     Credential, EFFORTS, Facts, LIST_BYTES, LIST_TIME, Listed, Meaning, Traits, ask, naming, receive, rejection,
@@ -41,7 +42,8 @@ pub const FACTS: Facts = Facts {
             return Traits::default();
         }
         let efforts = EFFORTS.map(|(effort, _)| effort.to_owned()).into();
-        Traits { efforts, adaptive: true, context: Some(1_000_000), output: Some(128_000), tools: true, web: None }
+        let (context, output) = (Some(1_000_000), Some(128_000));
+        Traits { efforts, adaptive: true, context, output, tools: true, web: None, images: Some(true) }
     },
     tariff,
     effort: None,
@@ -254,6 +256,7 @@ fn traits(id: &str, capabilities: Option<&Value>, (context, output): (Option<u64
         // Every model that the list describes takes tools, so there is nothing about them.
         tools: true,
         web: capabilities.pointer("/server_tools/web_search/supported").and_then(Value::as_bool),
+        images: capabilities.pointer("/image_input/supported").and_then(Value::as_bool).or(known.images),
     }
 }
 
@@ -306,10 +309,30 @@ enum Own<'a> {
     },
     ToolResult {
         tool_use_id: Cow<'a, str>,
-        content: &'a str,
+        content: Words<'a>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Words<'a> {
+    All(&'a str),
+    Parts([Part<'a>; 2]),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Part<'a> {
+    Text { text: &'a str },
+    Image { source: Source<'a> },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Source<'a> {
+    Base64 { media_type: &'static str, data: &'a str },
 }
 
 /// The messages of a conversation while they are put together.
@@ -388,7 +411,7 @@ impl<'a> Messages<'a> {
         Ok(())
     }
 
-    fn result(&mut self, call: &'a str, content: &'a str, is_error: bool) -> Result<(), Failure> {
+    fn result(&mut self, call: &'a str, content: Words<'a>, is_error: bool) -> Result<(), Failure> {
         let place = self.calls.iter_mut().find(|(id, result)| id == call && result.is_none());
         let (id, result) = place.ok_or_else(unmatched)?;
         *result = Some(Own::ToolResult { tool_use_id: id.clone(), content, is_error });
@@ -457,6 +480,7 @@ impl Anthropic {
         // The oldest thoughts may stay away, but none between others.
         let foreign = items.iter().rposition(is_foreign);
         let (mut messages, mut tools) = (Messages::default(), Vec::new());
+        let first_shown = if self.traits.images == Some(true) { picture::first_shown(items) } else { items.len() };
         for (index, item) in items.iter().enumerate() {
             match item {
                 Item::User(text) | Item::Guidance(text) => messages.texts.push(Content::Own(Own::Text { text })),
@@ -469,7 +493,17 @@ impl Anthropic {
                     let keeps_thoughts = foreign.is_none_or(|foreign| index > foreign);
                     messages.said(blocks.iter().map(|block| &**block), keeps_thoughts)?;
                 }
-                Item::Result { call, output, failed } => messages.result(call, output, *failed)?,
+                Item::Result { call, output, failed, picture } => {
+                    let more = picture.as_ref().map(|picture| match &*picture.data {
+                        data if index >= first_shown && !data.is_empty() => {
+                            Part::Image { source: Source::Base64 { media_type: picture.media.word(), data } }
+                        }
+                        _ => Part::Text { text: LEFT_OUT },
+                    });
+                    let words =
+                        more.map_or(Words::All(output), |more| Words::Parts([Part::Text { text: output }, more]));
+                    messages.result(call, words, *failed)?;
+                }
             }
         }
         messages.end_turn()?;

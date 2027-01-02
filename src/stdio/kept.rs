@@ -17,7 +17,7 @@ use super::durable::{Desk, clipped};
 use super::errands::{Failed, Given, failed, troubled};
 use crate::cancel::lock;
 use crate::compute::evidence::{Artifact, FLOOR, Job, LARGEST, Verdict, Which};
-use crate::compute::{Halt, Install, Requirement, Shelf, Step, Trouble};
+use crate::compute::{Halt, Install, Leave, Requirement, Shelf, Step, Trouble, WANTED, usually};
 use crate::connect::is_profile;
 use crate::records::{self, Found};
 use crate::store::Refusal;
@@ -185,11 +185,24 @@ impl Desk {
             }
             "tools" => {
                 given.end()?;
+                let is_plain = self.can("acquisition");
                 let shelf = Shelf::new(install.clone(), &place.home);
-                let packages = shelf.kept().into_iter();
-                let packages: Vec<_> =
-                    packages.map(|one| json!({"name": one.name, "version": one.version, "bytes": one.bytes})).collect();
-                self.tell(id, op, json!({"tools": tools::list(&install, &place.home), "packages": packages}))
+                let (kept, is_used) = (shelf.kept(), is_plain && shelf.is_used());
+                let absent = WANTED.iter().filter(|name| is_plain && kept.iter().all(|one| one.name != **name));
+                let absent = absent.filter_map(|name| usually(name)).map(|one| {
+                    json!({"name": one.name, "title": one.title, "installed": false, "in_use": false,
+                        "downloads": one.bytes(), "comes_when_needed": true})
+                });
+                let packages = kept.iter().map(|one| {
+                    let mut told = json!({"name": one.name, "version": one.version, "bytes": one.bytes});
+                    if is_plain {
+                        told["title"] = usually(&one.name).map_or(&*one.name, |one| one.title).into();
+                        (told["installed"], told["in_use"]) = (true.into(), is_used.into());
+                    }
+                    told
+                });
+                let packages: Vec<_> = packages.chain(absent).collect();
+                self.tell(id, op, json!({"tools": tools::list(&install, &place.home, is_plain), "packages": packages}))
             }
             "check_installation" => {
                 given.end()?;
@@ -201,12 +214,16 @@ impl Desk {
             }
             "add_tool" => {
                 let (names, packages) = (given.names("names")?, given.names("packages")?);
+                let care = match self.can("acquisition") {
+                    true => tools::Care { most: given.count("most_download")?, repair: given.flag("repair")? },
+                    false => tools::Care::default(),
+                };
                 given.end()?;
                 if names.is_empty() == packages.is_empty() {
                     return Err(WRONG);
                 }
                 let home = place.home.clone();
-                self.chore(id, op, move |halt, tell| add(&install, &home, &names, &packages, halt, tell))
+                self.chore(id, op, move |halt, tell| add(&install, &home, (&names, &packages), care, halt, tell))
             }
             "remove_tool" => {
                 let (name, package) = (given.maybe("name")?, given.maybe("package")?);
@@ -428,19 +445,21 @@ fn read(place: &Place, item: &str, offset: u64, most: u64) -> Result<Value, Refu
 fn add(
     install: &Arc<Install>,
     home: &Path,
-    names: &[String],
-    packages: &[String],
+    (names, packages): (&[String], &[String]),
+    care: tools::Care,
     halt: &Halt,
     tell: &dyn Fn(Step),
 ) -> Result<Value, Failed> {
     if packages.is_empty() {
-        return Ok(json!({"about": tools::add(install, home, names, halt, tell).map_err(troubled)?}));
+        return Ok(json!({"about": tools::add(install, home, names, care, halt, tell).map_err(troubled)?}));
     }
     let wanted = Requirement::read_all(packages).ok_or_else(|| failed("unknown_package"))?;
     let shelf = Shelf::new(install.clone(), home);
     install.missing().map_or(Ok(()), |why| Err(failed(why)))?;
     // Whoever has a list of names in front of them has to know which of them few people use.
     let unfamiliar = shelf.unfamiliar(&wanted);
-    let ready = shelf.prepare(&wanted, halt, &tell).map_err(troubled)?;
+    // It compares all files of these with their lists in any case, and what was changed comes again.
+    let leave = care.most.map_or(Leave::Any, Leave::Most);
+    let ready = shelf.prepare(&wanted, &leave, halt, &tell).map_err(troubled)?;
     Ok(json!({"packages": ready.list(), "downloaded": ready.got.1, "unfamiliar": unfamiliar}))
 }

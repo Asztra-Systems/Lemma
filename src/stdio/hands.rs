@@ -139,7 +139,7 @@ impl Hands {
                 Answer::Completed(request.spec.accept(&request.arguments, result).ok_or("invalid_result")?)
             }
             ("refused", Some(code), place) => {
-                let (code, text) = workspace::refusal(code).ok_or("invalid_request")?;
+                let (code, text) = request.spec.refusal(code).ok_or("invalid_request")?;
                 let place = place.as_ref().and_then(workspace::place).map(|place| format!(" It is here now: {place}"));
                 Answer::Refused(code, text.to_owned() + &place.unwrap_or_default())
             }
@@ -342,20 +342,19 @@ impl Hands {
     /// What the answer means for the model, and for whoever looks on.
     fn served(&self, spec: &Spec, (base, written): (&str, u64), operation: &str, answer: Answer) -> Done {
         let mut event = json!({"event": "tool", "tool": spec.tool.name, "operation": operation});
+        let mut picture = None;
         let (outcome, output, failed) = match answer {
             Answer::Unknown => return Done::Open,
             Answer::Refused(code, text) => (code, text, true),
-            Answer::Completed(result) => {
+            Answer::Completed(mut result) => {
+                picture = workspace::picture(&result).map(Arc::new);
+                result.remove("image");
                 self.workspace.get().learn(spec, base, &result);
                 if spec.tool.name == "create_document" {
                     let part = |name: &str| result.get(name).and_then(Value::as_str).unwrap_or_default();
                     self.workspace.get().wrote(part("document"), part("revision"), written);
                 }
-                let is_short = |(name, value): &(&String, &Value)| {
-                    !matches!(&***name, "text" | "type") && !matches!(value, Value::Array(_) | Value::Object(_))
-                };
-                event["about"] =
-                    result.iter().filter(is_short).map(|(name, value)| (name.clone(), value.clone())).collect();
+                event["about"] = spec.about(&result).into();
                 ("completed", spec.told(result), false)
             }
         };
@@ -366,6 +365,7 @@ impl Hands {
             failed,
             is_work: spec.kind != Kind::Look,
             is_known: false,
+            picture,
         })
     }
 

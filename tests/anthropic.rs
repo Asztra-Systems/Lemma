@@ -16,12 +16,14 @@ use lemma::engine::{
     run,
 };
 use lemma::http::Client;
+use lemma::picture::{LEFT_OUT, Picture};
 use lemma::provider::{Credential, EFFORTS, Listed, Traits, Vendor};
 use lemma::turn::{Bound, Reason};
 use lemma::web::Web;
 use serde_json::{Value, json};
 use support::PATIENCE;
 use support::dialect::{Dialect, RING, Ring, Turn};
+use support::project::picture;
 use support::server::{REQUEST_ID, Received, Reply, Server};
 use zeroize::Zeroizing;
 
@@ -50,6 +52,7 @@ fn provider(server: &Server) -> Anthropic {
             output: Some(128_000),
             tools: true,
             web: None,
+            images: Some(true),
         },
         effort: Some("low"),
         instructions: "Be brief.",
@@ -450,7 +453,12 @@ fn results_follow_their_calls_in_order_whenever_they_arrive() {
         _ => whole(said("Done."), "end_turn"),
     });
     let first = sample(&server).0.unwrap();
-    let result = |call: &str| Item::Result { call: call.into(), output: format!("of {call}"), failed: call == "b" };
+    let result = |call: &str| Item::Result {
+        call: call.into(),
+        output: format!("of {call}"),
+        failed: call == "b",
+        picture: None,
+    };
     let mut items = vec![Item::User("Hello".into()), Item::Model(first.replay), result("b"), result("a")];
     items.push(Item::Guidance("More.".into()));
     let mut provider = provider(&server);
@@ -473,6 +481,36 @@ fn results_follow_their_calls_in_order_whenever_they_arrive() {
         assert_eq!(again(&items).unwrap_err().code, "unmatched_result");
     }
     assert_eq!(server.received().len(), 2);
+}
+
+#[test]
+fn a_picture_stands_next_to_the_words_of_its_result() {
+    let server = answering(|number| match number {
+        1 => whole(call(0, "a", &["{}"]), "tool_use"),
+        _ => whole(said("Done."), "end_turn"),
+    });
+    let first = sample(&server).0.unwrap();
+    let image = picture(30, 20, "");
+    let picture = Some(Arc::new(Picture::read(&image, 30, 20).unwrap()));
+    let result = Item::Result { call: "a".into(), output: "page 1".into(), failed: false, picture };
+    let items = [Item::User("Hello".into()), Item::Model(first.replay), result];
+    for (images, second) in [
+        (
+            Some(true),
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image["data"]}}),
+        ),
+        (Some(false), json!({"type": "text", "text": LEFT_OUT})),
+        (None, json!({"type": "text", "text": LEFT_OUT})),
+    ] {
+        let mut provider = provider(&server);
+        provider.traits.images = images;
+        let request =
+            Request { items: &items, deadline: None, output: None, only_words: false, is_native: false, web: Web::Off };
+        provider.sample(&request, &Cancel::default(), &mut |_| {}).unwrap();
+        let expected = json!([{"type": "tool_result", "tool_use_id": "a", "content": [
+            {"type": "text", "text": "page 1"}, second]}]);
+        assert_eq!(server.requests("/v1/messages").last().unwrap().json()["messages"][2]["content"], expected);
+    }
 }
 
 #[test]
@@ -534,7 +572,7 @@ fn thoughts_stay_away_once_the_tools_change() {
     let (mut provider, mut conversation) = (provider(&server), Conversation::default());
     ask(&mut provider, &mut conversation, &plain());
     // Persist offers a report from here on, and its second attempt still does.
-    ask(&mut provider, &mut conversation, &Control::new(true, Limits { requests: 2, time: None, cost: None }));
+    ask(&mut provider, &mut conversation, &Control::new(true, Limits { requests: Some(2), time: None, cost: None }));
     // Another version of Lemma has something else to say.
     provider.instructions = "Be very brief.";
     ask(&mut provider, &mut conversation, &plain());
@@ -692,7 +730,15 @@ fn a_model_list_comes_in_pages() {
     let efforts = ["low", "medium", "high"].map(str::to_owned).to_vec();
     assert_eq!(
         traits[0],
-        Traits { efforts, adaptive: true, context: Some(1_000_000), output: Some(128_000), tools: true, web: None }
+        Traits {
+            efforts,
+            adaptive: true,
+            context: Some(1_000_000),
+            output: Some(128_000),
+            tools: true,
+            web: None,
+            images: None
+        }
     );
     assert_eq!(
         traits[1],
@@ -702,7 +748,8 @@ fn a_model_list_comes_in_pages() {
             context: Some(1_000_000),
             output: Some(128_000),
             tools: true,
-            web: None
+            web: None,
+            images: None
         }
     );
     // The list says nothing about these. One is in the documentation, and nobody guesses about the other.

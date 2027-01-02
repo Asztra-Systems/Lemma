@@ -478,7 +478,7 @@ pub const NOT_CONFIRMED: &str = "The connection is closed, but OpenAI does not c
 /// For example `15 minutes`, `24 requests` and `$2.00`.
 pub fn limits(limits: &Limits) -> Vec<String> {
     let mut parts: Vec<String> = limits.time.map(|time| time_of(time.as_secs())).into_iter().collect();
-    parts.push(count(limits.requests.into(), "request"));
+    parts.extend(limits.requests.map(|requests| count(requests.into(), "request")));
     parts.extend(limits.cost.map(|cost| dollars(cost, false)));
     parts
 }
@@ -493,7 +493,10 @@ pub fn either(parts: &[String]) -> String {
 
 /// What a run has used of what it may use, as far as there are limits.
 pub fn allowance(grant: &Grant, now: Instant, requests: u32, spent: i64) -> Vec<String> {
-    let mut parts = vec![format!("request {requests} of {}", grant.requests)];
+    let mut parts = match grant.requests {
+        Some(most) => vec![format!("request {requests} of {most}")],
+        None => vec![format!("request {requests}")],
+    };
     parts.extend(grant.deadline.map(|deadline| {
         let left = deadline.saturating_duration_since(now).as_secs();
         // Nobody needs the seconds before there are only few of them.

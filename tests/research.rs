@@ -17,13 +17,13 @@ use lemma::engine::{
 };
 use lemma::price::{Rates, SEARCH, Tariff};
 use lemma::record::Recorder;
-use lemma::store::{More, Party, Place, Question, Saved, Status, Store, wall};
+use lemma::store::{Count, More, Party, Place, Question, Saved, Status, Store, wall};
 use lemma::turn::{Bound, Reason};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json, value::RawValue};
 use support::Scratch;
 
-const LIMITS: Limits = Limits { requests: 24, time: Some(Duration::from_secs(900)), cost: None };
+const LIMITS: Limits = Limits { requests: Some(24), time: Some(Duration::from_secs(900)), cost: None };
 /// So little that a few pages fill it: 19,900 tokens for a conversation.
 const NARROW: Room = Room { context: 40_000, output: 4_000, base: 100, tools: true };
 
@@ -218,7 +218,8 @@ impl World {
         assert!(store.unfinished(saved).unwrap().is_empty());
         let run = store.latest(saved).unwrap().unwrap();
         assert_eq!((run.status, run.reason.as_deref(), run.code.as_deref()), (Status::Finished, Some(reason), code));
-        let more = store.extend(&run, saved, None, None, None, &More { requests: Some(5), ..More::default() });
+        let more =
+            store.extend(&run, saved, None, None, None, &More { requests: Some(Count::Of(5)), ..More::default() });
         assert_eq!(more.err(), Some("not_paused"));
     }
 
@@ -514,7 +515,7 @@ fn long_results_never_fill_a_request() {
         assert!(output.contains("the check of \"bad 0\": false z"), "{output}");
         Ok(sample(live, "Nothing.", vec![call("r", REPORT.name, json!({"status": "blocked"}))]))
     }));
-    let asked = world.ask_within(PROBLEM, true, Limits { requests: 200, ..LIMITS }, replies);
+    let asked = world.ask_within(PROBLEM, true, Limits { requests: Some(200), ..LIMITS }, replies);
     assert_eq!((asked.outcome.reason, asked.outcome.requests), (Reason::Blocked, 82), "windows cost no request");
     let largest = *world.script.sizes.iter().max().unwrap();
     let total = world.number("SELECT sum(length(body)) FROM item");
@@ -822,7 +823,7 @@ fn a_limit_or_a_stop_also_ends_a_run_that_only_keeps_notes() {
         if requests == 4 {
             replies.push(say("It holds for local rings."));
         }
-        let asked = world.ask_within(PROBLEM, true, Limits { requests, ..LIMITS }, replies);
+        let asked = world.ask_within(PROBLEM, true, Limits { requests: Some(requests), ..LIMITS }, replies);
         assert_eq!((asked.outcome.reason, asked.outcome.requests), (Reason::Limit(Bound::Requests), requests));
         assert_eq!(withheld(&world), expected);
         assert_eq!(world.number("SELECT count(*) FROM dispatch"), i64::from(requests));
@@ -1526,7 +1527,7 @@ fn what_a_model_says_about_its_answer_is_not_evidence() {
 
 #[test]
 fn whoever_permits_something_knows_for_what() {
-    type Asked = (Option<Origin>, u64, u32, bool, u32);
+    type Asked = (Option<Origin>, u64, u32, bool, Option<u32>);
     /// Writes down what it was asked.
     #[derive(Default)]
     struct Careful(Mutex<Vec<Asked>>);
@@ -1582,14 +1583,14 @@ fn whoever_permits_something_knows_for_what() {
     let origin = Some(Origin { conversation: saved.id, run: run.id, payer: ADA.into() });
     let seen = checker.0.into_inner().unwrap();
     // Each is asked twice: before it is kept that something begins, and right before it does.
-    let of = |revision| (origin.clone(), 5, revision, true, 24);
+    let of = |revision| (origin.clone(), 5, revision, true, Some(24));
     assert_eq!(seen, [of(0), of(0), of(1), of(1)]);
 }
 
 #[test]
 fn a_limit_leaves_what_was_found_for_the_next_question() {
     let mut world = World::new(NARROW);
-    let limits = Limits { requests: 2, ..LIMITS };
+    let limits = Limits { requests: Some(2), ..LIMITS };
     let asked = world.ask_within(
         PROBLEM,
         true,
@@ -1614,7 +1615,7 @@ fn an_addition_that_no_request_contains_stays_open() {
     for way in ["lost", "stopped", "limit", "given up", "killed"] {
         let mut world = World::new(NARROW);
         world.fill(5, 60);
-        let limits = Limits { requests: if way == "limit" { 1 } else { 24 }, ..LIMITS };
+        let limits = Limits { requests: Some(if way == "limit" { 1 } else { 24 }), ..LIMITS };
         let first = then(move |live| {
             live.add(OBJECTION);
             match way {
@@ -2209,7 +2210,7 @@ fn an_end_that_follows_from_what_is_saved_needs_no_request() {
     let outcome = world.ask(PROBLEM, true, vec![note("n1"), note("n2"), note("n3"), note("n4"), breaks]).outcome;
     assert_eq!((outcome.reason, outcome.is_lost, outcome.is_open), (Reason::Blocked, true, false));
     world.look().execute_batch("DROP TRIGGER broken").unwrap();
-    let again = world.extend(&More { requests: Some(5), ..More::default() }, Vec::new()).outcome;
+    let again = world.extend(&More { requests: Some(Count::Of(5)), ..More::default() }, Vec::new()).outcome;
     assert_eq!((again.reason, again.is_lost, again.requests), (Reason::Blocked, false, 5));
     assert_eq!(world.script.seen.len(), 5);
     world.is_over("blocked", Some("no_progress"));
@@ -2488,7 +2489,7 @@ fn a_process_that_dies_between_requests_says_what_there_is() {
 #[test]
 fn a_limit_only_moves_if_somebody_says_how_far() {
     let mut world = World::recovering();
-    let limits = Limits { requests: 2, ..LIMITS };
+    let limits = Limits { requests: Some(2), ..LIMITS };
     let first = world.ask_within(PROBLEM, true, limits, vec![say(FIRST), say(SECOND)]).outcome;
     assert_eq!((first.reason, first.is_open), (Reason::Limit(Bound::Requests), true));
     // Going on alone changes nothing about it, and costs nothing.
@@ -2496,24 +2497,27 @@ fn a_limit_only_moves_if_somebody_says_how_far() {
         let again = world.resume(Vec::new()).outcome;
         assert_eq!((again.reason, again.is_open, again.requests), (Reason::Limit(Bound::Requests), true, 2));
     }
-    let more = More { requests: Some(1), ..More::default() };
+    let more = More { requests: Some(Count::Of(1)), ..More::default() };
     let third = world.extend(&more, vec![say("Third: n even is a different case.")]).outcome;
     assert_eq!((third.reason, third.requests, third.attempts), (Reason::Limit(Bound::Requests), 3, 3));
     assert_eq!(world.number("SELECT max_requests FROM run"), 3);
 
     // The time that has passed is gone, so what is added begins now.
     world.look().execute("UPDATE run SET deadline = seen - 60000", []).unwrap();
-    let more = More { requests: Some(5), ..More::default() };
+    let more = More { requests: Some(Count::Of(5)), ..More::default() };
     assert_eq!(world.extend(&more, Vec::new()).outcome.reason, Reason::Limit(Bound::Time));
     let more = More { time: Some(Duration::from_secs(600)), ..More::default() };
-    assert_eq!(world.extend(&more, vec![complete("It holds.")]).outcome.reason, Reason::Answered);
+    let blocked = report("Nothing holds.", json!({"status": "blocked", "addressed": []}));
+    assert_eq!(world.extend(&more, vec![blocked]).outcome.reason, Reason::Blocked);
     assert_eq!(world.number("SELECT (deadline - seen) / 60000 BETWEEN 9 AND 10 FROM run"), 1);
 
     // Forever is a very long time, and still a number.
     let mut world = World::recovering();
     world.ask(PROBLEM, true, vec![lost()]);
-    let more = More { time: Some(Duration::from_secs(u64::MAX)), requests: Some(u32::MAX), ..More::default() };
-    assert_eq!(world.extend(&more, vec![complete("It holds.")]).outcome.reason, Reason::Answered);
+    let more =
+        More { time: Some(Duration::from_secs(u64::MAX)), requests: Some(Count::Of(u32::MAX)), ..More::default() };
+    let blocked = report("Nothing holds.", json!({"status": "blocked", "addressed": []}));
+    assert_eq!(world.extend(&more, vec![blocked]).outcome.reason, Reason::Blocked);
 
     // Nobody can add to a limit that there is not, and then nothing has changed.
     let mut world = World::recovering();
@@ -2527,6 +2531,91 @@ fn a_limit_only_moves_if_somebody_says_how_far() {
         let refused = store.extend(&run, &saved, None, None, None, &more).err();
         assert_eq!((refused, store.latest(&saved).unwrap().unwrap().status), (Some("no_such_limit"), Status::Paused));
     }
+}
+
+/// However often somebody interrupts it, and whether or not it is to go on by itself.
+#[test]
+fn a_question_without_a_count_goes_on_past_every_number() {
+    let free = Limits { requests: None, ..LIMITS };
+    let asks = |from: usize, to: usize| {
+        (from..to).map(|number| {
+            let id: &'static str = format!("c{number}").leak();
+            let checks = calls(id, "check", json!(format!("bad {number}")));
+            then(move |live| {
+                // Nothing ever says that this is the last one, or how many are left.
+                let text = live.text();
+                assert!(!text.contains("last request") && !text.contains("Requests left"), "{number}: {text}");
+                checks(live)
+            })
+        })
+    };
+    for persist in [false, true] {
+        let mut world = World::recovering();
+        world.checker.1 = 4_000;
+        let first = world.ask_within(PROBLEM, persist, free, asks(0, 23).chain([lost()]).collect()).outcome;
+        assert_eq!((first.reason, first.is_open, first.requests), (Reason::Interrupted, true, 24), "{persist}");
+        let second = world.resume(asks(23, 60).chain([lost()]).collect()).outcome;
+        assert_eq!((second.reason, second.is_open, second.requests), (Reason::Interrupted, true, 62));
+        let blocked = report("Nothing holds.", json!({"status": "blocked", "addressed": []}));
+        let end = if persist { blocked } else { say("Nothing holds.") };
+        let last = world.resume(asks(60, 64).chain([end]).collect());
+        assert_eq!(last.outcome.reason, if persist { Reason::Blocked } else { Reason::Unverified });
+        assert_eq!(last.outcome.requests, 67);
+        assert_eq!(world.checker.0.load(Ordering::SeqCst), 64, "nothing is checked twice");
+        assert!(world.number("SELECT max(window) FROM conversation") > 0, "it was compacted on the way");
+        assert_eq!(world.number("SELECT unlimited FROM run"), 1);
+    }
+}
+
+/// A limit can go away while a question waits. It never comes back by itself, and nobody can add to what nobody counts.
+#[test]
+fn whoever_lifts_a_limit_says_so() {
+    let mut world = World::recovering();
+    let limits = Limits { requests: Some(2), ..LIMITS };
+    let first = world.ask_within(PROBLEM, true, limits, vec![say(FIRST), calls("c1", "check", json!("bad"))]).outcome;
+    assert_eq!((first.reason, first.is_open), (Reason::Limit(Bound::Requests), true));
+    let lifted = More { requests: Some(Count::Unlimited), ..More::default() };
+    let next = then(|live| {
+        let text = live.text();
+        assert!(text.contains("may use more requests again") && text.contains("including this one: no fixed number."));
+
+        Ok(sample(live, "Third.", Vec::new()))
+    });
+    let second = world.extend(&lifted, vec![next, say("Fourth."), lost()]).outcome;
+    assert_eq!((second.reason, second.requests), (Reason::Interrupted, 5));
+    let resumed = world.number("SELECT count(*) FROM event WHERE body LIKE '%\"resumed\"%\"requests\":\"unlimited\"%'");
+    assert_eq!(resumed, 1);
+
+    let mut store = world.open();
+    let saved = world.saved.clone().unwrap();
+    let run = store.unfinished(&saved).unwrap().remove(0);
+    assert_eq!(run.limits.requests, None);
+    let more = More { requests: Some(Count::Of(5)), ..More::default() };
+    assert_eq!(store.extend(&run, &saved, None, None, None, &more).err(), Some("no_such_limit"));
+    assert_eq!(store.latest(&saved).unwrap().unwrap().status, Status::Paused);
+    drop(store);
+    // Everything else still ends it.
+    world.look().execute("UPDATE run SET deadline = seen - 60000", []).unwrap();
+    assert_eq!(world.extend(&lifted, Vec::new()).outcome.reason, Reason::Limit(Bound::Time));
+    let more = More { time: Some(Duration::from_secs(600)), ..More::default() };
+    let blocked = report("Nothing holds.", json!({"status": "blocked", "addressed": []}));
+    assert_eq!(world.extend(&more, vec![blocked]).outcome.reason, Reason::Blocked);
+}
+
+/// A model that brings nothing new comes to its end without a count as well.
+#[test]
+fn nobody_goes_in_circles_for_want_of_a_limit() {
+    let mut world = World::new(NARROW);
+    let free = Limits { requests: None, ..LIMITS };
+    let mut replies: Vec<Reply> = Vec::new();
+    for number in 0..5 {
+        let id: &'static str = format!("c{number}").leak();
+        replies.push(calls(id, NOTE.name, json!({"text": "The same."})));
+    }
+
+    let asked = world.ask_within(PROBLEM, true, free, replies);
+    assert_eq!((asked.outcome.reason, asked.outcome.code.as_deref()), (Reason::Blocked, Some("no_progress")));
+    assert_eq!(asked.outcome.requests, 5);
 }
 
 /// What nobody knows counts as if it had cost the most that it could.
@@ -2565,7 +2654,7 @@ fn a_lost_request_still_counts_toward_the_amount() {
 fn calls_of_earlier_windows_are_forgotten() {
     let mut world = World { recovers: true, ..World::new(Room { context: 200_000, ..NARROW }) };
     let work = |name: &str| say(format!("Attempt {name}: {}", "so it follows, ".repeat(3_000)));
-    let limits = Limits { requests: 100, ..LIMITS };
+    let limits = Limits { requests: Some(100), ..LIMITS };
     world.ask_within(PROBLEM, true, limits, vec![work("a"), lost()]);
     for id in ["r1", "r2", "r3", "r4", "r5"] {
         world.crowd();
@@ -2602,7 +2691,7 @@ fn a_request_that_has_cost_too_much_is_the_last_one() {
         let reply = sample(live, FIRST, Vec::new());
         Ok(Sample { usage: Some(Usage { input: 90_000_000, ..Usage::default() }), ..reply })
     });
-    let outcome = world.ask_within(PROBLEM, true, Limits { requests: 1, ..limits }, vec![costly]).outcome;
+    let outcome = world.ask_within(PROBLEM, true, Limits { requests: Some(1), ..limits }, vec![costly]).outcome;
     assert_eq!((outcome.reason, outcome.is_open), (Reason::Limit(Bound::Requests), false), "{outcome:?}");
 }
 
@@ -2625,7 +2714,8 @@ fn more_money_is_more_than_what_has_been_spent() {
     let taken = world.number("SELECT sum(coalesce(cost, reserved)) FROM dispatch");
     assert!(world.number("SELECT cap FROM run") < taken);
     let more = More { cost: Some(60_000), ..More::default() };
-    assert_eq!(world.extend(&more, vec![complete("It holds.")]).outcome.reason, Reason::Answered);
+    let blocked = report("Nothing holds.", json!({"status": "blocked", "addressed": []}));
+    assert_eq!(world.extend(&more, vec![blocked]).outcome.reason, Reason::Blocked);
     assert_eq!(world.number("SELECT cap FROM run"), taken + 60_000);
 }
 
@@ -2633,7 +2723,7 @@ fn more_money_is_more_than_what_has_been_spent() {
 fn going_on_again_and_again_adds_next_to_nothing() {
     let mut world = World::recovering();
     let text = format!("{FIRST} {}", "This is a long proof. ".repeat(200));
-    let limits = Limits { requests: 100, ..LIMITS };
+    let limits = Limits { requests: Some(100), ..LIMITS };
     world.ask_within(PROBLEM, true, limits, vec![say(text.clone()), lost()]);
     let size = |world: &World| {
         let bytes = "SELECT (SELECT sum(length(body)) FROM item) + (SELECT length(work) FROM run)";

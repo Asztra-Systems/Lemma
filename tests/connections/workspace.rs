@@ -238,11 +238,11 @@ fn show((side, line): &(char, Value)) {
 }
 
 impl Desk {
-    fn open(world: &World, project: Project) -> Self {
+    pub fn open(world: &World, project: Project) -> Self {
         Self::offer(world, project, &ALL, &[])
     }
 
-    fn offer(world: &World, project: Project, capabilities: &[&str], arguments: &[&str]) -> Self {
+    pub fn offer(world: &World, project: Project, capabilities: &[&str], arguments: &[&str]) -> Self {
         let all = [&["serve", "--stdio", "--profile", "studio"], arguments].concat();
         Self::begin(&mut world.lemma(&all), project, capabilities)
     }
@@ -375,7 +375,7 @@ impl Desk {
     }
 
     /// Asks something. Returns the run.
-    fn ask(&mut self, prompt: &str, permission: &str) -> String {
+    pub fn ask(&mut self, prompt: &str, permission: &str) -> String {
         let workspace = json!({"project": self.project.id, "permission": permission, "trusted": true});
         self.start(json!({"prompt": prompt, "workspace": workspace}))
     }
@@ -2140,11 +2140,11 @@ fn the_protocol_page_shows_what_really_happens() {
     desk.until("finished");
     let mut talk = named(&desk.talk);
     desk.close();
-    talk.extend(endure().into_iter().flatten().chain(takes_back()));
+    talk.extend(endure().into_iter().flatten().chain(takes_back()).chain(super::papers::said()));
     // Git can have written it with the line endings of Windows.
     let page = include_str!("../../docs/protocol.md").replace("\r\n", "\n");
     let part = |name: &str| page.split(&format!("## {name}\n")).nth(1).unwrap().split("\n## ").next().unwrap();
-    is_said(part("Working in a project"), &talk, 22);
+    is_said(part("Working in a project"), &talk, 25);
     is_said(part("Another key"), &pays_anew(), 6);
     is_said(part("Commands and replies"), &greets(), 7);
 }

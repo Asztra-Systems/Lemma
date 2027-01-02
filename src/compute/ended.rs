@@ -348,7 +348,7 @@ impl Compute {
         }
         // Everything else has run, whatever has become of it.
         let failed = end.outcome == "unavailable";
-        Reply { event: event.to_string(), output, failed, is_work, is_known }
+        Reply { event: event.to_string(), output, failed, is_work, is_known, picture: None }
     }
 }
 

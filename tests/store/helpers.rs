@@ -199,7 +199,8 @@ fn race(limits: Limits, worst: Option<i64>) -> (usize, Vec<Refusal>) {
     let world = World::new(Vec::new());
     let mut store = world.open();
     let (_, run, lead, _, own) = two(&world, &mut store);
-    let sql = "UPDATE run SET max_requests = ?1, cap = ?2 WHERE key = ?3";
+    // Without a count, the number that an earlier version would go by says nothing.
+    let sql = "UPDATE run SET max_requests = coalesce(?1, 1), unlimited = ?1 IS NULL, cap = ?2 WHERE key = ?3";
     world.look().execute(sql, params![limits.requests, limits.cost, run.key]).unwrap();
     let barrier = std::sync::Barrier::new(2);
     let ends: Vec<_> = std::thread::scope(|scope| {
@@ -220,9 +221,10 @@ fn race(limits: Limits, worst: Option<i64>) -> (usize, Vec<Refusal>) {
 #[test]
 fn two_that_ask_at_once_never_both_get_the_last_of_it() {
     for _ in 0..25 {
-        assert_eq!(race(Limits { requests: 1, ..LIMITS }, None), (1, vec!["request_limit"]));
+        assert_eq!(race(Limits { requests: Some(1), ..LIMITS }, None), (1, vec!["request_limit"]));
         assert_eq!(race(Limits { cost: Some(150), ..LIMITS }, Some(100)), (1, vec!["cost_limit"]));
-        assert_eq!(race(Limits { requests: 2, cost: Some(200), ..LIMITS }, Some(100)), (2, Vec::new()));
+        assert_eq!(race(Limits { requests: Some(2), cost: Some(200), ..LIMITS }, Some(100)), (2, Vec::new()));
+        assert_eq!(race(Limits { requests: None, ..LIMITS }, None), (2, Vec::new()));
     }
 }
 
@@ -277,9 +279,9 @@ fn more_for_a_question_begins_with_what_everybody_has_used() {
     // Even if somebody has lowered the limits to less than that.
     limit(1, 50);
     let run = store.run(&run.id).unwrap();
-    let more = More { requests: Some(2), cost: Some(40), time: None };
+    let more = More { requests: Some(Count::Of(2)), cost: Some(40), time: None };
     let limits = store.extend(&run, &saved, None, None, None, &more).unwrap().limits;
-    assert_eq!((limits.requests, limits.cost), (5, Some(340)));
+    assert_eq!((limits.requests, limits.cost), (Some(5), Some(340)));
 }
 
 #[test]
@@ -350,11 +352,14 @@ fn whoever_was_paused_goes_on_with_what_the_question_has_by_then() {
     assert_eq!((helper.run.status, helper.ended), (Status::Paused, None));
     // Only together with the question, and only for whoever has that by now.
     assert_eq!(store.rejoin(&helper, &lead, None).err(), Some("not_paused"));
-    let more = More { requests: Some(5), time: Some(Duration::from_secs(60)), cost: None };
+    let more = More { requests: Some(Count::Of(5)), time: Some(Duration::from_secs(60)), cost: None };
     let run = store.run(&run.id).unwrap();
     let again = store.extend(&run, &saved, None, None, None, &more).unwrap();
     let joined = store.rejoin(&helper, &again.owned, None).unwrap();
-    assert_eq!((joined.limits.requests, joined.owned.deadline), (LIMITS.requests + 5, again.owned.deadline));
+    assert_eq!(
+        (joined.limits.requests, joined.owned.deadline),
+        (LIMITS.requests.map(|most| most + 5), again.owned.deadline)
+    );
     assert!(joined.owned.deadline > lead.deadline);
 }
 
@@ -462,7 +467,7 @@ fn more_begins_with_what_everybody_has_used() {
     }
     world.look().execute("UPDATE run SET max_requests = 1, cap = 100 WHERE key = ?1", [run.key]).unwrap();
     let run = store.run(&run.id).unwrap();
-    let more = More { requests: Some(1), cost: Some(200), time: None };
+    let more = More { requests: Some(Count::Of(1)), cost: Some(200), time: None };
     let lead = store.extend(&run, &saved, None, None, None, &more).unwrap().owned;
     assert_eq!(keep(&mut store, &lead, Some(sends(2, Some(201))), None, None), Err("cost_limit"));
     keep(&mut store, &lead, Some(sends(2, Some(200))), None, None).unwrap();

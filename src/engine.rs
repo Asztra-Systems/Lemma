@@ -12,6 +12,7 @@ use serde_json::value::RawValue;
 use crate::cancel::{Cancel, OnTrip, lock};
 use crate::context::{self, Finding, Frame, NOTE, RECALL, Recalled, Room, Task, noted};
 use crate::http::Course;
+use crate::picture::Picture;
 use crate::price::{self, Tariff};
 use crate::provider::Thoughts;
 use crate::purse::{Seat, Share};
@@ -99,6 +100,8 @@ pub const LAST_OF_ALL: &str = "Lemma note: this is the last request that this qu
 /// Takes that back once there are more, or the model would go on as if it had to end now. How many follows it.
 const MORE_AGAIN: &str = "Lemma note: this question may use more requests again, so what was said about the last one no \
     longer applies. Go on with the question from what stands above. Requests left, including this one: ";
+/// What follows instead if nobody counts them.
+const NO_COUNT: &str = "no fixed number";
 /// How a note about [another attempt](another_attempt) begins, which says how many are left as well.
 const STILL_OPEN: &str = "Lemma note: the user's message is still open after attempt ";
 /// Follows [`LAST_ONE`] and [`LAST_OF_ALL`].
@@ -186,6 +189,8 @@ pub enum Item {
         output: String,
         /// The call was not carried out. A check that rejects something has been.
         failed: bool,
+        /// What the model gets to see with it.
+        picture: Option<Arc<Picture>>,
     },
 }
 
@@ -423,7 +428,7 @@ impl Conversation {
     /// Answers a call that came once more with what is known since the first time.
     fn repeat(&mut self, call: &str) {
         let known = self.items.iter().rev().find_map(|item| match item {
-            Item::Result { call: id, output, failed } if id == call => Some((output.clone(), *failed)),
+            Item::Result { call: id, output, failed, .. } if id == call => Some((output.clone(), *failed)),
             _ => None,
         });
         // It can have been before the window.
@@ -432,7 +437,7 @@ impl Conversation {
     }
 
     fn result(&mut self, call: String, output: impl Into<String>, failed: bool) {
-        self.items.push(Item::Result { call, output: output.into(), failed });
+        self.items.push(Item::Result { call, output: output.into(), failed, picture: None });
     }
 }
 
@@ -736,6 +741,8 @@ pub struct Reply {
     pub is_work: bool,
     /// The same has come back for something else already.
     pub is_known: bool,
+    /// What the model gets to see with it.
+    pub picture: Option<Arc<Picture>>,
 }
 
 /// Everything that a model can ask for besides what the engine itself offers.
@@ -1465,7 +1472,8 @@ impl Settled {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    pub requests: u32,
+    /// Missing if nobody counts them. Everything else still ends the run.
+    pub requests: Option<u32>,
     pub time: Option<Duration>,
     /// What all requests together may cost, in the unit of a [`Tariff`].
     pub cost: Option<i64>,
@@ -1487,7 +1495,7 @@ impl Limits {
     pub const PERSIST_TIME: Duration = Duration::from_secs(15 * 60);
 
     pub fn standard(persist: bool) -> Self {
-        Self { requests: 24, time: persist.then_some(Self::PERSIST_TIME), cost: None }
+        Self { requests: Some(24), time: persist.then_some(Self::PERSIST_TIME), cost: None }
     }
 }
 
@@ -1573,7 +1581,8 @@ impl Control {
     /// around in public only if they are told so. Whatever they use is gone for this run too. They work on the question as it was
     /// after so many additions, and begin nothing more once there is another one.
     pub fn helper(self: &Arc<Self>, used: Share, web: Web, additions: u32) -> Self {
-        let grant = Grant { web, ..Grant::new(false, u32::MAX, None) };
+        // What counts is the limit of whoever it works for, see `terms`.
+        let grant = Grant { web, ..Grant::new(false, None, None) };
         let control = Self::with(grant, Vec::new(), self.clock.clone(), self.began);
         let cancel = control.cancel.clone();
         let bell = self.cancel.on_trip(move || cancel.trip());
@@ -1600,9 +1609,9 @@ impl Control {
         if self.lead.is_some() { Share::default() } else { self.seat.others_used() }
     }
 
-    /// How many requests somebody could still use who begins to help now.
-    pub fn spare(&self) -> u32 {
-        self.seat.spare(self.grant().requests)
+    /// Whether no request is left for somebody who begins to help now.
+    pub fn has_none_left(&self) -> bool {
+        self.seat.is_empty(self.grant().requests)
     }
 
     /// How often somebody has added something to the question since this run began or went on.
@@ -1673,8 +1682,8 @@ impl Control {
     }
 
     /// With how many requests this run alone is at its end.
-    fn most(&self, turn: &Turn, is_last: bool, terms: &Grant) -> u32 {
-        if is_last { turn.requests } else { self.seat.limit(terms.requests) }
+    fn most(&self, turn: &Turn, is_last: bool, terms: &Grant) -> Option<u32> {
+        if is_last { Some(turn.requests) } else { self.seat.limit(terms.requests) }
     }
 
     /// What the run itself may do, with the number of requests that the others leave it.
@@ -1806,7 +1815,8 @@ impl Control {
         if self.is_last(lead.as_deref(), &hand) {
             return false;
         }
-        let is_current = hand.amendments.is_empty() || turn.requests >= self.most(turn, false, &terms);
+        let is_at_end = self.most(turn, false, &terms).is_some_and(|most| turn.requests >= most);
+        let is_current = hand.amendments.is_empty() || is_at_end;
         is_current && turn.still_lets_go(&terms, now)
     }
 
@@ -1864,7 +1874,7 @@ impl Control {
         let grant = Self::terms(lead.as_deref(), &hand);
         let is_last = self.is_last(lead.as_deref(), &hand);
         let next = self.seat.admit(grant.requests, |most| {
-            let requests = if is_last { turn.requests } else { most };
+            let requests = if is_last { Some(turn.requests) } else { most };
             let next = turn.admit(&Grant { requests, ..grant }, now);
             (next, turn.requests)
         });
@@ -2066,7 +2076,8 @@ pub fn go_on(
                 let (number, attempt) = (work.turn.requests, work.turn.attempts);
                 let is_idle = work.turn.owes_words();
                 // Whoever shares with somebody has to come to an end with what is left, and nobody else says so.
-                let is_at_end = control.has_company() && !grant.persist && number >= grant.requests && !work.is_halfway;
+                let is_used_up = grant.is_used_up(number) && !work.is_halfway;
+                let is_at_end = control.has_company() && !grant.persist && is_used_up;
                 let owes_words = is_idle || is_at_end;
                 // Whatever was said without the web keeps it away from here on, whoever allows it later.
                 let standing = checker.and_then(|checker| checker.standing(conversation.active()));
@@ -2086,7 +2097,7 @@ pub fn go_on(
                 // is as good as gone even if the web is off by now.
                 let has_order =
                     || conversation.active().iter().any(|item| matches!(item, Item::Guidance(said) if said == order));
-                let is_last = grant.persist && number >= grant.requests && !work.is_halfway;
+                let is_last = grant.persist && is_used_up;
                 let last_one_of = |note| last_one_of(note, provider.answers_beside_calls() && !owes_words);
                 let mut last_one = match is_last {
                     true if !owes_words && (web.is_on() || has_order()) => Some(last_one_of(LAST_ONE)),
@@ -2119,12 +2130,18 @@ pub fn go_on(
                 let has_rolled =
                     conversation.frame.is_spoilt() || context::is_full(conversation, &task, coming, &room, is_tight);
                 if has_rolled {
+                    // The model never gets to see these, so it may look once more.
+                    let unread = conversation.active().iter().rev().take_while(|item| !matches!(item, Item::Model(_)));
+                    let unseen = unread.filter(|item| matches!(item, Item::Result { picture: Some(_), .. })).count();
                     if let Err(failure) = context::roll(conversation, &task, &room, is_tight, &read) {
                         control.take_back(&mut work, next, amendments);
                         is_open = true;
                         break (failure.reason, Some(failure.code));
                     }
                     rolled = number;
+                    if let Some(workspace) = &work.workspace {
+                        workspace.get().has_not_seen(unseen);
+                    }
                     // What has no effect may be done once more, so only calls in this window have to be known.
                     let may_repeat = |call: &Call| {
                         call.name == RECALL.name || checker.is_some_and(|checker| !checker.has_effects(&call.name))
@@ -2192,10 +2209,12 @@ pub fn go_on(
                     work.spoken = false;
                 }
                 // Whoever has reported is only to answer, and nothing should sound as if there were more to do.
-                let is_free = number < grant.requests && !work.is_halfway && !work.turn.has_reported();
+                let is_free = !grant.is_used_up(number) && !work.is_halfway && !work.turn.has_reported();
                 let has_more = is_free && conversation.is_told_to_end();
                 if has_more {
-                    conversation.note(format!("{MORE_AGAIN}{}.", grant.requests - number + 1));
+                    let left = grant.requests.map(|most| most - number + 1);
+                    conversation
+                        .note(format!("{MORE_AGAIN}{}.", left.map_or(NO_COUNT.into(), |left| left.to_string())));
                 }
                 // In a new window nothing says any more that only the answer is missing.
                 if has_rolled && is_last && last_one.is_none() {
@@ -2269,7 +2288,7 @@ pub fn go_on(
                 let grant = control.own_grant(&work.turn);
                 // If there cannot be another one, this one goes without what was taken back. Only a response that waits for
                 // the web cannot go on like that.
-                let can_wait = work.turn.requests < grant.requests || work.is_halfway;
+                let can_wait = !grant.is_used_up(work.turn.requests) || work.is_halfway;
                 let is_beyond = web > grant.web && can_wait;
                 if !control.still_lets_go(&work.turn) || is_beyond {
                     let unsent = Settled { has_rolled, attempt, ..Settled::unsent(number) };
@@ -2719,7 +2738,8 @@ fn serve(conversation: &mut Conversation, work: &mut Work, call: Call, served: R
         }
     }
     emit(Event::Hosted(&served.event));
-    conversation.result(call.id, served.output, served.failed);
+    let (output, failed, picture) = (served.output, served.failed, served.picture);
+    conversation.items.push(Item::Result { call: call.id, output, failed, picture });
 }
 
 /// What a tool has said, without the IDs of what was kept: the same file gets another one every time.
@@ -3020,13 +3040,16 @@ fn shortened(summary: &str) -> String {
 }
 
 fn another_attempt(turn: &Turn, grant: &Grant, ending: &str, now: Instant, last_check: Option<&str>) -> String {
-    let left = grant.requests.saturating_sub(turn.requests) + 1;
+    let left = grant.requests.map(|most| most.saturating_sub(turn.requests) + 1);
     let mut note = format!("{STILL_OPEN}{}. ", turn.attempts - 1);
     match last_check {
         Some(summary) => note.push_str(&format!("The most recent check found: {summary}. ")),
         None => note.push_str("Nothing has been checked. "),
     }
-    note.push_str(&format!("Requests left, including this one: {left}. "));
+    // Nobody has to ration what nobody counts.
+    if let Some(left) = left {
+        note.push_str(&format!("Requests left, including this one: {left}. "));
+    }
     if let Some(deadline) = grant.deadline {
         let minutes = deadline.saturating_duration_since(now).as_secs().div_ceil(60);
         note.push_str(&format!("Minutes left: {minutes}. "));
@@ -3293,7 +3316,7 @@ mod tests {
     fn whoever_takes_the_web_back_does_not_lose_the_last_request() {
         // It goes without the web, unless it is the rest of a response that waits for a search.
         for (requests, continues, sent) in [(1, false, vec![Web::Off]), (2, true, vec![Web::Cached])] {
-            let control = Arc::new(Control::new(false, Limits { requests, ..Limits::standard(false) }));
+            let control = Arc::new(Control::new(false, Limits { requests: Some(requests), ..Limits::standard(false) }));
             control.set_web(Web::Cached);
             let journal = Late(control.clone(), requests);
             let mut provider = Replay { searches: Some(Web::Live), ..Replay::default() };
@@ -3332,7 +3355,7 @@ mod tests {
             provider = provider.then(move |_, _| Ok(noting(id, "same")));
         }
         let mut provider = provider.say("What there is.").say("Done.");
-        let control = Control::new(true, Limits { requests: 5, ..Limits::standard(true) });
+        let control = Control::new(true, Limits { requests: Some(5), ..Limits::standard(true) });
         control.set_web(Web::Live);
         drive(&mut Conversation::default(), &mut provider, &control);
         assert_eq!(provider.web, [Web::Live, Web::Live, Web::Live, Web::Off, Web::Live]);
@@ -3352,7 +3375,7 @@ mod tests {
                     .then(move |_, _| Ok(Sample { replay: vec![found("one", url)], web: ONE, ..noting(id, "same") }));
             }
             let mut provider = provider.say("What there is.");
-            let control = Control::new(true, Limits { requests: 5, ..Limits::standard(true) });
+            let control = Control::new(true, Limits { requests: Some(5), ..Limits::standard(true) });
             control.set_web(Web::Live);
             let ran = drive(&mut Conversation::default(), &mut provider, &control);
             (ran.events.iter().filter(|event| *event == "withheld").count(), ran.outcome.idle.notes)
@@ -4141,7 +4164,7 @@ mod tests {
             || Replay::default().then(|_, _| Ok(Sample { continues: true, ..Sample::default() })).say("Done.");
         for (requests, reason) in [(2, Reason::Answered), (1, Reason::Limit(Bound::Requests))] {
             let mut provider = pausing();
-            let control = Control::new(false, Limits { requests, time: None, cost: None });
+            let control = Control::new(false, Limits { requests: Some(requests), time: None, cost: None });
             let ran = drive(&mut Conversation::default(), &mut provider, &control);
             assert_eq!((ran.outcome.reason, ran.outcome.requests, ran.outcome.attempts), (reason, requests, 1));
         }
@@ -4425,7 +4448,7 @@ mod tests {
                 .say(WORDS)
                 .then(|_, _| Ok(reporting("r1", "complete", "")));
             let control = searching(persist, web);
-            lock(&control.hand).grant.requests = requests;
+            lock(&control.hand).grant.requests = Some(requests);
             let mut conversation = Conversation::default();
             let ran = drive(&mut conversation, &mut provider, &control);
             let told = |request: usize| provider.seen[request].iter().filter(|item| item.contains(LAST_ONE)).count();
@@ -4454,7 +4477,7 @@ mod tests {
                 .then(|_, _| Ok(reporting("r1", "complete", "")))
                 .say(WORDS);
             let control = control(persist);
-            lock(&control.hand).grant.requests = requests;
+            lock(&control.hand).grant.requests = Some(requests);
             let mut conversation = Conversation::default();
             let ran = drive(&mut conversation, &mut provider, &control);
             let told = |request: usize| provider.seen[request].iter().filter(|item| item.contains(LAST_OF_ALL)).count();
@@ -4470,7 +4493,7 @@ mod tests {
         }
         // Whoever has to use words alone hears it as well, and not that there are tools again afterwards.
         let limited = control(true);
-        lock(&limited.hand).grant.requests = 4;
+        lock(&limited.hand).grant.requests = Some(4);
         let mut provider = Replay::default();
         for id in ["n1", "n2", "n3"] {
             provider = provider.then(move |_, _| Ok(noting(id, id)));
@@ -4482,7 +4505,7 @@ mod tests {
         assert!(!last.iter().any(|item| item.contains(ONLY_WORDS)), "{last:?}");
         // Whoever has reported knows already that only the answer is missing, and that settles the question.
         let control = control(true);
-        lock(&control.hand).grant.requests = 2;
+        lock(&control.hand).grant.requests = Some(2);
         let mut provider = Replay::default().then(|_, _| Ok(reporting("r1", "complete", ""))).say(WORDS);
         let ran = drive(&mut Conversation::default(), &mut provider, &control);
         assert!(!provider.seen[1].iter().any(|item| item.contains(IS_LAST)));
@@ -4519,7 +4542,7 @@ mod tests {
     /// However the last request has ended, whoever gets more does not go on as if it had to end now.
     #[test]
     fn whoever_gets_more_requests_hears_that_the_last_one_was_not_the_last() {
-        let limits = || Limits { requests: 2, ..Limits::standard(true) };
+        let limits = || Limits { requests: Some(2), ..Limits::standard(true) };
         for (how, is_apart) in ["call", "pause", "unsent", "lost", "answer", "amended"]
             .into_iter()
             .flat_map(|how| [(how, true), (how, false)])
@@ -4576,7 +4599,7 @@ mod tests {
         // Whoever owes words still owes them, and whoever has reported is only to answer.
         for has_reported in [false, true] {
             let requests = if has_reported { 2 } else { 4 };
-            let first = Arc::new(Control::new(true, Limits { requests, ..limits() }));
+            let first = Arc::new(Control::new(true, Limits { requests: Some(requests), ..limits() }));
             let mut provider = Replay { is_apart: true, ..Replay::default() };
             provider = match has_reported {
                 true => provider.call("c1", "good").then(|_, _| Ok(reporting("r1", "complete", ""))),
@@ -4609,7 +4632,7 @@ mod tests {
         }
         // Another question has nothing to do with it.
         let mut conversation = Conversation::default();
-        let short = Control::new(true, Limits { requests: 1, ..limits() });
+        let short = Control::new(true, Limits { requests: Some(1), ..limits() });
         drive(&mut conversation, &mut Replay::default().say("It is 12."), &short);
         let mut provider = Replay::default().then(|_, _| Ok(reporting("r1", "complete", "It is 13.")));
         ask(&mut conversation, "another", &mut provider, &Control::new(true, limits()));
@@ -4619,7 +4642,7 @@ mod tests {
     /// In a new window a report is only quoted, so nothing there says that only the answer is missing.
     #[test]
     fn whoever_has_reported_hears_of_the_last_request_in_a_new_window() {
-        let limits = Limits { requests: 2, ..Limits::standard(true) };
+        let limits = Limits { requests: Some(2), ..Limits::standard(true) };
         let first = Arc::new(Control::new(true, limits));
         let (journal, held) = (kept(), first.clone());
         let mut provider = Replay { is_apart: true, ..Replay::default() }.then(move |_, _| {
@@ -4646,7 +4669,7 @@ mod tests {
     fn nothing_that_happens_before_the_last_request_makes_it_a_report() {
         for (adds, web) in [(true, Web::Live), (false, Web::Off)] {
             let control = Arc::new(searching(true, Web::Live));
-            lock(&control.hand).grant.requests = 2;
+            lock(&control.hand).grant.requests = Some(2);
             let during = control.clone();
             let mut provider = Replay { searches: Some(Web::Live), is_apart: true, ..Replay::default() }
                 .then(move |_, _| {
@@ -4663,7 +4686,7 @@ mod tests {
         }
         // If the first request is the last one, nobody hears of a next reply at all.
         let control = searching(true, Web::Live);
-        lock(&control.hand).grant.requests = 1;
+        lock(&control.hand).grant.requests = Some(1);
         let mut provider = Replay { searches: Some(Web::Live), is_apart: true, ..Replay::default() }.say("It is so.");
         drive(&mut Conversation::default(), &mut provider, &control);
         let count = |note: &str| provider.seen[0].iter().filter(|item| item.contains(note)).count();
@@ -4806,7 +4829,7 @@ mod tests {
             })
             .say("It failed.");
         let mut conversation = Conversation::default();
-        let control = Control::new(true, Limits { requests: 2, time: None, cost: None });
+        let control = Control::new(true, Limits { requests: Some(2), time: None, cost: None });
         let ran = drive(&mut conversation, &mut provider, &control);
         assert_eq!((ran.outcome.reason, ran.outcome.checks), (Reason::Limit(Bound::Requests), 1));
         assert_eq!(results(&conversation), [("r1", TOO_EARLY), ("c1", "accepted=false")]);
@@ -4924,7 +4947,7 @@ mod tests {
         let start = Instant::now();
         let clock = Arc::new(Mutex::new(start));
         let reader = clock.clone();
-        let limits = Limits { requests: 24, time: Some(Duration::from_secs(60)), cost: None };
+        let limits = Limits { requests: Some(24), time: Some(Duration::from_secs(60)), cost: None };
         let control = Control::with_clock(true, limits, Arc::new(move || *lock(&reader)));
         let mut provider = Replay::default().call("c1", "bad").then(move |_, text| {
             text(Show::Text("It failed."));

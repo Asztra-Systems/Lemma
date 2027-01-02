@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use super::depot::{Tell, read_json, rename, storage, wait};
 use super::fetch::{self, Miss, Want};
 use super::local::PROCESSES;
+use super::plan::{Kind, Leave, Missing, Plan, Size, is_common, usually, with_needs};
 use super::sandbox::{self, Errand, Install, digest, hex, list, read_list, write_list};
 use super::{Halt, MEMORY, Requirement, Step, Trouble, is_version};
 use crate::cancel::lock;
@@ -55,6 +56,14 @@ const AT_ONCE: usize = 3;
 
 /// How people know the index.
 const FROM: &str = "pypi.org";
+
+/// What may come by itself if somebody allows that, see [`super::Acquire::Common`]: so much for one question, so much may be there of
+/// it in all, and so much of the disk has to stay free.
+const COMMON: [u64; 3] = [150_000_000, 1_000_000_000, 2_000_000_000];
+/// Of so many questions it is known how much has come for them.
+const QUESTIONS: usize = 64;
+/// What is not known of a package takes so many times its size once it is unpacked and compiled.
+const GROWS: u64 = 5;
 
 /// Where packages come from. Only a test has another place than [`Index::public`].
 #[derive(Clone, Debug)]
@@ -118,7 +127,7 @@ impl Wheel {
 }
 
 /// Versions that were chosen together. They stay as they are until somebody removes them.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Choice {
     python: String,
     asked: Vec<String>,
@@ -307,16 +316,173 @@ impl Shelf {
         if wanted.is_empty() || self.known(wanted).is_some() {
             return Vec::new();
         }
+        let names = self.familiar();
+        wanted.iter().map(|one| one.name.clone()).filter(|name| !names.contains(name)).collect()
+    }
+
+    /// Every other name.
+    fn familiar(&self) -> HashSet<String> {
         let choices = self.choices();
         let mut names: HashSet<String> =
             choices.iter().flat_map(|(_, choice)| choice.wheels.iter().map(|wheel| wheel.name.clone())).collect();
         let known = fs::read_to_string(&self.install.known).unwrap_or_default();
         names.extend(known.lines().map(str::to_owned));
-        wanted.iter().map(|one| one.name.clone()).filter(|name| !names.contains(name)).collect()
+        names
     }
 
-    /// Finds these packages, or gets them.
-    pub fn prepare(&self, wanted: &[Requirement], halt: &Halt, tell: Tell<'_>) -> Result<Ready, Trouble> {
+    /// What would have to come for these, as far as that is known without asking anybody. Nothing if all of it is here. `is_all` is for
+    /// somebody who cannot use what is here, because it was changed.
+    pub fn plan(&self, wanted: &[Requirement], is_all: bool) -> Option<Plan> {
+        if wanted.is_empty() || !is_all && self.has(wanted) {
+            return None;
+        }
+        if let Some(wheels) = self.known(wanted) {
+            let is_here = |wheel: &&Wheel| self.home_of(wheel).join("about.json").is_file();
+            let missing = wheels.iter().filter(|wheel| is_all || !is_here(wheel));
+            return Some(Plan::new(missing.map(|wheel| self.component(wheel, Size::Unknown)).collect()));
+        }
+        let here: Vec<Wheel> = self.all().into_iter().map(|(_, about)| about.wheel).collect();
+        let familiar = self.familiar();
+        let one = |name: &str| {
+            let (own, usual) = (wanted.iter().find(|one| one.name == name), usually(name));
+            Missing {
+                kind: Kind::Package,
+                name: name.to_owned(),
+                version: own.and_then(Requirement::exactly),
+                from: FROM,
+                is_familiar: familiar.contains(name) || is_common(name),
+                download: usual.map_or(Size::Unknown, |one| one.download()),
+                disk: usual.map_or(Size::Unknown, |one| one.disk()),
+            }
+        };
+        let is_here = |name: &str| {
+            let fits = |wheel: &Wheel| match wanted.iter().find(|one| one.name == name) {
+                Some(one) => one.is_met_by(&wheel.version),
+                None => true,
+            };
+            here.iter().any(|wheel| wheel.name == name && fits(wheel))
+        };
+        let names = with_needs(wanted.iter().map(|one| &*one.name));
+        let mut missing: Vec<_> = names.iter().filter(|name| is_all || !is_here(name)).map(|name| one(name)).collect();
+        if missing.is_empty() {
+            // Each of them is here, but nobody knows yet whether they go together.
+            missing = wanted.iter().map(|want| one(&want.name)).collect();
+        }
+        Some(Plan::new(missing))
+    }
+
+    /// The same once it is known which file it is.
+    fn component(&self, wheel: &Wheel, download: Size) -> Missing {
+        let usual = usually(&wheel.name);
+        let disk = match (download, usual) {
+            // It can have become larger than it was.
+            (Size::Exactly(bytes), Some(usual)) => Size::About(usual.unpacked().max(bytes.saturating_mul(GROWS - 1))),
+            (Size::Exactly(bytes), None) => Size::About(bytes.saturating_mul(GROWS)),
+            (_, usual) => usual.map_or(Size::Unknown, |usual| usual.disk()),
+        };
+        Missing {
+            kind: Kind::Package,
+            name: wheel.name.clone(),
+            version: Some(wheel.version.clone()),
+            from: FROM,
+            is_familiar: is_common(&wheel.name) || self.familiar().contains(&wheel.name),
+            download: match (download, usual) {
+                (Size::Unknown, Some(usual)) => usual.download(),
+                _ => download,
+            },
+            disk,
+        }
+    }
+
+    /// Whether all of this may come by itself for this question, as far as anybody can tell.
+    pub fn is_common(&self, question: &str, plan: &Plan) -> bool {
+        let [most, kept, left] = COMMON;
+        let (Some(download), Some(disk)) = (plan.download(), plan.disk()) else { return false };
+        let there: u64 =
+            self.all().iter().filter(|(_, about)| is_common(&about.wheel.name)).map(|(_, about)| about.unpacked).sum();
+        let room = lemma_exec::place::free(self.root.parent().unwrap_or(&self.root)).unwrap_or(0);
+        plan.components.iter().all(|one| one.kind == Kind::Package && is_common(&one.name))
+            && self.taken(question).saturating_add(download) <= most
+            && there.saturating_add(disk) <= kept
+            && room >= left.max(self.index().free).saturating_add(download).saturating_add(disk)
+    }
+
+    /// How much has come by itself for each question, the latest at the end.
+    fn questions(&self) -> Vec<(String, u64)> {
+        read_json(&self.at("questions.json")).unwrap_or_default()
+    }
+
+    fn taken(&self, question: &str) -> u64 {
+        self.questions().iter().find(|(one, _)| one == question).map_or(0, |(_, bytes)| *bytes)
+    }
+
+    /// Takes note of what was downloaded. Whoever does that has the lock of everybody who gets something.
+    fn take(&self, question: &str, bytes: u64) -> io::Result<()> {
+        let mut all = self.questions();
+        let before = all.iter().position(|(one, _)| one == question).map_or(0, |at| all.remove(at).1);
+        all.push((question.to_owned(), before.saturating_add(bytes)));
+        all.drain(..all.len().saturating_sub(QUESTIONS));
+        let new = self.at("new").join("questions.json");
+        fs::write(&new, serde_json::to_vec(&all).unwrap_or_default())?;
+        rename(&new, &self.at("questions.json"))
+    }
+
+    /// Looks at what would come before any of it does: whether somebody has agreed to it, and whether there is room.
+    fn looks(&self, leave: &Leave, missing: &[&Wheel], client: &Client, halt: &Halt) -> Result<(), Trouble> {
+        if !leave.is_bound() || missing.is_empty() {
+            return Ok(());
+        }
+        let length = |wheel: &Wheel| match fetch::length(client, &wheel.url, halt) {
+            Ok(Some(bytes)) => Ok(Size::Exactly(bytes)),
+            Ok(None) => Ok(Size::Unknown),
+            // Whoever gets it finds out what is wrong, and says it in other words.
+            Err(Miss::Gone | Miss::Offline | Miss::Slow) => Ok(Size::Unknown),
+            Err(miss) => Err(fetch::trouble(miss, ["packages_offline"; 5])),
+        };
+        let mut real = Vec::new();
+        for some in missing.chunks(8) {
+            let sizes = std::thread::scope(|scope| {
+                let asked: Vec<_> = some.iter().map(|wheel| scope.spawn(|| length(wheel))).collect();
+                let sizes = asked.into_iter().map(|one| one.join().unwrap_or(Ok(Size::Unknown)));
+                sizes.collect::<Result<Vec<_>, _>>()
+            })?;
+            real.extend(some.iter().zip(sizes).map(|(wheel, size)| self.component(wheel, size)));
+        }
+        let plan = Plan::new(real);
+        let is_fine = match leave {
+            Leave::Any => true,
+            Leave::Most(most) => {
+                if plan.most_download > *most {
+                    return Err(Trouble::new("too_large").with(format!("It takes up to {} bytes.", plan.most_download)));
+                }
+                true
+            }
+            Leave::Plan(agreed) => agreed.covers(&plan.components),
+            Leave::Common(question) => self.is_common(question, &plan),
+        };
+        if !is_fine {
+            return Err(Trouble::beyond(plan));
+        }
+        let needed = plan.most_download.saturating_add(plan.disk().unwrap_or(0));
+        let room = lemma_exec::place::free(&self.root).unwrap_or(0);
+        if room < self.index().free.saturating_add(needed) {
+            return Err(Trouble::new("disk_low").with(format!(
+                "It needs {}, and {} are free.",
+                super::size(needed),
+                super::size(room)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Finds these packages, or gets them as far as somebody has given leave to that.
+    pub fn prepare(
+        &self,
+        wanted: &[Requirement],
+        leave: &Leave,
+        halt: &Halt,
+        tell: Tell<'_>,
+    ) -> Result<Ready, Trouble> {
         let locks = self.at("locks");
         fs::create_dir_all(&locks).map_err(storage)?;
         let mut got = (0, 0);
@@ -333,23 +499,36 @@ impl Shelf {
                 }
             }
             halt.check()?;
-            self.get(wanted, halt, tell, &mut got)?;
+            self.get(wanted, leave, halt, tell, &mut got)?;
         }
         Err(Trouble::new("storage"))
     }
 
     /// Chooses and downloads what is missing. Only one Lemma does that at a time.
-    fn get(&self, wanted: &[Requirement], halt: &Halt, tell: Tell<'_>, got: &mut (usize, u64)) -> Result<(), Trouble> {
+    fn get(
+        &self,
+        wanted: &[Requirement],
+        leave: &Leave,
+        halt: &Halt,
+        tell: Tell<'_>,
+        got: &mut (usize, u64),
+    ) -> Result<(), Trouble> {
         if !halt.may_fetch() {
             return Err(Trouble::new("acquire_denied"));
         }
         self.install.whole().map_err(Trouble::new)?;
         let (locks, new) = (self.at("locks"), self.at("new"));
-        let _lock = wait(halt, || Lock::new(&locks, "get"))?;
+        let _lock = match Lock::new(&locks, "get") {
+            Ok(lock) => lock,
+            Err(_) => {
+                tell(Step::Waiting);
+                wait(halt, || Lock::new(&locks, "get"))?
+            }
+        };
         // Whoever has left something here is gone. None of it may get into what comes now.
         remove(&new);
         fs::create_dir(&new).map_err(storage)?;
-        let done = self.get_into(&new, wanted, halt, tell, got);
+        let done = self.get_into(&new, wanted, leave, halt, tell, got);
         remove(&new);
         done
     }
@@ -358,6 +537,7 @@ impl Shelf {
         &self,
         new: &Path,
         wanted: &[Requirement],
+        leave: &Leave,
         halt: &Halt,
         tell: Tell<'_>,
         got: &mut (usize, u64),
@@ -377,14 +557,32 @@ impl Shelf {
         };
         // Somebody else can have got some meanwhile, or they belong to another choice as well.
         let missing: Vec<_> = wheels.iter().filter(|wheel| !self.is_whole(wheel, halt)).collect();
-        let taken = &AtomicU64::new(0);
+        self.looks(leave, &missing, &client, halt)?;
+        let (most, room) = match leave {
+            Leave::Any => (DOWNLOAD, UNPACKED),
+            Leave::Common(question) => (COMMON[0].saturating_sub(self.taken(question)), COMMON[1]),
+            Leave::Most(most) => (*most, UNPACKED),
+            Leave::Plan(plan) => (plan.most_download, plan.most_disk),
+        };
+        let most = got.1.saturating_add(most).min(DOWNLOAD);
+        // What is left of that after what was taken by now.
+        let taken = &AtomicU64::new(UNPACKED.saturating_sub(room));
         std::thread::scope(|scope| {
             // One is downloaded while others are unpacked. What is complete stays, whatever becomes of the rest.
             let mut unpacked = VecDeque::new();
             for (index, wheel) in missing.into_iter().enumerate() {
                 let work = new.join(index.to_string());
-                let bytes = self.fetch(wheel, &work, &client, halt, tell, got.1)?;
+                let bytes = self.fetch(wheel, &work, &client, halt, tell, most.saturating_sub(got.1));
+                let bytes = bytes.map_err(|trouble| match trouble.code {
+                    "packages_large" if most < DOWNLOAD => {
+                        trouble.with(format!("With `{}` it is more than was agreed to.", wheel.name))
+                    }
+                    _ => trouble,
+                })?;
                 *got = (got.0 + 1, got.1 + bytes);
+                if let Leave::Common(question) = leave {
+                    self.take(question, bytes).map_err(storage)?;
+                }
                 unpacked.push_back(scope.spawn(move || self.place(wheel, &work, bytes, taken, halt)));
                 if unpacked.len() == AT_ONCE {
                     join(unpacked.pop_front())?;
@@ -547,20 +745,14 @@ impl Shelf {
         client: &Client,
         halt: &Halt,
         tell: Tell<'_>,
-        before: u64,
+        most: u64,
     ) -> Result<u64, Trouble> {
         fs::create_dir_all(work.join("in")).map_err(storage)?;
         let file = work.join("in").join(wheel.file());
         let (name, title) = (&wheel.name, format!("{} {}", wheel.name, wheel.version));
         // Unpacked and compiled, most packages are four times as large.
-        let want = Want {
-            url: &wheel.url,
-            onward: &[],
-            most: DOWNLOAD - before,
-            sha256: Some(&wheel.sha256),
-            free: self.index().free,
-            times: 5,
-        };
+        let want =
+            Want { url: &wheel.url, onward: &[], most, sha256: Some(&wheel.sha256), free: self.index().free, times: 5 };
         let step = |done, all| tell(Step::Getting { name: title.clone(), from: FROM, done, all });
         fetch::fetch(client, &want, &file, halt, &step).map_err(|miss| {
             const CODES: [&str; 5] =
@@ -695,6 +887,11 @@ impl Shelf {
         self.all().into_iter().map(kept).collect()
     }
 
+    /// Whether a program has any of them right now. Then nobody can remove one.
+    pub fn is_used(&self) -> bool {
+        self.root.is_dir() && Lock::new(&self.at("locks"), "use").is_err()
+    }
+
     pub fn folder(&self) -> &Path {
         &self.root
     }
@@ -821,6 +1018,39 @@ mod tests {
 
     fn wants(names: &[&str]) -> Vec<Requirement> {
         names.iter().map(|name| Requirement::read(name).unwrap()).collect()
+    }
+
+    /// What comes without a question is counted for each question, in every process, and it never fills the disk.
+    #[test]
+    fn what_everybody_uses_comes_by_itself_only_in_small_amounts() {
+        let scratch = Scratch::new("common");
+        let shelf = &scratch.0;
+        let plan = |names: &[&str]| shelf.plan(&wants(names), false).unwrap();
+        let is_common = |question: &str, names: &[&str]| shelf.is_common(question, &plan(names));
+        assert!(is_common("r1", &["scipy"]) && is_common("r1", &["matplotlib", "pandas", "sympy"]));
+        // Familiar and common are two things, and a wish for a version changes nothing.
+        assert!(is_common("r1", &["numpy==2.6.0"]));
+        for other in ["networkx", "scikit-learn", "nobody-knows"] {
+            assert!(!is_common("r1", &[other]) && !is_common("r1", &["numpy", other]), "{other}");
+        }
+        fs::create_dir_all(shelf.at("new")).unwrap();
+        shelf.take("r1", 60_000_000).unwrap();
+        shelf.take("r1", 50_000_000).unwrap();
+        assert_eq!((shelf.taken("r1"), shelf.taken("r2")), (110_000_000, 0));
+        assert!(!is_common("r1", &["scipy"]) && is_common("r1", &["sympy"]) && is_common("r2", &["scipy"]));
+        // Another process reads the same.
+        let other = Shelf::new(shelf.install.clone(), shelf.root.parent().unwrap());
+        assert!(!other.is_common("r1", &plan(&["scipy"])));
+        // What was unpacked before counts as well, and only what comes by itself.
+        scratch.put(&wheel("networkx", "3.6"), 5_000_000_000);
+        assert!(is_common("r2", &["scipy"]));
+        scratch.put(&wheel("pandas", "3.1"), 900_000_000);
+        assert!(!is_common("r2", &["scipy"]) && is_common("r2", &["mpmath"]));
+        // And so does the room that has to stay free.
+        let mut install = Install::new(shelf.install.helper.clone(), shelf.install.runtime.clone(), [0; 32]);
+        install.index = Index { free: u64::MAX / 2, ..shelf.index().clone() };
+        let other = Shelf::new(Arc::new(install), shelf.root.parent().unwrap());
+        assert!(!other.is_common("r2", &plan(&["mpmath"])));
     }
 
     /// Two Lemmas, or two of these, read and write the same file at the same moment.

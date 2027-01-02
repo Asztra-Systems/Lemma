@@ -495,7 +495,7 @@ fn a_pause_that_brings_nothing_does_not_go_on_forever() {
         let id = format!("s{number}");
         whole([search(0, &id, "x"), found(1, &id, &["https://example.org/a"])].concat(), "pause_turn")
     });
-    let control = Control::new(false, Limits { requests: 12, ..Limits::standard(false) });
+    let control = Control::new(false, Limits { requests: Some(12), ..Limits::standard(false) });
     control.set_web(Web::Live);
     let (outcome, _) = ask(&mut provider(&server), &mut Conversation::default(), &control);
     assert_ne!(outcome.reason, Reason::Answered);

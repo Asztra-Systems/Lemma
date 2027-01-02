@@ -149,7 +149,13 @@ impl Desk {
         let begun = std::thread::Builder::new().spawn(move || {
             let progress = Progress::new(desk.outbox.clone(), json!({"chore": chore, "op": op}));
             let halt = Halt::with(&cancel);
-            let work = || work(&halt, &|step| progress.step(&step));
+            let has_heard = desk.can("acquisition");
+            let tell = |step| {
+                if has_heard || step != Step::Waiting {
+                    progress.step(&step);
+                }
+            };
+            let work = || work(&halt, &tell);
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(Err(failed("internal")));
             let mut event = json!({"event": "done", "chore": chore, "op": op});
             match done {

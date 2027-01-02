@@ -100,6 +100,8 @@ pub struct Traits {
     pub tools: bool,
     /// It can search the web at its provider. Missing if nobody has said anything about that.
     pub web: Option<bool>,
+    /// It takes pictures. The same holds here.
+    pub images: Option<bool>,
 }
 
 impl Traits {

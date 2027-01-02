@@ -29,7 +29,7 @@ use crate::connect::{Accounts, Connection, Pick};
 use crate::engine::{self, Clock, Control, Conversation, Event, Job, Limits, Outcome};
 use crate::price;
 use crate::provider::Vendor;
-use crate::store::{Party, Refusal, Store, word};
+use crate::store::{Count, Party, Refusal, Store, word};
 use crate::turn::{Idle, Reason};
 use crate::workspace;
 
@@ -106,7 +106,7 @@ struct Start {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bounds {
-    requests: Option<u32>,
+    requests: Option<Count>,
     seconds: Option<u64>,
     #[serde(default, deserialize_with = "amount")]
     dollars: Option<i64>,
@@ -123,11 +123,11 @@ fn amount<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<i64>, D:
 fn limits(persist: bool, bounds: Option<Bounds>) -> Option<Limits> {
     let mut limits = Limits::standard(persist);
     if let Some(Bounds { requests, seconds, dollars }) = bounds {
-        limits.requests = requests.unwrap_or(limits.requests);
+        limits.requests = requests.map_or(limits.requests, Count::most);
         limits.time = seconds.map(Duration::from_secs).or(limits.time);
         limits.cost = dollars;
     }
-    (limits.requests > 0 && limits.time != Some(Duration::ZERO)).then_some(limits)
+    (limits.requests != Some(0) && limits.time != Some(Duration::ZERO)).then_some(limits)
 }
 
 /// Whether the same command can work a little later.
@@ -671,7 +671,9 @@ impl Session {
 
     fn start(self: &Arc<Self>, start: Start) {
         let id = start.id.clone();
-        let Some(limits) = limits(start.persist, start.limits) else {
+        let limits = limits(start.persist, start.limits);
+        // Nothing here is saved, and only a saved question can go on after a limit.
+        let Some(limits) = limits.filter(|limits| limits.requests.is_some()) else {
             return self.refuse(Some(&id), "invalid_request");
         };
         let auth = start.auth.as_deref().or(self.host.auth_methods.first().copied());

@@ -141,9 +141,10 @@ impl Compute {
         let ready = match wanted.packages.is_empty() {
             true => None,
             false => {
-                let ready = match self.shelf.prepare(&wanted.packages, halt, &|step| self.tell(step)) {
+                let ready = match self.shelf.prepare(&wanted.packages, &work.leave, halt, &|step| self.tell(step)) {
                     Ok(ready) => ready,
                     Err(trouble) if trouble.code == "stopped" && work.is_put_off() => return None,
+                    Err(trouble) if self.asks_again(work, &trouble) => return None,
                     Err(trouble) => {
                         self.heed(trouble.code);
                         return served(before(&trouble), printed);
@@ -262,7 +263,18 @@ impl Compute {
         });
         let has_inputs = !wanted.inputs.is_empty() || wanted.project.is_some();
         let Wanted { code, seconds, memory, .. } = wanted;
-        Waiting { who: None, about, language: "Python", code, seconds, memory, has_inputs, is_own: false, notes }
+        Waiting {
+            who: None,
+            about,
+            language: "Python",
+            code,
+            seconds,
+            memory,
+            has_inputs,
+            is_own: false,
+            notes,
+            getting: super::Getting::default(),
+        }
     }
 }
 

@@ -13,7 +13,7 @@ use crate::engine::Limits;
 use crate::helper::Delegation;
 use crate::price;
 use crate::provider::{Traits, Vendor};
-use crate::store::More;
+use crate::store::{Count, More};
 use crate::vault;
 use crate::web::Web;
 use crate::workspace::Permission;
@@ -83,6 +83,7 @@ pub struct Preset {
 impl Default for Preset {
     fn default() -> Self {
         let Limits { requests, time, .. } = Limits::standard(true);
+        let requests = requests.unwrap_or_default();
         Self { seconds: time.unwrap_or_default().as_secs(), requests, dollars: Some("2.00".into()) }
     }
 }
@@ -94,7 +95,7 @@ impl Preset {
         let seconds = Some(self.seconds).filter(|seconds| (1..=DAY).contains(seconds)).unwrap_or(usual.seconds);
         let cost = |dollars: &Option<String>| dollars.as_deref().map(str::trim).and_then(price::amount);
         Limits {
-            requests: if self.requests > 0 { self.requests } else { usual.requests },
+            requests: Some(if self.requests > 0 { self.requests } else { usual.requests }),
             time: Some(Duration::from_secs(seconds)),
             cost: if self.dollars.is_some() { cost(&self.dollars).or_else(|| cost(&usual.dollars)) } else { None },
         }
@@ -129,7 +130,7 @@ pub fn more(words: &str) -> Option<More> {
         } else if let Some(time) = duration(word) {
             more.time = Some(time);
         } else {
-            more.requests = Some(word.parse().ok().filter(|requests| *requests > 0)?);
+            more.requests = Some(Count::Of(word.parse().ok().filter(|requests| *requests > 0)?));
         }
     }
     Some(more)
@@ -218,7 +219,8 @@ impl Choice {
         let known = (vendor.facts().traits)(&self.model);
         match self.traits.clone() {
             Some(said) => {
-                Traits { context: said.context.or(known.context), output: said.output.or(known.output), ..said }
+                let (context, output) = (said.context.or(known.context), said.output.or(known.output));
+                Traits { context, output, images: said.images.or(known.images), ..said }
             }
             None => known,
         }
@@ -342,9 +344,9 @@ mod tests {
     #[test]
     fn whoever_adds_something_says_exactly_what() {
         let minutes = |minutes: u64| Some(Duration::from_secs(minutes * 60));
-        let all = More { requests: Some(10), time: minutes(15), cost: Some(2 * price::DOLLAR) };
+        let all = More { requests: Some(Count::Of(10)), time: minutes(15), cost: Some(2 * price::DOLLAR) };
         assert_eq!((more("15m 10 $2"), more(" $2  10 15m")), (Some(all), Some(all)));
-        assert_eq!(more("5"), Some(More { requests: Some(5), ..More::default() }));
+        assert_eq!(more("5"), Some(More { requests: Some(Count::Of(5)), ..More::default() }));
         assert_eq!(more(""), Some(More::default()));
         for words in ["0", "-1", "$0", "$off", "default", "25h", "10 more", "2$"] {
             assert_eq!(more(words), None, "{words}");
@@ -355,7 +357,7 @@ mod tests {
     fn what_persist_may_use_is_changed_word_by_word() {
         let usual = Preset::default();
         let limits = |requests, minutes: u64, dollars: Option<i64>| Limits {
-            requests,
+            requests: Some(requests),
             time: Some(Duration::from_secs(minutes * 60)),
             cost: dollars.map(|dollars| dollars * price::DOLLAR),
         };

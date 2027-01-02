@@ -53,7 +53,7 @@ fn resume(world: &World, id: &str) -> Desk {
 }
 
 /// Makes a new file as version 5 of it was.
-pub const LIKE_5: &str = "DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper; DROP TRIGGER unsearched; \
+pub const LIKE_5: &str = "DROP TABLE picture; ALTER TABLE run DROP COLUMN unlimited; DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper; DROP TRIGGER unsearched; \
     ALTER TABLE dispatch DROP COLUMN web; ALTER TABLE dispatch DROP COLUMN looked; \
     ALTER TABLE conversation DROP COLUMN sealed; PRAGMA user_version = 5";
 

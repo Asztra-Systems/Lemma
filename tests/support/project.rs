@@ -3,6 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use aws_lc_rs::digest::{SHA256, digest};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use lemma::compute::hex;
 use serde_json::{Value, json};
 
 /// The most bytes that this host gives out at once, whatever it is asked for.
@@ -18,6 +21,7 @@ pub struct Project {
     /// Each with the ID of the kept file that it was made from.
     pub figures: BTreeMap<String, String>,
     pub lean_session: u32,
+    pub papers: BTreeMap<String, Paper>,
     pub builds: Vec<Build>,
     /// The user decides when something is built.
     pub is_manual: bool,
@@ -27,6 +31,37 @@ pub struct Project {
     pub operations: BTreeMap<String, Value>,
     /// What has really changed something, in order.
     pub effects: Vec<String>,
+}
+
+/// A PDF file or a picture, as its host knows it.
+pub struct Paper {
+    pub name: String,
+    pub role: &'static str,
+    pub state: &'static str,
+    pub revision: u32,
+    /// What is printed there as the number, what is known about the page, and its words.
+    pub pages: Vec<(&'static str, &'static str, String)>,
+    /// How wide each picture of it is.
+    pub width: u32,
+}
+
+impl Paper {
+    pub fn new(name: &str, pages: &[(&'static str, &'static str, &str)]) -> Self {
+        let pages = pages.iter().map(|(label, state, text)| (*label, *state, (*text).to_owned())).collect();
+        Self { name: name.into(), role: "paper", state: "ready", revision: 1, pages, width: 600 }
+    }
+
+    pub fn revision(&self) -> String {
+        format!("pdf-{}", self.revision)
+    }
+}
+
+/// A picture of this size, as far as anybody looks who does not open it. What follows its head is different for each.
+pub fn picture(width: u32, height: u32, more: &str) -> Value {
+    let head = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    let bytes = [&head[..], &width.to_be_bytes(), &height.to_be_bytes(), b"\x08\x02\0\0\0", more.as_bytes()].concat();
+    json!({"media": "image/png", "sha256": hex(digest(&SHA256, &bytes).as_ref()), "bytes": bytes.len(),
+        "data": BASE64_STANDARD.encode(bytes)})
 }
 
 #[derive(Default)]
@@ -189,6 +224,7 @@ impl Project {
             artifacts: BTreeMap::new(),
             figures: BTreeMap::new(),
             lean_session: 1,
+            papers: BTreeMap::new(),
             builds: Vec::new(),
             is_manual: false,
             is_revoked: false,
@@ -387,6 +423,71 @@ impl Project {
                 let end = floor(text, start + PIECE);
                 completed(json!({"artifact": word("artifact"), "media": "text/plain", "from": "x1", "start": start,
                     "end": end, "total": text.len(), "text": &text[start..end]}))
+            }
+            "list_papers" => {
+                let after = word("after");
+                let show = |(document, paper): (&String, &Paper)| {
+                    json!({"document": document, "name": paper.name, "role": paper.role, "state": paper.state,
+                        "pages": paper.pages.len(), "title": format!("About {}", paper.name)})
+                };
+                let mut papers: Vec<_> = self.papers.iter().filter(|(name, _)| **name > after).map(show).collect();
+                let is_all = papers.len() <= 200;
+                papers.truncate(200);
+                let next = papers.last().map(|paper| paper["document"].clone()).filter(|_| !is_all);
+                let mut result = json!({"papers": papers});
+                next.into_iter().for_each(|next| result["next"] = next);
+                completed(result)
+            }
+            "search_papers" => {
+                let (mut matches, mut unread, mut searched) = (Vec::new(), Vec::new(), 0);
+                let query = word("query").to_lowercase();
+                for (document, paper) in self.papers.iter().filter(|(known, _)| name.is_empty() || **known == name) {
+                    if paper.state != "ready" {
+                        unread.push(json!({"document": document, "name": paper.name, "why": paper.state}));
+                        continue;
+                    }
+                    searched += 1;
+                    for (number, (label, state, text)) in (1..).zip(&paper.pages) {
+                        if *state == "scan" {
+                            unread.push(json!({"document": document, "name": paper.name, "page": number,
+                                "why": "only a picture"}));
+                        } else if text.to_lowercase().contains(&query) {
+                            matches.push(json!({"document": document, "name": paper.name, "page": number,
+                                "revision": paper.revision(), "label": label, "text": text}));
+                        }
+                    }
+                }
+                completed(json!({"matches": matches, "searched": searched, "unread": unread}))
+            }
+            "read_pages" | "view_page" => {
+                let Some(paper) = self.papers.get(&name) else { return refused("not_found") };
+                if !["", &*paper.revision()].contains(&&*word("revision")) {
+                    return refused("outdated");
+                }
+                let number = |name: &str| arguments[name].as_u64().unwrap() as usize;
+                if request["tool"] == "view_page" {
+                    let (page, width) = (number("page"), paper.width);
+                    if page > paper.pages.len() {
+                        return refused("not_found");
+                    }
+                    let more = format!("{name} {page} {}", paper.pages[page - 1].2);
+                    return completed(json!({"document": name, "name": paper.name, "revision": paper.revision(),
+                        "page": page, "width": width, "height": 800, "image": picture(width, 800, &more)}));
+                }
+                if number("first") > paper.pages.len() {
+                    return refused("not_found");
+                }
+                let pages = (1..).zip(&paper.pages).skip(number("first") - 1).take(8);
+                let pages = pages.take_while(|(page, _)| *page <= number("last"));
+                let show = |(page, (label, state, text)): (usize, &(&str, &str, String))| {
+                    let mut page = json!({"page": page, "label": label, "state": state});
+                    if !text.is_empty() {
+                        page["text"] = text.as_str().into();
+                    }
+                    page
+                };
+                completed(json!({"document": name, "name": paper.name, "revision": paper.revision(),
+                    "total": paper.pages.len(), "pages": pages.map(show).collect::<Vec<_>>()}))
             }
             other => panic!("nobody has offered {other}"),
         }

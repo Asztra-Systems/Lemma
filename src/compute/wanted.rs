@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 
+use super::plan::Plan;
 #[cfg(windows)]
 use super::sandbox::{Desk, Stop};
 #[cfg(windows)]
@@ -73,6 +74,12 @@ impl Requirement {
             text[..end].replace('+', "p") + &text[end..]
         };
         Self::read_all(&texts.iter().map(plain).collect::<Vec<_>>())
+    }
+
+    /// The only version that will do, if there is one.
+    pub fn exactly(&self) -> Option<String> {
+        let version = self.rules.iter().find_map(|rule| rule.strip_prefix("=="))?;
+        (!version.ends_with(".*")).then(|| version.to_owned())
     }
 
     /// Any version will do.
@@ -320,6 +327,8 @@ pub enum Step {
     Running(&'static str),
     /// One of Lemma's own checkers looks at files.
     Checking,
+    /// Another session has something running, or is getting something. This one comes after it.
+    Waiting,
 }
 
 impl Step {
@@ -336,6 +345,7 @@ impl Step {
             Self::Compiling(language) => json!({"step": "compiling", "language": language}),
             Self::Running(language) => json!({"step": "running", "language": language}),
             Self::Checking => json!({"step": "checking"}),
+            Self::Waiting => json!({"step": "waiting"}),
         }
     }
 
@@ -351,7 +361,7 @@ impl Step {
                 let files = if *all == 1 { "one file".into() } else { format!("{all} files") };
                 Some(format!("Compiling the source code of {name}, {files}. Ctrl+C stops."))
             }
-            Self::Getting { .. } | Self::Unpacking | Self::Building { .. } => None,
+            Self::Getting { .. } | Self::Unpacking | Self::Building { .. } | Self::Waiting => None,
             Self::Compiling(language) => Some(format!("Compiling {language}. Ctrl+C stops.")),
             Self::Running(language) => Some(format!("Running {language}. Ctrl+C stops.")),
             Self::Checking => Some("Checking. Ctrl+C stops.".into()),
@@ -367,11 +377,18 @@ pub struct Trouble {
     pub more: String,
     /// What pip has said about it. That can have words in it of whoever has published a package.
     pub said: String,
+    /// What would really come, if that is more than somebody has agreed to.
+    pub plan: Option<Box<Plan>>,
 }
 
 impl Trouble {
     pub fn new(code: &'static str) -> Self {
-        Self { code, more: String::new(), said: String::new() }
+        Self { code, more: String::new(), said: String::new(), plan: None }
+    }
+
+    /// Nothing of this was downloaded, and somebody has to see it first.
+    pub fn beyond(plan: Plan) -> Self {
+        Self { plan: Some(Box::new(plan)), ..Self::new("acquire_more") }
     }
 
     pub fn with(self, more: impl Into<String>) -> Self {

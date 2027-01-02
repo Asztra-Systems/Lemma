@@ -130,7 +130,7 @@ fn results_name_their_calls_in_whatever_order_they_arrive() {
     let ids: Vec<_> = first.calls.iter().map(|call| call.id.clone()).collect();
     items.push(Item::Model(first.replay));
     for id in ids.iter().rev() {
-        items.push(Item::Result { call: id.clone(), output: format!("of {id}"), failed: false });
+        items.push(Item::Result { call: id.clone(), output: format!("of {id}"), failed: false, picture: None });
     }
     assert_eq!(sample(&items).text, "Done.");
     let mut results = Dialect::Responses.results(&server.received()[1].json());

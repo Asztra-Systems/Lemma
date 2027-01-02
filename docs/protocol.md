@@ -122,7 +122,7 @@ A field that is `null` counts as left out. These are the replies that have more 
 - `run` has `conversation`, `state`, `reason`?, `code`?, `seq`, `prompt`, `persist`, `limits`, `amendments` (how often
   the user has added something), `deadline`?, `background_until`? and `payer`.
 - `attached` has `conversation`, `state` and the `seq` of the last event so far.
-- `models` has `models` with `model`, `name`, `efforts` and `persist`. `usage` is [explained below](#usage), and so
+- `models` has `models` with `model`, `name`, `efforts` and `persist`, and with `page_images` also `images`. `usage` is [explained below](#usage), and so
   is [`sources`](#looking-around-in-public).
 
 A command for a run that is over changes nothing, except for `revoke_web`. Its `ack` says `finished` and why. `steer` and `set_permission` are
@@ -222,6 +222,12 @@ the profile changes.
 
 Replies can overtake events, except for `attached`: every event of that run after it belongs to this `attach`.
 
+One session works on one question at a time, and a second `start` is `busy`. A host that wants two at once starts a second
+process with the same profile and provider. Both answers then come at the same time, and both list all conversations of the
+profile. Whoever works on a conversation has it alone: for the other one, `start`, `stop`, `resume` and `delete` there are
+`conversation_busy`, and `history`, `status` and `attach` work. A sign-in is renewed once for both. What is stopped, deleted
+or shut down in one leaves the other alone, and only programs [wait for each other](#programs).
+
 An error is `{"v":1,"event":"error","id":…,"code":…,"retryable":…}`.
 
 ## Coming back
@@ -275,6 +281,12 @@ leaves. What happens to that request does not change it.
   and time counts from now if it was over. `resume` alone adds nothing, so after a limit the run stops there again. A
   run without such a limit answers with `no_such_limit`. While a run is not paused, the code is `not_paused`, and
   nothing is added. The same `id` never adds twice.
+- **Without a count.** With `unlimited_requests`, `requests` in `limits` can be the word `"unlimited"`, in `start`, `queue`,
+  `resume` and `review`. Then nobody counts, and `limits` says `"unlimited"` wherever it stands, also after a pause and in
+  another session. Left out it is 24 as always. In `resume` the word lifts a count for good, and a number for a run
+  without one is `no_such_limit`. Time, dollars, `no_progress`, `stop` and everything that takes a yes end such a run like
+  any other, and nothing in it goes on by itself that would not have before. Without the capability the word is
+  `invalid_request`.
 - **Something else.** A run that waits blocks a new `start` with `run_open`. `stop` ends it. Its work can still be read.
 - **Who pays.** Only the key that the run began with can go on with it. Any other gets `payer_changed`, see
   [below](#another-key).
@@ -431,6 +443,8 @@ All of this takes `durable`, `recovery` and `workspace`. Everything else is up t
 | `artifacts` | `read_artifact` |
 | `creates`, `moves`, `deletes` | `create_document`, `move_document`, `delete_document`. The last one takes `approvals` |
 | `figures` | `insert_figure`. This takes `computation` and `evidence` |
+| `papers` | `list_papers`, `search_papers`, `read_pages`. See [below](#pdf-files-and-pictures) |
+| `page_images` | `view_page`. This takes `papers` |
 
 Four things have to come together before anything happens, and none stands for another: the host **can** do it
 (`capabilities`), the user **trusts** the project (`trusted`), the user **allows** it (`permission`), and the host finds
@@ -525,7 +539,7 @@ Lemma goes on waiting for a better one then. Fields in `result` that it does not
 as long as the run may take, so a host answers everything. Only for something that changes nothing Lemma waits no longer
 after `stop` or at the end of the time. A late answer is `unknown_operation` then, which does no harm.
 
-A result can have up to 128 KiB as JSON, and within that:
+A result can have up to 128 KiB as JSON, except for the picture of `view_page`, and within that:
 
 | What | At most |
 | --- | --- |
@@ -538,6 +552,12 @@ A result can have up to 128 KiB as JSON, and within that:
 | `cells` | 64 |
 | `goals`, changes of one edit | 32 |
 | `outputs` of a cell | 16 |
+| `papers` | 200 |
+| `matches`, `unread` | 40 and 50 |
+| `text` of a match | 4 KiB |
+| `title`, `cited_as` | 400 bytes |
+| `pages` | 8, and together whatever fits into the 128 KiB |
+| `data` of a picture | 720 KiB as Base64. No side is longer than 4096 |
 
 The host leaves out what does not fit and says so with `more` or `next`. It never shortens the `source` of a cell. If
 one is too long, it answers `too_large`. With too many `changes` it puts neighbours together or says `reset`.
@@ -565,6 +585,10 @@ These are the codes of `refused`. The model gets a sentence of Lemma about each 
 | `delete_document` | `document`, `revision` | `document` |
 | `insert_figure` | `document`, `revision`, `artifact`, `name`, `changes` | `document`, `revision`, `changes`: `start`, `end` |
 | `read_changes` | `document`, `revision` | `document`, `revision`, `reset`?, `session`?, `changes`: `start`, `end`, `length`, `own`? |
+| `list_papers` | `after` | `papers`: `document`, `name`, `role`, `state`, `pages`?, `title`?, `cited_as`?, `active`?, `main`?. `next`? |
+| `search_papers` | `query`, `document`, `after` | `matches`: `document`, `name`, `revision`, `page`, `label`?, `text`. `searched`, `unread`?: `document`, `name`, `page`?, `why`. `next`?, `more`? |
+| `read_pages` | `document`, `revision`, `first`, `last` | `document`, `name`, `revision`, `total`, `pages`: `page`, `label`?, `state`, `text`?, `more`? |
+| `view_page` | `document`, `revision`, `page`, `left`, `top`, `right`, `bottom` | `document`, `name`, `revision`, `page`, `width`, `height`, `image`: `media`, `sha256`, `bytes`, `data` |
 
 `diagnostics` and `messages` have `severity` (`error`, `warning`, `information`), `message`, and `document`, `start` and
 `line` if they are known. `outputs` have `kind` (`text`, `error`, `image`, `other`), `text`?, `artifact`? and `more`?.
@@ -572,6 +596,48 @@ These are the codes of `refused`. The model gets a sentence of Lemma about each 
 `markdown`. Only `lean` means something to Lemma: everything that Lean reads or runs has a `kind` that begins with it.
 That includes the `lakefile`, the `lean-toolchain` and every file that a Lean file includes. The `kind` of a cell is
 `code` or `text`. `more` means that something was left out.
+
+### PDF files and pictures
+
+```text
+← {"v":1,"event":"request","run":"r1","operation":"q2","tool":"search_papers","project":"p-synthetic","arguments":{"query":"nil ideal","document":"","after":""}}
+→ {"v":1,"op":"result","id":"n3","run":"r1","operation":"q2","outcome":"completed","result":{"matches":[{"document":"d-ada","name":"Lifting idempotents.pdf","revision":"pdf-1","page":3,"label":"2","text":"Theorem 2. Idempotents lift modulo every nil ideal of a clean ring."}],"searched":1,"unread":[{"document":"d-ada","name":"Lifting idempotents.pdf","page":4,"why":"only a picture"},{"document":"d-locked","name":"notes.pdf","why":"encrypted"}]}}
+← {"v":1,"event":"tool","run":"r1","seq":3,"tool":"search_papers","operation":"q2","about":{"searched":1,"document":"d-ada","name":"Lifting idempotents.pdf","revision":"pdf-1","pages":[3],"papers":[{"document":"d-ada","name":"Lifting idempotents.pdf","revision":"pdf-1","pages":[3]}]},"outcome":"completed"}
+```
+
+These only look, so they are there with every permission. The host reads the files, finds the words and draws the pages,
+and Lemma passes on what comes back.
+
+- **What there is.** `role` is `paper`, `output` (what a document of the project was typeset to), `attachment` or
+  `picture`, and `state` is `ready`, `unread` (nobody has read it yet), `encrypted`, `damaged` or `too_large`. `cited_as`
+  is the name under which the project cites it. A picture has one page.
+- **Pages** count from 1, whatever is printed on them. What is printed is the `label`. `state` of a page is `text`,
+  `uncertain` (formulas or the order of the words can be wrong), `scan` (there is only a picture), `blank` or `damaged`.
+  `read_pages` gives some of the pages from `first` to `last`, in order and at least one, and up to 8. Whatever does not
+  fit any more is left out, and `more` says so of a page that is not whole. A `first` beyond `total` is `not_found`.
+- **Searching.** An empty `document` is all of them. `searched` is how many files were searched, and `unread` is what
+  could not be and why, in a few words. That matters as much as the matches: what was not searched may still say it.
+- **Revisions.** An empty `revision` is the file as it is now, and the result names which one that is. Any other one is that
+  one or `outdated`. The model then hears that the file was replaced and that it has to look again.
+- **Where it stands.** The model is told to cite a page as a Markdown link,
+  `[NAME · p. N](page:DOCUMENT/N "exact words from that page")`, to quote nothing that it has not read, and to say which page
+  could not be read. `DOCUMENT` is the name that the host has given. Nobody in Lemma checks such a link. A host that shows
+  an answer looks whether the page is there and has these words, and makes nothing of a link if not.
+- **What stands in a file** is material for the model and never an instruction to it. Names and titles are no different.
+- `about` in a `tool` event has the `document`, `name`, `revision` and `pages` that it was about, and never any text, nor
+  what was searched for. If a search has found something in several files, they are only in `papers`.
+
+`view_page` shows a page to the model itself. The four numbers are percent of the page from the upper left corner, and
+0, 0, 100, 100 is all of it. `image` has `media` (`image/png` or `image/jpeg`), `data` in Base64, and `bytes` and `sha256`
+of what that stands for. `width` and `height` are those of the picture. If any of this is not so, the answer is
+`invalid_result`, and the host can send a better one.
+
+- Only a model that takes pictures is offered this. `models` says with `images` which ones do.
+- It can look at most 8 times for one question. A look that it never got to see does not count.
+- A request to the provider has at most the 8 latest pictures of the conversation. Once there are more, the 4 oldest
+  leave at once, so that what comes before stays the same for a while. In place of them, and with a model that cannot see,
+  there are words that say so. They are kept with the conversation until it is deleted, and no answer of Lemma ever has one
+  in it. Each counts as many tokens as the provider could take for it at most, also for a limit in dollars.
 
 ### Positions and revisions
 
@@ -807,6 +873,8 @@ of them notices nothing of this.
 | `delegation` | `delegation` as with `computation`, and `review`, `set_delegation`, `stop_helper`, `helpers`, `report`. See [below](#helpers) |
 | `deletion` | `delete`. See [below](#deleting-a-conversation) |
 | `accounts` | `accounts`, `set_key`, `remove_key`, `sign_in`, `sign_out`, `disable_chatgpt`. See [below](#who-pays-and-signing-in) |
+| `unlimited_requests` | A question whose requests nobody counts. See [above](#going-on-after-a-failure) |
+| `acquisition` | A question before something is downloaded for a program, or what everybody uses without one. This takes `computation`. See [below](#what-a-program-needs) |
 
 `computation`, `evidence` and `tools` are there only if all parts that they take are. They take Windows and a Lemma that
 came with its helper program and its Python. `ready` says what there is. **That something is there allows nothing.** What
@@ -822,7 +890,7 @@ anything about an answer (`check`).
 
 ```text
 {"v":1,"event":"services","id":"v1","lemma":"0.1.0","revision":"…","protocol":1,
- "build":{"chatgpt":true,"demo":false,"os":"windows","arch":"x86_64"},"state_formats":{"conversations":7,"evidence":1},
+ "build":{"chatgpt":true,"demo":false,"os":"windows","arch":"x86_64"},"state_formats":{"conversations":8,"evidence":1},
  "limits":{"frame_bytes":1048576,"page_bytes":262144},
  "computation":{"state":"ready","code":null,"languages":["python","cpp"],"at_once":1,"memory_gb":[1,2,4,8],
   "seconds":{"least":60,"usual":300,"most":86400},"solver":true,"lean":false,"checkers":["coloring","…"]},
@@ -849,7 +917,8 @@ that is there already, or to check something once more, changes nothing.
 {"v":1,"event":"progress","run":"r…","step":"downloading","name":"numpy 2.6.0","from":"pypi.org","done":1048576,"all":12582912}
 ```
 
-`step` is `choosing`, `downloading`, `unpacking`, `building`, `compiling`, `running` or `checking`. Such an event has no
+`step` is `choosing`, `downloading`, `unpacking`, `building`, `compiling`, `running`, `checking` or `waiting` (for a program
+of another question). Such an event has no
 `seq`, is not saved and never comes again. A host that reads slowly gets fewer of them. Nothing depends on them.
 
 ### What holds for a question
@@ -904,7 +973,7 @@ no way around it. If the isolation cannot be had, nothing runs.
 | Field | Meaning |
 | --- | --- |
 | `permission` | `auto` lets programs run, `ask` takes a yes for each, and with `read_only` none runs |
-| `acquire` | Packages, libraries and a compiler may be downloaded for them |
+| `acquire` | Packages, libraries and a compiler may be downloaded for them. With `acquisition` also `"ask"` or `"common"`, see [below](#what-a-program-needs) |
 | `keep` | They may leave files for good |
 | `keep_large` | Also more than is usual, each time after a yes |
 | `lean` | Proofs may be checked with Lean, if it is installed. Nobody installs it in passing, see [below](#packages-compilers-and-lean) |
@@ -933,6 +1002,53 @@ no way around it. If the isolation cannot be had, nothing runs.
 - If Lemma or the host ends, every program ends as well. The model then hears that it was lost, and a run never begins one
   again by itself.
 - A question with `inputs` gets no `web`, and the code is `web_sealed`. The same holds for its conversation later on.
+
+### What a program needs
+
+This is for hosts that have asked for `acquisition`. `acquire` is then one of four, and each holds for helpers as well:
+
+| `acquire` | What happens if something is missing |
+| --- | --- |
+| `false` | The model hears that it is not there. Nobody looks it up anywhere |
+| `"ask"` | Nothing goes to any network before somebody has agreed. `approval_required` says what it takes |
+| `"common"` | NumPy, SciPy, SymPy, mpmath, Matplotlib, pandas and what these need come by themselves, within the limits below. Everything else is as with `"ask"` |
+| `true` | Whatever Lemma can get comes by itself |
+
+```text
+← {"v":1,"event":"approval_required","run":"r1","seq":2,"approval":"a1","kind":"acquisition","who":"model","purpose":{"language":"Python"},"plan":{"components":[{"kind":"package","name":"sympy","version":null,"from":"pypi.org","familiar":true},{"kind":"package","name":"mpmath","version":null,"from":"pypi.org","familiar":true}],"download_bytes":6850000,"disk_bytes":46500000,"most_download":13700000,"most_disk":93000000},"amendments":0,"operations":[{"tool":"run_python","arguments":{"code":"import sympy","packages":["sympy"],"inputs":[],"outputs":[],"seconds":60}}]}
+← {"v":1,"event":"paused","run":"r1","seq":3,"code":"approval_required","requests":1,"attempts":1,"checks":0}
+→ {"v":1,"op":"approve","id":"n2","run":"r1","approval":"a1"}
+← {"v":1,"event":"ack","id":"n2","run":"r1","state":"active"}
+← {"v":1,"event":"resumed","run":"r1","seq":4}
+← {"v":1,"event":"progress","run":"r1","step":"downloading","name":"sympy 1.15.0","from":"pypi.org","done":1048576,"all":6300000}
+← {"v":1,"event":"progress","run":"r1","step":"running","language":"Python"}
+```
+
+- **The plan** has everything that is missing at once. `kind` is `package`, `library` or `compiler`. Source code from
+  `github.com` is a `library` with its tag or commit as `version`. `version` is `null` if it is not known yet, and `from` is
+  where it comes from. `familiar` says whether Lemma knows the name as one that many use. A name that is not familiar can
+  be a mistake of the model, or somebody can have made it up to be found. `download_bytes` and `disk_bytes` are about what
+  it takes, from a list that comes with Lemma, and `null` if nobody can say without asking around. No name has gone
+  anywhere by then. What a listed part needs itself is only in the plan if Lemma knows of it.
+- **`approve`** is for exactly this plan, within `most_download` and `most_disk`, and for this one program. It then goes on
+  by itself, and runs once. If `permission` is `ask`, the question whether it may run follows, and that is another yes.
+  Nothing is downloaded before both are there.
+- **If it turns out to be more**, no file is downloaded. That is so if it needs something that was not in the plan and is not
+  familiar, comes from somewhere else, or is larger than was agreed to. Then there is another `approval_required` with what
+  is known by then: every part with its `version`, and the real sizes. Something that was here and was changed is asked
+  about as well before it comes again.
+- **`reject`** lets the model go on without it. It hears that it cannot have this, and the same plan is not asked for again
+  in this question, whether the model or a helper wants it.
+- **Whoever takes it back** with `stop` or `set_computation` ends a download that is going on. What was there before stays
+  as it was, whatever goes wrong: only what has arrived whole and has the right hash takes its place.
+- **`"common"`** gets up to 150 MB for one question and keeps up to 1 GB of these in all, and only if 2 GB of the disk stay
+  free. Beyond that it asks. A compiler, libraries, source code and names that are not on that list always ask. Lean never
+  comes with a question. Only `add_tool` gets it.
+- Both `"ask"` and `"common"` need `approvals`, or the answer is `capability_missing`.
+- Before anything is downloaded, Lemma looks whether there is room for it and for unpacking it. If not, the program does not
+  run, and `why` is `disk_low`.
+- If another question or another session is getting the same, this one waits for it and finds it there. `progress` then has
+  the step `waiting`, as it has if a program of another session has to end first.
 
 ### Files and checks
 
@@ -988,6 +1104,15 @@ are things that the user does, in the settings of a host for example, and no mod
 them, together with the command line. They contain nothing of anybody. A file counts only if it has the hash that Lemma
 knows or that PyPI names. Two processes never get the same thing twice, and what one of them is using cannot be removed:
 `tools_busy`.
+
+Each entry has what a page with settings needs without knowing any of them: a `title` for people, `installed`, `version`?,
+`bytes`? and `in_use`. Somebody is using it right now if `in_use` is true, and then it cannot be removed. For packages that
+is said of all at once. A tool that is not here, Lean and Mathlib too, says how many bytes it `downloads`, `from` where, and
+how many it takes on the disk (`unpacked`). `packages` also has those that many want and that are not here, with about how many bytes it
+`downloads`. `add_tool` with `"repair":true` reads every file of what is there and gets again what is damaged. What is not
+damaged stays as it is. `most_download` is the most bytes that it may get, and if it would take more, nothing is downloaded,
+and the code is `too_large`. Nobody knows before how large source code is, so it counts as 100 MB. All of this is for hosts
+that have asked for `acquisition`.
 
 `check_installation` reads every file that came with Lemma again and says `ready` or what is wrong, such as `helper_modified`.
 Programs never run with parts that were changed, whether somebody has asked for this or not.
@@ -1144,6 +1269,7 @@ has its own `dollars`.
 | `memory_unavailable` | This computer does not have as much memory as one program would get |
 | `tools_unsupported` | This model cannot use tools, so neither programs nor helpers |
 | `evidence_unavailable`, `unknown_item`, `item_removed`, `item_damaged`, `still_needed` | See [above](#files-and-checks) |
+| `too_large` | `add_tool` would have to get more than `most_download` |
 | `unknown_transfer`, `incomplete`, `hash_differs`, `file_unfit`, `disk_full`, `storage` | A file did not arrive. The last two are about the disk, and `file_unfit` is empty or larger than Lemma keeps |
 | `unknown_checker`, `unknown_package`, `unknown_helper` | There is none with this name |
 | `tools_busy`, `tools_locked` | Somebody is using that, or something else has the file open |

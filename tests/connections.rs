@@ -31,6 +31,9 @@ use support::{Host, Scratch, finish, text};
 #[cfg(windows)]
 #[path = "connections/account.rs"]
 mod account;
+#[cfg(windows)]
+#[path = "connections/acquire.rs"]
+mod acquire;
 #[path = "connections/actions.rs"]
 mod actions;
 #[cfg(windows)]
@@ -91,6 +94,8 @@ mod packages;
 #[cfg(windows)]
 #[path = "connections/panels.rs"]
 mod panels;
+#[path = "connections/papers.rs"]
+mod papers;
 #[cfg(windows)]
 #[path = "connections/payers.rs"]
 mod payers;
@@ -123,6 +128,9 @@ mod seams;
 #[cfg(windows)]
 #[path = "connections/second.rs"]
 mod second;
+#[cfg(windows)]
+#[path = "connections/sessions.rs"]
+mod sessions;
 #[cfg(windows)]
 #[path = "connections/sources.rs"]
 mod sources;
@@ -182,6 +190,7 @@ fn run_tests() -> i32 {
     tests.extend(failures::TESTS);
     tests.extend(hosts::TESTS);
     tests.extend(workspace::TESTS);
+    tests.extend(papers::TESTS);
     tests.extend(web::TESTS);
     tests.extend(native::TESTS);
     tests.extend(providers::TESTS);
@@ -201,18 +210,30 @@ fn run_tests() -> i32 {
         claude::TESTS.iter().chain(panels::TESTS).chain(helpers::TESTS).chain(isolated::TESTS).chain(reviews::TESTS),
     );
     #[cfg(windows)]
-    tests.extend(compute::TESTS.iter().chain(folder::TESTS).chain(desktop::TESTS));
+    tests.extend(compute::TESTS.iter().chain(folder::TESTS).chain(desktop::TESTS).chain(sessions::TESTS));
     #[cfg(all(windows, feature = "chatgpt"))]
-    tests.extend(desktop::PLANS);
+    tests.extend(desktop::PLANS.iter().chain(sessions::PLANS));
     #[cfg(windows)]
     match compute::pack() {
         Some(_) => {
             tests.extend(compute::REAL.iter().chain(packages::REAL).chain(artifacts::REAL).chain(evidence::REAL));
-            tests.extend(account::REAL.iter().chain(folder::REAL).chain(desktop::REAL));
+            tests.extend(
+                account::REAL
+                    .iter()
+                    .chain(folder::REAL)
+                    .chain(desktop::REAL)
+                    .chain(acquire::REAL)
+                    .chain(sessions::REAL),
+            );
         }
         None => {
             let count = compute::REAL.len() + packages::REAL.len() + artifacts::REAL.len() + evidence::REAL.len();
-            let count = count + account::REAL.len() + folder::REAL.len() + desktop::REAL.len();
+            let count = count
+                + account::REAL.len()
+                + folder::REAL.len()
+                + desktop::REAL.len()
+                + acquire::REAL.len()
+                + sessions::REAL.len();
             println!("{count} tests need programs that really run, see compute.rs");
         }
     }

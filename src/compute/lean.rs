@@ -758,7 +758,14 @@ impl Compute {
                 let output = Value::Object(output).to_string();
                 // A source that Lean does not accept is work, and so is every next one that is different.
                 let is_work = stage > Stage::Written || time > Duration::ZERO;
-                Done::Served(Reply { event: event.to_string(), output, failed: false, is_work, is_known: !is_new })
+                Done::Served(Reply {
+                    event: event.to_string(),
+                    output,
+                    failed: false,
+                    is_work,
+                    is_known: !is_new,
+                    picture: None,
+                })
             }
         }
     }
@@ -785,6 +792,7 @@ impl Compute {
             has_inputs: false,
             is_own: false,
             notes,
+            getting: super::Getting::default(),
         }
     }
 }

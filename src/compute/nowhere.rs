@@ -46,6 +46,10 @@ impl Compute {
         self
     }
 
+    pub fn follow(&self, _: &str) {
+        match *self {}
+    }
+
     pub fn beside(&self, _: &'static str, _: Vec<String>) -> std::sync::Arc<Self> {
         match *self {}
     }

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
@@ -22,6 +23,7 @@ use crate::engine::{
     Conversation, Dispatch, Draft, Fate, Item, Limits, Mood, Origin, REPORT, Settled, Tool, Usage, Work,
 };
 use crate::os;
+use crate::picture::{self, Media, Picture};
 use crate::price;
 use crate::provider::Traits;
 use crate::turn::{Bound, Reason};
@@ -34,7 +36,7 @@ pub mod helpers;
 use helpers::{FAMILY, HELPING, helping};
 
 /// Each step leads from one version of the schema to the next. What has been released never changes.
-const MIGRATIONS: [&str; 7] = [
+const MIGRATIONS: [&str; 8] = [
     include_str!("store/1.sql"),
     include_str!("store/2.sql"),
     include_str!("store/3.sql"),
@@ -42,6 +44,7 @@ const MIGRATIONS: [&str; 7] = [
     include_str!("store/5.sql"),
     include_str!("store/6.sql"),
     include_str!("store/7.sql"),
+    include_str!("store/8.sql"),
 ];
 /// Marks the file as one of Lemma's.
 const APPLICATION: i64 = 0x4c45_4d41;
@@ -223,10 +226,58 @@ pub struct End<'a> {
     pub evidence: Option<&'a str>,
 }
 
+/// How many requests somebody allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Count {
+    Of(u32),
+    /// As many as it takes. Everything else that ends a question still does.
+    Unlimited,
+}
+
+impl Count {
+    /// How programs say that there is no limit.
+    pub const UNLIMITED: &str = "unlimited";
+
+    pub fn most(self) -> Option<u32> {
+        if let Self::Of(most) = self { Some(most) } else { None }
+    }
+}
+
+impl From<Option<u32>> for Count {
+    fn from(most: Option<u32>) -> Self {
+        most.map_or(Self::Unlimited, Self::Of)
+    }
+}
+
+impl Serialize for Count {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Of(most) => to.serialize_u32(*most),
+            Self::Unlimited => to.serialize_str(Self::UNLIMITED),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Count {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Said {
+            Of(u32),
+            Word(String),
+        }
+        match Said::deserialize(from)? {
+            Said::Of(most) => Ok(Self::Of(most)),
+            Said::Word(word) if word == Self::UNLIMITED => Ok(Self::Unlimited),
+            Said::Word(_) => Err(serde::de::Error::custom("no count")),
+        }
+    }
+}
+
 /// What a question may use in addition to what it has used and may still use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct More {
-    pub requests: Option<u32>,
+    pub requests: Option<Count>,
     pub time: Option<Duration>,
     pub cost: Option<i64>,
 }
@@ -363,8 +414,8 @@ fn saved(row: &Row<'_>) -> rusqlite::Result<Saved> {
 }
 
 const RUN: &str = concat!(
-    "run.key, run.id, conversation.id, prompt, request, status, reason, code, persist, max_requests, \
-    max_time, seq, amendments, generation, ",
+    "run.key, run.id, conversation.id, prompt, request, status, reason, code, persist, \
+    CASE WHEN unlimited = 0 THEN max_requests END, max_time, seq, amendments, generation, ",
     pays!(),
     ", submission, deadline, cap, \
     coalesce(CASE WHEN json_valid(work) THEN json_extract(work, '$.is_native') END, 0), \
@@ -403,9 +454,27 @@ fn run(row: &Row<'_>) -> rusqlite::Result<Run> {
 }
 
 const ITEM: &str = "number, kind, call, body, kind = 'result' AND EXISTS (SELECT 1 FROM failure \
-    WHERE failure.conversation = item.conversation AND failure.number = item.number) FROM item";
+    WHERE failure.conversation = item.conversation AND failure.number = item.number), media, width, height, hash, \
+    conversation FROM item LEFT JOIN picture USING (conversation, number)";
 
-fn item(row: &Row<'_>, tools: &[Tool]) -> Result<(u64, Item), Refusal> {
+/// The picture that belongs to an item. Only the latest come with what they show, because nobody gets to see the others.
+fn kept_picture(db: &Connection, row: &Row<'_>, left: &mut usize) -> Result<Option<Arc<Picture>>, Refusal> {
+    let Some(media) = row.get::<_, Option<String>>(5).map_err(refusal)? else { return Ok(None) };
+    let media = Media::named(&media).ok_or("history_damaged")?;
+    let side = |index| row.get::<_, u32>(index).map_err(refusal);
+    let (width, height) = (side(6)?, side(7)?);
+    let hash: String = row.get(8).map_err(refusal)?;
+    if *left == 0 {
+        return Ok(Some(Arc::new(Picture { media, width, height, hash, data: String::new() })));
+    }
+    *left -= 1;
+    let at = [row.get::<_, i64>(9).map_err(refusal)?, row.get(0).map_err(refusal)?];
+    let sql = "SELECT data FROM picture WHERE conversation = ?1 AND number = ?2";
+    let body: Vec<u8> = db.query_row(sql, at, |row| row.get(0)).map_err(refusal)?;
+    Picture::kept(media, (width, height), hash, &body).map(Arc::new).map(Some).ok_or("history_damaged")
+}
+
+fn item(row: &Row<'_>, tools: &[Tool], picture: Option<Arc<Picture>>) -> Result<(u64, Item), Refusal> {
     let number = row.get::<_, i64>(0).map_err(refusal)?.unsigned_abs();
     let body: String = row.get(3).map_err(refusal)?;
     let item = match row.get_ref(1).map_err(refusal)?.as_str().map_err(damaged)? {
@@ -415,7 +484,7 @@ fn item(row: &Row<'_>, tools: &[Tool]) -> Result<(u64, Item), Refusal> {
         "model" => Item::Model(serde_json::from_str::<Vec<Box<RawValue>>>(&body).map_err(damaged)?),
         _ => {
             let (call, failed) = (row.get(2).map_err(refusal)?, row.get(4).map_err(refusal)?);
-            Item::Result { call, output: body, failed }
+            Item::Result { call, output: body, failed, picture }
         }
     };
     Ok((number, item))
@@ -938,8 +1007,8 @@ impl Store {
         if *more != More::default() {
             allow(&transaction, run.key, more)?;
         }
-        let sql =
-            "SELECT generation, seen, active, deadline, work, max_requests, cap, max_time FROM run WHERE key = ?1";
+        let sql = "SELECT generation, seen, active, deadline, work, CASE WHEN unlimited = 0 THEN max_requests END, cap, \
+            max_time FROM run WHERE key = ?1";
         let read = |row: &Row<'_>| {
             let (generation, since, active, deadline) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
             let time = row.get::<_, Option<i64>>(7)?.map(|time| Duration::from_millis(time.unsigned_abs()));
@@ -1006,7 +1075,7 @@ impl Store {
         let mut rows = list.query(values).map_err(refusal)?;
         let mut text = String::new();
         while let Some(row) = rows.next().map_err(refusal)? {
-            let words = context::words(&item(row, &[])?.1);
+            let words = context::words(&item(row, &[], None)?.1);
             if !words.is_empty() {
                 text += if text.is_empty() { "" } else { "\n\n" };
                 text += &words;
@@ -1078,7 +1147,7 @@ impl Store {
         let mut rows = list.query([conversation.key]).map_err(refusal)?;
         let mut research = Research::default();
         while let Some(row) = rows.next().map_err(refusal)? {
-            let (number, item) = item(row, &[])?;
+            let (number, item) = item(row, &[], None)?;
             research.read(number, &item);
         }
         // What an answer cites can have been found by an earlier request, so this has all of them.
@@ -1112,13 +1181,14 @@ impl Store {
         let sql = format!("SELECT {ITEM} WHERE conversation = ?1 AND number BETWEEN ?2 AND ?3 ORDER BY number DESC");
         let mut list = self.db.prepare(&sql).map_err(refusal)?;
         let mut rows = list.query(params![conversation.key, frame.window as i64, last as i64]).map_err(refusal)?;
-        let (mut items, mut bytes) = (Vec::new(), 0);
+        let (mut items, mut bytes, mut pictures) = (Vec::new(), 0, picture::MOST);
         while let Some(row) = rows.next().map_err(refusal)? {
             bytes += row.get_ref(3).map_err(refusal)?.as_str().map_err(damaged)?.len();
             if bytes > HISTORY_BYTES {
                 break;
             }
-            items.push(item(row, &tools)?.1);
+            let picture = kept_picture(&self.db, row, &mut pictures)?;
+            items.push(item(row, &tools, picture)?.1);
         }
         items.reverse();
         Ok(Conversation::from(last - items.len() as u64, items, mood, frame))
@@ -1135,7 +1205,7 @@ impl Store {
         let mut rows = list.query(params![owned.run, first as i64, last as i64]).map_err(refusal)?;
         let mut items = Vec::new();
         while let Some(row) = rows.next().map_err(refusal)? {
-            items.push(item(row, &[])?);
+            items.push(item(row, &[], kept_picture(&self.db, row, &mut 0)?)?);
         }
         Ok(items)
     }
@@ -1487,13 +1557,31 @@ fn insert(
     }
     let time = limits.time.map(millis);
     let sql = "INSERT INTO run (id, conversation, submission, request, prompt, status, persist, max_requests, \
-        max_time, created, cap) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
+        max_time, created, cap, unlimited) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
     let id = name('r')?;
-    let (status, requests) = (status.word(), limits.requests);
-    let values =
-        params![id, conversation, submission, request, prompt, status, persist, requests, time, now, limits.cost];
+    let (requests, is_unlimited) = counted(limits.requests);
+    let values = params![
+        id,
+        conversation,
+        submission,
+        request,
+        prompt,
+        status.word(),
+        persist,
+        requests,
+        time,
+        now,
+        limits.cost,
+        is_unlimited
+    ];
     db.execute(sql, values).map_err(refusal)?;
     Ok((db.last_insert_rowid(), id))
+}
+
+/// How the store keeps a count: as a number, and whether that does not hold. An earlier version that still has the file open
+/// reads only the number, and then it ends the question too early and never too late.
+fn counted(requests: Option<u32>) -> (u32, bool) {
+    (requests.or(Limits::standard(false).requests).unwrap_or_default(), requests.is_none())
 }
 
 /// Nobody has been asked any of these, so there is nothing to keep about them.
@@ -1581,6 +1669,11 @@ fn append(db: &Connection, conversation: i64, items: &[Item]) -> Result<(), Refu
         if matches!(item, Item::Result { failed: true, .. }) {
             db.execute("INSERT INTO failure VALUES (?1, ?2)", [conversation, number]).map_err(refusal)?;
         }
+        if let Item::Result { picture: Some(one), .. } = item {
+            let Picture { media, width, height, hash, .. } = &**one;
+            let values = params![conversation, number, media.word(), width, height, hash, one.bytes()];
+            db.execute("INSERT INTO picture VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", values).map_err(refusal)?;
+        }
     }
     db.execute("UPDATE conversation SET items = ?2 WHERE key = ?1", [conversation, number]).map(drop).map_err(refusal)
 }
@@ -1639,7 +1732,7 @@ fn dispatch(db: &Connection, run: i64, conversation: i64, sends: &Dispatch, now:
         "{FAMILY} SELECT cap, coalesce(sum(coalesce(cost, reserved)), 0), \
             count(*) FILTER (WHERE state IN ('answered', 'unknown') AND cost IS NULL AND \
                 (reserved IS NULL OR input IS NOT NULL)), \
-            count(dispatch.run) >= max_requests AND (SELECT count(*) FROM family) > 1 \
+            unlimited = 0 AND count(dispatch.run) >= max_requests AND (SELECT count(*) FROM family) > 1 \
         FROM run LEFT JOIN dispatch ON dispatch.run IN (SELECT key FROM family) WHERE run.key = (SELECT key FROM lead)"
     );
     let read = |row: &Row<'_>| {
@@ -1729,12 +1822,14 @@ fn set_persist(db: &Connection, run: i64, on: bool, limits: Option<&Limits>, now
     let sql = "UPDATE run SET cap = min(coalesce(cap, ?2), ?2) WHERE key = ?1 AND ?2 IS NOT NULL";
     db.execute(sql, params![run, limits.cost]).map_err(refusal)?;
     let sql = "UPDATE run SET max_requests = CASE max_requests WHEN ?5 THEN ?4 ELSE max_requests END, \
+        unlimited = CASE max_requests WHEN ?5 THEN unlimited OR ?6 ELSE unlimited END, \
         deadline = CASE WHEN seen IS NOT NULL THEN max(seen, ?2) + ?3 END, \
         max_time = CASE WHEN seen IS NULL THEN ?3 END WHERE key = ?1 AND deadline IS NULL AND max_time IS NULL";
     let time = limits.time.unwrap_or(Limits::PERSIST_TIME).as_millis() as i64;
     // Whoever has set another number than the usual one has meant it.
-    let usual = Limits::standard(false).requests;
-    db.execute(sql, params![run, now, time, limits.requests, usual]).map(drop).map_err(refusal)
+    let (usual, _) = counted(Limits::standard(false).requests);
+    let (requests, is_unlimited) = counted(limits.requests);
+    db.execute(sql, params![run, now, time, requests, usual, is_unlimited]).map(drop).map_err(refusal)
 }
 
 fn receive(db: &Connection, run: i64, receipt: Option<&Receipt>) -> Result<(), Refusal> {
@@ -1785,14 +1880,15 @@ pub fn provisional(draft: Draft) -> Value {
     json!({"attempt": draft.attempt, "complete": draft.is_whole})
 }
 
-/// The limits of a run, as programs see them.
 /// The version of the schema, for whoever has to know whether another Lemma can read it.
 pub fn format() -> usize {
     MIGRATIONS.len()
 }
 
+/// The limits of a run, as programs see them.
 pub fn bounds(limits: &Limits) -> Value {
-    let mut bounds = json!({"requests": limits.requests, "seconds": limits.time.map(|time| time.as_secs())});
+    let mut bounds =
+        json!({"requests": Count::from(limits.requests), "seconds": limits.time.map(|time| time.as_secs())});
     if let Some(cost) = limits.cost {
         bounds["dollars"] = price::bare(cost).into();
     }
@@ -1802,28 +1898,39 @@ pub fn bounds(limits: &Limits) -> Value {
 /// Lets a run use more than before, beginning with what it has used or may have used.
 fn allow(db: &Connection, run: i64, more: &More) -> Result<(), Refusal> {
     let sql = format!(
-        "{FAMILY} SELECT max_requests, deadline, cap, seen, \
+        "{FAMILY} SELECT CASE WHEN unlimited = 0 THEN max_requests END, deadline, cap, seen, \
             (SELECT count(*) FROM dispatch WHERE run IN (SELECT key FROM family)), \
             (SELECT coalesce(sum(coalesce(cost, reserved)), 0) FROM dispatch WHERE run IN (SELECT key FROM family)) \
             FROM run WHERE key = ?1"
     );
     let read = |row: &Row<'_>| {
-        let (requests, deadline, cap) = (row.get::<_, u32>(0)?, row.get::<_, Option<i64>>(1)?, row.get(2)?);
+        let (requests, deadline, cap) = (row.get::<_, Option<u32>>(0)?, row.get::<_, Option<i64>>(1)?, row.get(2)?);
         Ok((requests, deadline, cap, row.get::<_, i64>(3)?, row.get::<_, u32>(4)?, row.get::<_, i64>(5)?))
     };
     let (requests, deadline, cap, now, used, spent): (_, _, Option<i64>, _, _, _) =
         db.query_row(&sql, [run], read).map_err(refusal)?;
     // Where there is no limit, there is nothing that could be more.
+    let counts_more = matches!(more.requests, Some(Count::Of(_)));
     if more.time.is_some() && deadline.is_none() || more.cost.is_some() && cap.is_none() {
         return Err("no_such_limit");
     }
-    let requests = more.requests.map_or(requests, |more| requests.max(used).saturating_add(more));
+    if counts_more && requests.is_none() {
+        return Err("no_such_limit");
+    }
+    let requests = match more.requests {
+        Some(Count::Of(more)) => requests.map(|requests| requests.max(used).saturating_add(more)),
+        Some(Count::Unlimited) => None,
+        None => requests,
+    };
+    let (requests, is_unlimited) = counted(requests);
     let time = more.time.map(millis);
     let deadline = deadline.map(|end| time.map_or(end, |time| end.max(now).saturating_add(time)));
     // Somebody can have lowered it since, to less than what has been spent.
     let cap = cap.map(|cap| more.cost.map_or(cap, |more| cap.max(spent).saturating_add(more)));
-    let sql = "UPDATE run SET max_requests = ?2, deadline = ?3, cap = ?4, max_time = max_time + ?5 WHERE key = ?1";
-    db.execute(sql, params![run, requests, deadline, cap, time.unwrap_or(0)]).map(drop).map_err(refusal)
+    let sql = "UPDATE run SET max_requests = ?2, deadline = ?3, cap = ?4, max_time = max_time + ?5, unlimited = ?6 \
+        WHERE key = ?1";
+    let values = params![run, requests, deadline, cap, time.unwrap_or(0), is_unlimited];
+    db.execute(sql, values).map(drop).map_err(refusal)
 }
 
 /// A century is as good as no end, and still leaves room to calculate with.

@@ -411,6 +411,12 @@ pub struct Absent {
     pub name: &'static str,
     pub title: String,
     pub way: String,
+    /// How people know the place that it comes from.
+    pub from: &'static str,
+    /// So many bytes come from there.
+    pub download: u64,
+    /// So many does it take here.
+    pub unpacked: u64,
 }
 
 /// What is missing of all this. Nothing but `lemma tools add` ever gets any of it.
@@ -420,8 +426,9 @@ pub fn absent(depot: &Depot, install: &Install) -> Vec<Absent> {
         format!("{} to download from {from}, {} on the disk: `lemma tools add {name}`", size(download), size(unpacked))
     };
     if !depot.has(&LEAN) {
-        let way = way(LEAN.from, LEAN.download(), LEAN.unpacked, LEAN.name);
-        absent.push(Absent { name: LEAN.name, title: LEAN.title.into(), way });
+        let (from, download, unpacked) = (LEAN.from, LEAN.download(), LEAN.unpacked);
+        let way = way(from, download, unpacked, LEAN.name);
+        absent.push(Absent { name: LEAN.name, title: LEAN.title.into(), way, from, download, unpacked });
     }
     let has_some = depot.all().iter().any(|(_, about)| is_layer(about));
     // Without a part of it nobody has to look at the list.
@@ -433,7 +440,8 @@ pub fn absent(depot: &Depot, install: &Install) -> Vec<Absent> {
         };
         let way = way(FROM, left.download, left.unpacked, MATHLIB)
             + ". With names behind that, such as Mathlib.Tactic.Ring, it gets only those modules and what they need";
-        absent.push(Absent { name: MATHLIB, title, way });
+        let (download, unpacked) = (left.download, left.unpacked);
+        absent.push(Absent { name: MATHLIB, title, way, from: FROM, download, unpacked });
     }
     absent
 }

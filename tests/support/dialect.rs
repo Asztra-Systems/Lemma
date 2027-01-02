@@ -151,7 +151,19 @@ impl Dialect {
 
     /// The results that a request carries, in order, with the name of each call.
     pub fn results(self, body: &Value) -> Vec<(String, String)> {
-        let field = |item: &Value, name: &str| item[name].as_str().unwrap().to_owned();
+        // A picture stands there as its address, which has all of it.
+        let words = |part: &Value| match (part["text"].as_str(), part["image_url"].as_str(), &part["source"]) {
+            (Some(text), None, Value::Null) => text.to_owned(),
+            (None, Some(address), Value::Null) if part["type"] == "input_image" => address.to_owned(),
+            (None, None, source) if part["type"] == "image" && source["type"] == "base64" => {
+                format!("data:{};base64,{}", source["media_type"].as_str().unwrap(), source["data"].as_str().unwrap())
+            }
+            _ => panic!("no part of a result: {part}"),
+        };
+        let field = |item: &Value, name: &str| match &item[name] {
+            Value::Array(parts) => parts.iter().map(words).collect::<Vec<_>>().join("\n"),
+            text => text.as_str().unwrap().to_owned(),
+        };
         match self {
             Self::Responses => list(&body["input"])
                 .filter(|item| item["type"] == "function_call_output")

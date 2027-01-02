@@ -21,6 +21,7 @@ use super::lab::{Adapter, Kept, Lab, adapter};
 use super::lean;
 use super::libraries::Libraries;
 use super::packages::Shelf;
+use super::plan::{Acquire, Kind, Leave, Missing, Plan, Size};
 use super::project;
 use super::python;
 pub use super::sandbox::Install;
@@ -29,8 +30,8 @@ use super::solver;
 use super::sources::Sources;
 use super::wanted::is_id;
 use super::{
-    About, Accepted, Allowed, CHECK_LEAN, CPP, Ceiling, Halt, KeptFile, Output, PYTHON, RUN_FILE, SOLVE, Shown, Step,
-    UNASKED, VERIFY, Waiting, is_own, size, unavailable, undecided,
+    About, Accepted, Allowed, CHECK_LEAN, CPP, Ceiling, Getting, Halt, KeptFile, Output, PYTHON, RUN_FILE, SOLVE,
+    Shown, Step, Trouble, UNASKED, VERIFY, Waiting, is_own, size, unavailable, undecided,
 };
 use crate::cancel::lock;
 use crate::engine::{Ask, Call, Checked, Control, Done, Permit, Reply, Tool, Tools};
@@ -60,6 +61,10 @@ const NOT_KEPT: &str = "Not run. The user does not allow that anything is kept h
 const TOO_MUCH: &str = "Not run. With this, programs could leave more than 1,024 MB for good, and the user does not allow that here. \
     Keep less, or say in your answer what is missing.";
 const REJECTED: &str = "Not run. The user has seen this and has said no.";
+const NOT_WANTED: &str = "Not run. It needs something that is not on this computer, and the user has said no to getting it. Use \
+    what is here, or say in your answer what is missing. Nobody is asked for the same again.";
+const NOBODY_TO_ASK: &str = "Not run. It needs something that is not on this computer. Only the user can allow that, and nobody can be \
+    asked here. Use what is here, or say in your answer what is missing.";
 pub(super) const WITHDRAWN: &str = "The user has taken back the permission.";
 const NO_CHECK: &str = "Not run. This takes a `checker` and the IDs of two kept files, `problem` and `witness`.";
 const NO_SOLVER: &str = "Not run. This Lemma has no solver for formulas.";
@@ -204,6 +209,14 @@ pub(super) struct Common {
     waiting: Vec<Waiting>,
     /// Each counts once, for exactly this.
     decisions: Vec<(About, bool)>,
+    /// What somebody has agreed to get for a program, and that counts once as well.
+    agreed: Vec<(About, Plan)>,
+    /// What a program would really get, if that is more than somebody has agreed to, and what that was.
+    beyond: Option<(About, Plan, Vec<String>)>,
+    /// What somebody does not want to get for this question, whoever asks for it. See [`Plan::names`].
+    unwanted: Vec<Vec<String>>,
+    /// The question that somebody leads here.
+    question: String,
     /// Everybody else who has a [`Compute`] of their own here.
     desks: Vec<Weak<Mutex<State>>>,
 }
@@ -228,8 +241,8 @@ impl Drop for Taken<'_> {
 }
 
 impl Turn {
-    /// Waits for as long as somebody still wants this.
-    fn take(&self, is_wanted: impl Fn() -> bool) -> Option<Taken<'_>> {
+    /// Waits for as long as somebody still wants this. `tell` hears if another process is what it waits for.
+    fn take(&self, is_wanted: impl Fn() -> bool, tell: impl Fn()) -> Option<Taken<'_>> {
         const LOOK: Duration = Duration::from_millis(20);
         let mut is_taken = lock(&self.is_taken);
         while *is_taken {
@@ -247,9 +260,13 @@ impl Turn {
             let Ok(file) = File::options().create(true).truncate(false).write(true).open(path) else {
                 return Some(taken);
             };
+            let mut is_told = false;
             while let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
                 if !is_wanted() {
                     return None;
+                }
+                if !std::mem::replace(&mut is_told, true) {
+                    tell();
                 }
                 std::thread::sleep(LOOK);
             }
@@ -305,6 +322,8 @@ pub(super) struct Work<'a> {
     pub is_check: bool,
     /// Somebody has seen exactly this and has said yes to it.
     pub is_agreed: bool,
+    /// What may be got for it.
+    pub leave: Leave,
     /// The folder whose files this is about.
     pub desk: Option<&'a Desk>,
 }
@@ -352,6 +371,10 @@ impl Compute {
             last: None,
             waiting: Vec::new(),
             decisions: Vec::new(),
+            agreed: Vec::new(),
+            beyond: None,
+            unwanted: Vec::new(),
+            question: String::new(),
             desks: Vec::new(),
         };
         Self {
@@ -384,8 +407,12 @@ impl Compute {
     /// What counts for the question that begins or goes on now. Nothing that somebody has decided before does.
     pub fn bind(&self, permission: Permission, ceiling: Ceiling, lean: bool, allowed: Allowed) {
         let mut common = lock(&self.common);
+        if common.allowed.acquire != allowed.acquire {
+            // Somebody has thought about this again.
+            common.unwanted.clear();
+        }
         (common.permission, common.ceiling, common.lean, common.allowed) = (permission, ceiling, lean, allowed);
-        (common.waiting, common.decisions) = (Vec::new(), Vec::new());
+        common.forget();
     }
 
     /// The same while the question is being worked on. If that allows less in any way, what is running ends.
@@ -468,7 +495,7 @@ impl Compute {
         {
             let mut common = lock(&self.common);
             common.permission = permission;
-            (common.waiting, common.decisions) = (Vec::new(), Vec::new());
+            common.forget();
         }
         self.withdraw(|running| match permission {
             Permission::Auto => false,
@@ -500,7 +527,7 @@ impl Compute {
         let mut common = lock(&self.common);
         if common.ceiling != ceiling {
             common.ceiling = ceiling;
-            (common.waiting, common.decisions) = (Vec::new(), Vec::new());
+            common.forget();
         }
     }
 
@@ -511,8 +538,7 @@ impl Compute {
 
     /// Whatever somebody has decided or was asked before does not count any more.
     pub fn forget(&self) {
-        let mut common = lock(&self.common);
-        (common.waiting, common.decisions) = (Vec::new(), Vec::new());
+        lock(&self.common).forget();
     }
 
     /// What is running may go on until then at most.
@@ -536,7 +562,7 @@ impl Compute {
 
     /// Somebody else can have something running here. Only one thing runs at a time, whoever wants it.
     pub fn after_others(&self, halt: &Halt) -> Option<Taken<'_>> {
-        self.turn.take(|| !halt.is_over())
+        self.turn.take(|| !halt.is_over(), || {})
     }
 
     /// Lets whoever changes what is allowed end this as well. Returns whether it may begin.
@@ -579,11 +605,105 @@ impl Compute {
         (!waiting.is_empty()).then(|| waiting.remove(0))
     }
 
-    /// Lets this very program run once, or not at all.
+    /// Lets this very program run once, or not at all. The same for what it needs, if that is what somebody was asked about.
     pub fn decide(&self, waiting: Waiting, yes: bool) {
-        let decisions = &mut lock(&self.common).decisions;
-        decisions.retain(|(about, _)| about.run != waiting.about.run);
-        decisions.push((waiting.about, yes));
+        let common = &mut *lock(&self.common);
+        common.decisions.retain(|(about, _)| about.run != waiting.about.run);
+        common.agreed.retain(|(about, _)| about.run != waiting.about.run);
+        match waiting.getting {
+            Getting::Asks(plan) if yes => common.agreed.push((waiting.about, plan)),
+            Getting::Asks(plan) => {
+                // Whoever does not want all of it is not asked for the beginning again.
+                let before = common.beyond.take().filter(|(about, ..)| *about == waiting.about);
+                common.unwanted.extend(before.map(|(.., names)| names).into_iter().chain([plan.names()]));
+            }
+            Getting::Agreed(plan) => {
+                common.agreed.push((waiting.about.clone(), plan));
+                common.decisions.push((waiting.about, yes));
+            }
+            Getting::Nothing => common.decisions.push((waiting.about, yes)),
+        }
+    }
+
+    /// What a program needs and what is not here. Nothing if that is nobody's business.
+    fn lacks(&self, about: &About, wish: &Wish) -> Option<Plan> {
+        if !self.allowed().acquire.is_planned() {
+            return None;
+        }
+        let beyond = lock(&self.common).beyond.clone().filter(|(one, ..)| one == about);
+        beyond.map(|(_, plan, _)| plan).or_else(|| self.plan(wish, false))
+    }
+
+    /// The same, as far as that is known without asking anybody. `is_all` is for somebody who cannot use what is here.
+    fn plan(&self, wish: &Wish, is_all: bool) -> Option<Plan> {
+        let wanted = match wish {
+            Wish::Python(wanted) => return self.shelf.plan(&wanted.packages, is_all),
+            Wish::Cpp(wanted) => wanted,
+            Wish::Solve(_) | Wish::Lean(_) | Wish::Check(..) => return None,
+        };
+        let mut all = match &*wanted.libraries() {
+            [] if !is_all && self.depot.has(&cpp::COMPILER) => Vec::new(),
+            [] => vec![Missing {
+                kind: Kind::Compiler,
+                name: "GCC".into(),
+                version: Some(cpp::GCC.into()),
+                from: cpp::COMPILER.from,
+                is_familiar: true,
+                download: Size::Exactly(cpp::COMPILER.download()),
+                disk: Size::Exactly(cpp::COMPILER.unpacked),
+            }],
+            libraries => self.libraries.plan(libraries, is_all).map(|plan| plan.components).unwrap_or_default(),
+        };
+        let missing = wanted.sources.iter().filter(|one| is_all || !self.sources.has(one));
+        all.extend(missing.map(|one| one.component()));
+        (!all.is_empty()).then(|| Plan::new(all))
+    }
+
+    /// Whether somebody has to be asked about more than they have agreed to, or about something that was here and is not any more.
+    /// Then nothing has been downloaded, and the program is as good as new.
+    pub(super) fn asks_again(&self, work: &Work<'_>, trouble: &Trouble) -> bool {
+        if !self.allowed().acquire.is_planned() {
+            return false;
+        }
+        let Ok(wish) = self.read(work.ask, work.desk) else { return false };
+        let plan = match trouble.code {
+            "acquire_more" => trouble.plan.as_deref().cloned(),
+            "acquire_denied" | "source_changed" => self.plan(&wish, true),
+            _ => None,
+        };
+        let Some(plan) = plan else { return false };
+        let before = match &work.leave {
+            Leave::Plan(agreed) => agreed.names(),
+            _ => plan.names(),
+        };
+        lock(&self.common).beyond = Some((About::of(work.ask, &wish), plan, before));
+        true
+    }
+
+    /// Whoever helps works for the question of whoever leads. What somebody does not want counts for all of it and for no other one.
+    pub fn follow(&self, run: &str) {
+        let common = &mut *lock(&self.common);
+        if common.question != run {
+            (common.question, common.beyond) = (run.to_owned(), None);
+            common.unwanted.clear();
+        }
+    }
+
+    /// What may be got for this. Nobody gets anything that has nothing to do with it, and nobody is asked here.
+    fn leave(&self, about: &About, lacks: Option<&Plan>) -> Option<Leave> {
+        let (acquire, agreed, question) = {
+            let common = lock(&self.common);
+            let agreed = common.agreed.iter().find(|(one, _)| one == about).map(|(_, plan)| plan.clone());
+            (common.allowed.acquire, agreed, common.question.clone())
+        };
+        match acquire {
+            Acquire::No | Acquire::Yes => Some(Leave::Any),
+            _ if agreed.is_some() => agreed.map(Leave::Plan),
+            Acquire::Common if lacks.is_none_or(|plan| self.shelf.is_common(&question, plan)) => {
+                Some(Leave::Common(question))
+            }
+            _ => None,
+        }
     }
 
     /// Somebody pauses or changes the question. A program goes on to its end, but nobody has to wait for what one would only
@@ -751,6 +871,16 @@ impl Compute {
         }
     }
 
+    /// Whether nothing may come from anywhere for this. What is missing was looked at before, and what was changed here shows later.
+    fn is_kept_here(&self, wish: &Wish, leave: Option<&Leave>) -> bool {
+        match self.allowed().acquire {
+            Acquire::No => true,
+            Acquire::Yes => false,
+            // No library and no compiler comes by itself.
+            _ => !matches!((leave, wish), (Some(Leave::Plan(_)), _) | (Some(Leave::Common(_)), Wish::Python(_))),
+        }
+    }
+
     /// Whether it needs something that is certainly not here.
     fn misses(&self, wish: &Wish) -> bool {
         match wish {
@@ -798,6 +928,10 @@ impl Compute {
     }
 
     fn permits(&self, ask: &Ask<'_>, desk: Option<&Desk>) -> Permit {
+        // Whoever helps has a run of its own. Whoever has it begin says which question that is for.
+        if self.granted.is_none() {
+            self.follow(ask.origin.as_ref().map(|origin| &*origin.run).unwrap_or_default());
+        }
         let (permission, lean, trouble, unasked, allowed) = {
             let common = lock(&self.common);
             (common.permission, common.lean, common.trouble, common.unasked, common.allowed.clone())
@@ -831,14 +965,26 @@ impl Compute {
             }
             _ if !allowed.keep_large && is_much => return Permit::Refuse(TOO_MUCH),
             // Nobody has to decide about what could not begin. Whatever else is missing shows once it is looked for.
-            _ if !allowed.acquire && self.misses(&wish) => return Permit::Refuse(unavailable("acquire_denied")),
+            _ if allowed.acquire == Acquire::No && self.misses(&wish) => {
+                return Permit::Refuse(unavailable("acquire_denied"));
+            }
             _ => {}
         }
+        let about = About::of(ask, &wish);
+        if let Some(plan) = self.lacks(&about, &wish)
+            && self.leave(&about, Some(&plan)).is_none()
+        {
+            return match () {
+                () if lock(&self.common).unwanted.contains(&plan.names()) => Permit::Refuse(NOT_WANTED),
+                () if !self.is_attended => Permit::Refuse(NOBODY_TO_ASK),
+                () => Permit::Wait,
+            };
+        }
         let is_free = permission == Permission::Auto || !wish.is_program();
-        if is_free && !is_much && self.unfamiliar(&wish).is_empty() {
+        // Somebody has seen all names before by now if they decide about each.
+        if is_free && !is_much && (allowed.acquire != Acquire::Yes || self.unfamiliar(&wish).is_empty()) {
             return Permit::Allow;
         }
-        let about = About::of(ask, &wish);
         let decision = lock(&self.common).decisions.iter().find(|(one, _)| *one == about).map(|(_, yes)| *yes);
         match decision {
             Some(true) => Permit::Allow,
@@ -855,7 +1001,7 @@ impl Compute {
         let nothing = |outcome: &str, code: &str, about: String| {
             let event = json!({"event": "tool", "tool": VERIFY.name, "outcome": outcome, "why": code}).to_string();
             let output = json!({"status": outcome, "why": code, "about": about}).to_string();
-            Done::Served(Reply { event, output, failed: true, is_work: false, is_known: false })
+            Done::Served(Reply { event, output, failed: true, is_work: false, is_known: false, picture: None })
         };
         match self.lab.check(adapter, ids, &self.whence(work), false, &work.halt) {
             Err(trouble) if trouble.code == "stopped" && work.is_put_off() => None,
@@ -900,13 +1046,22 @@ impl Compute {
                     json!({"event": "tool", "tool": RUN_FILE.name, "outcome": "unavailable", "why": "file_unfit"})
                         .to_string();
                 let output = json!({"status": "unavailable", "about": about}).to_string();
-                return Done::Served(Reply { event, output, failed: true, is_work: false, is_known: false });
+                return Done::Served(Reply {
+                    event,
+                    output,
+                    failed: true,
+                    is_work: false,
+                    is_known: false,
+                    picture: None,
+                });
             }
             Err(Cow::Borrowed(_)) => return Done::Never,
         };
-        let halt = Halt::default().kept_here(!lock(&self.common).allowed.acquire);
-        let mut work = Work { ask, control, halt, is_check: wish.is_check(), is_agreed: false, desk };
-        let Some(_turn) = self.turn.take(|| work.is_wanted()) else { return Done::Never };
+        let (halt, leave) = (Halt::default().kept_here(true), Leave::Any);
+        let mut work = Work { ask, control, halt, is_check: wish.is_check(), is_agreed: false, leave, desk };
+        let Some(_turn) = self.turn.take(|| work.is_wanted(), || self.tell(Step::Waiting)) else {
+            return Done::Never;
+        };
         {
             // Whoever changes what is allowed comes before this, or finds something to stop.
             let mut state = lock(&self.state);
@@ -919,9 +1074,15 @@ impl Compute {
             if !work.is_wanted() || self.permits(ask, desk) != Permit::Allow {
                 return Done::Never;
             }
+            let about = About::of(ask, &wish);
+            // And for whoever does not want anything to be downloaded any more.
+            let leave = self.leave(&about, self.lacks(&about, &wish).as_ref());
+            work.halt = work.halt.clone().kept_here(self.is_kept_here(&wish, leave.as_ref()));
+            work.leave = leave.unwrap_or(Leave::Any);
             if !wish.is_check() {
                 let mut common = lock(&self.common);
-                let about = About::of(ask, &wish);
+                common.agreed.retain(|(one, _)| one.run != about.run);
+                common.beyond = None;
                 let decision = common.decisions.iter().position(|(one, _)| one.run == about.run);
                 work.is_agreed = decision.map(|at| common.decisions.remove(at)) == Some((about, true));
                 if work.is_agreed {
@@ -933,8 +1094,6 @@ impl Compute {
                     state.seen = Some((work.run(), false));
                 }
             }
-            // And for whoever does not want anything to be downloaded any more.
-            work.halt = work.halt.clone().kept_here(!lock(&self.common).allowed.acquire);
             let (halt, has_begun, is_program) = (work.halt.clone(), wish.is_ready(), wish.is_program());
             state.running = Some(Running { halt, has_begun, is_program, is_agreed: work.is_agreed });
             state.is_withdrawn = false;
@@ -1042,6 +1201,12 @@ impl Compute {
     fn ask_about(&self, ask: &Ask<'_>, desk: Option<&Desk>) -> Option<String> {
         let wish = self.read(ask, desk).ok()?;
         let about = About::of(ask, &wish);
+        let lacks = self.lacks(&about, &wish);
+        let getting = match (self.leave(&about, lacks.as_ref()), lacks) {
+            (None, Some(plan)) => Getting::Asks(plan),
+            (Some(Leave::Plan(plan)), _) => Getting::Agreed(plan),
+            _ => Getting::Nothing,
+        };
         let waiting = match wish {
             Wish::Python(wanted) => self.show_python(about, wanted),
             Wish::Cpp(wanted) => self.show_cpp(about, &wanted),
@@ -1051,8 +1216,15 @@ impl Compute {
         };
         let all = &mut lock(&self.common).waiting;
         all.retain(|one| one.about.run != waiting.about.run);
-        all.push(Waiting { who: self.who, ..waiting });
+        all.push(Waiting { who: self.who, getting, ..waiting });
         None
+    }
+}
+
+impl Common {
+    /// Whatever somebody has decided or was asked before does not count any more.
+    fn forget(&mut self) {
+        (self.waiting, self.decisions, self.agreed) = (Vec::new(), Vec::new(), Vec::new());
     }
 }
 
@@ -1160,7 +1332,7 @@ mod tests {
             |control| assert!(control.amend("Only for even n.")),
         ];
         let left = changes.map(|change| {
-            let control = Control::new(false, Limits { requests: 5, time: None, cost: None });
+            let control = Control::new(false, Limits { requests: Some(5), time: None, cost: None });
             change(&control);
             matches!(compute.carry_out(&ask, &control), Done::Never)
         });

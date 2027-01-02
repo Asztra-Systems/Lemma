@@ -282,7 +282,7 @@ mod tests {
             Item::Model(Vec::new()),
             Item::Model(Vec::new()),
             Item::Model(Vec::new()),
-            Item::Result { call: "call_2".into(), output: "{}".into(), failed: false },
+            Item::Result { call: "call_2".into(), output: "{}".into(), failed: false, picture: None },
         ];
         let request =
             Request { items: &items, deadline: None, output: None, only_words: false, is_native: false, web: Web::Off };

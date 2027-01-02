@@ -23,7 +23,7 @@ use super::errands::{self, Given};
 use super::hands::Hands;
 use super::{Body, Bounds, Host, Outbox, limits, line, retryable};
 use crate::cancel::{Cancel, lock};
-use crate::compute::Kit;
+use crate::compute::{Kit, Step};
 use crate::connect::{Auth, Connection, Pick};
 use crate::engine::{Control, Conversation, Limits, Mode, Tools, Work};
 use crate::helper::{Delegation, Lead, Sight, Team};
@@ -32,8 +32,8 @@ use crate::provider::{EFFORTS, Vendor};
 use crate::record::{Bell, Recorder};
 use crate::store::helpers::REVIEW_IT;
 use crate::store::{
-    self, Drafted, Held, More, Owned, Party, Place, Question, Receipt, Refusal, Reopened, Run, Saved, Shown, Spent,
-    Status, Store,
+    self, Count, Drafted, Held, More, Owned, Party, Place, Question, Receipt, Refusal, Reopened, Run, Saved, Shown,
+    Spent, Status, Store,
 };
 use crate::turn::Reason;
 use crate::web::{Citation, Counts, Source, Web};
@@ -48,8 +48,18 @@ pub(super) fn capabilities(recovers: bool) -> &'static [&'static str] {
 }
 
 /// What a host gets only if it asks for it and there is everything that it takes.
-pub(super) const MORE: [&str; 8] =
-    ["services", "binding", "computation", "evidence", "tools", "delegation", "deletion", "accounts"];
+pub(super) const MORE: [&str; 10] = [
+    "services",
+    "binding",
+    "computation",
+    "evidence",
+    "tools",
+    "delegation",
+    "deletion",
+    "accounts",
+    "unlimited_requests",
+    "acquisition",
+];
 
 pub(super) fn offered(host: &Host, wants: impl Fn(&str) -> bool) -> Vec<&'static str> {
     let place = std::cell::OnceCell::new();
@@ -59,6 +69,7 @@ pub(super) fn offered(host: &Host, wants: impl Fn(&str) -> bool) -> Vec<&'static
     };
     let is_there = |capability: &&str| match *capability {
         "computation" | "evidence" | "tools" => has_programs(),
+        "acquisition" => wants("computation") && has_programs(),
         // The demo has no second model.
         "delegation" => host.vendor.is_some(),
         "accounts" => host.accounts.is_some(),
@@ -337,6 +348,14 @@ impl Command {
         if let Self::Stop { run } = self { Some(run) } else { None }
     }
 
+    /// Whether this is to lift the limit on requests, or to begin without one.
+    fn is_uncounted(&self) -> bool {
+        let (Self::Start { limits, .. } | Self::Queue { limits, .. } | Self::Resume { limits, .. }) = self else {
+            return false;
+        };
+        limits.is_some_and(|limits| limits.requests == Some(Count::Unlimited))
+    }
+
     /// Reads a command. It must have what it needs and nothing that it does not know.
     fn read(op: Option<&str>, text: &str) -> Result<Self, Refusal> {
         const NEEDED: Refusal = "invalid_request";
@@ -487,7 +506,7 @@ struct Cursor {
 fn more(bounds: Option<Bounds>) -> Option<More> {
     let Some(Bounds { requests, seconds, dollars }) = bounds else { return Some(More::default()) };
     let more = More { requests, time: seconds.map(Duration::from_secs), cost: dollars };
-    (requests != Some(0) && seconds != Some(0)).then_some(more)
+    (requests != Some(Count::Of(0)) && seconds != Some(0)).then_some(more)
 }
 
 /// What somebody does with a run that is there already.
@@ -723,8 +742,14 @@ fn request(
 ) -> String {
     let time = limits.time.map(|time| time.as_millis() as u64);
     // What was asked before there was such a limit or such a wish still looks the same.
-    let mut request =
-        vec![json!(op), json!(conversation), json!(persist), json!(auth), json!(limits.requests), json!(time)];
+    let mut request = vec![
+        json!(op),
+        json!(conversation),
+        json!(persist),
+        json!(auth),
+        json!(Count::from(limits.requests)),
+        json!(time),
+    ];
     let is_plain = *wish == Wish::default();
     if limits.cost.is_some() || !is_plain {
         request.push(json!(limits.cost));
@@ -945,6 +970,9 @@ impl Desk {
             }
             op => Command::read(op, text)?,
         };
+        if command.is_uncounted() && !self.can("unlimited_requests") {
+            return Err("invalid_request");
+        }
         if let Command::Result { run, operation, outcome, code, result } = &command {
             // The clerk may be waiting for the work that waits for this.
             let hands = self.active(run).and_then(|active| active.hands).ok_or("unknown_operation")?;
@@ -1278,7 +1306,8 @@ impl Desk {
         crew: Option<&Crew>,
         (payer, web): (&str, Web),
     ) -> Work {
-        let served = workspace.as_ref().map(|workspace| workspace.tools(&self.capabilities)).unwrap_or_default();
+        let capabilities = self.capabilities_for(connection);
+        let served = workspace.as_ref().map(|workspace| workspace.tools(&capabilities)).unwrap_or_default();
         let more = crew.map(Crew::tools).unwrap_or_default();
         let tools = connection.tools().into_iter().chain(more).chain(served);
         let mut work = Work::begin(history, prompt.to_owned(), tools, persist);
@@ -1289,10 +1318,18 @@ impl Desk {
         work
     }
 
+    /// What a question with this model can use. Nobody gets a picture who cannot see.
+    fn capabilities_for(&self, connection: &Connection) -> Arc<[&'static str]> {
+        if connection.traits.images == Some(true) || !self.can("page_images") {
+            return self.capabilities.clone();
+        }
+        self.capabilities.iter().copied().filter(|capability| *capability != "page_images").collect()
+    }
+
     fn hands(&self, run: &str, connection: &Connection, work: &Work, selection: Option<String>) -> Option<Arc<Hands>> {
         let own = connection.checker.map(|checker| checker as &dyn Tools);
         let kept = self.bench.compute.clone().filter(|_| self.can("figures"));
-        let (capabilities, workspace) = (self.capabilities.clone(), work.workspace.clone()?);
+        let (capabilities, workspace) = (self.capabilities_for(connection), work.workspace.clone()?);
         let with = (selection, kept);
         Some(Hands::new(run, capabilities, own, workspace, with, self.outbox.clone(), self.numbers.clone()))
     }
@@ -1309,6 +1346,9 @@ impl Desk {
                     let modes = [("live", Web::Live), ("cached", Web::Cached)];
                     let modes = modes.into_iter().filter(|(_, web)| vendor.searches(*web, &traits));
                     model["web"] = modes.map(|(word, _)| word).collect();
+                }
+                if self.can("page_images") {
+                    model["images"] = (traits.images == Some(true)).into();
                 }
                 model
             };
@@ -2540,7 +2580,13 @@ impl Desk {
         let progress = Arc::new(Progress::new(self.outbox.clone(), json!({"run": job.run.id})));
         if let Some(compute) = &crew.compute {
             let progress = progress.clone();
-            compute.on_begin(Some(Arc::new(move |step| progress.step(&step))));
+            let has_heard = self.can("acquisition");
+            compute.on_begin(Some(Arc::new(move |step| {
+                // Whoever has not asked for this has never heard of waiting.
+                if has_heard || step != Step::Waiting {
+                    progress.step(&step);
+                }
+            })));
         }
         let owned = active.recorder.owned();
         if !self.can("delegation") || !crew.consent.is_on() && lock(&self.store).helpers(owned.run)?.is_empty() {

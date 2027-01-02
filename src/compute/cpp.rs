@@ -82,6 +82,9 @@ pub const LINKED: Kind = Kind {
         -lkernel32 -ladvapi32 -lpsapi",
 };
 
+/// The compiler in there.
+pub const GCC: &str = "16.2.0";
+
 pub const COMPILER: Part<'static> = Part {
     name: "cpp",
     title: "C++ compiler (GCC 16.2.0 of w64devkit 2.12.1)",
@@ -856,12 +859,13 @@ impl Compute {
         let tell = |step| self.tell(step);
         let tools = match &*wanted.libraries() {
             [] => self.depot.prepare(&COMPILER, halt, &tell).map(Tools::Plain),
-            libraries => self.libraries.prepare(libraries, halt, &tell).map(Tools::Linked),
+            libraries => self.libraries.prepare(libraries, &work.leave, halt, &tell).map(Tools::Linked),
         };
         let ready = tools.and_then(|tools| Ok((tools, self.lab.prepare(&wanted.inputs, &wanted.outputs, halt)?)));
         // Somebody can put this off as long as nothing of the program itself has run.
         let missed = |miss, printed| match miss {
             Miss::Trouble(trouble) if trouble.code == "stopped" && work.is_put_off() => None,
+            Miss::Trouble(trouble) if self.asks_again(work, &trouble) => None,
             Miss::Trouble(trouble) => {
                 self.heed(trouble.code);
                 served(before(&trouble), printed)
@@ -876,7 +880,8 @@ impl Compute {
             printed.packages = Some((ready.names.clone(), ready.got));
         }
         let way = Way { tools: &tools, options: wanted.way() };
-        let (sources, cost) = match self.sources.prepare(&wanted.sources, work.is_agreed, &way, halt, &tell) {
+        let is_agreed = work.is_agreed && !self.allowed().acquire.is_planned() || work.leave.is_agreed();
+        let (sources, cost) = match self.sources.prepare(&wanted.sources, is_agreed, &way, halt, &tell) {
             Ok(ready) => ready,
             Err(miss) => return missed(miss, printed),
         };
@@ -1303,6 +1308,7 @@ impl Compute {
             has_inputs,
             is_own: false,
             notes,
+            getting: super::Getting::default(),
         }
     }
 }

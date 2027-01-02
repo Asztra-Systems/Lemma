@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 
 use crate::compute;
 use crate::engine::{Conversation, Item, PERSIST_ON, REPORT, Tool, Usage, allows_web};
+use crate::picture::LEFT_OUT;
 use crate::web::{self, Research, Source};
 use crate::workspace;
 
@@ -178,7 +179,10 @@ pub fn size(item: &Item) -> u64 {
         Item::User(text) | Item::Guidance(text) => text.len(),
         Item::Offer(tool) => tool.name.len() + tool.about.len() + tool.schema.len(),
         Item::Model(blocks) => blocks.iter().map(|block| block.get().len()).sum(),
-        Item::Result { call, output, .. } => call.len() + output.len(),
+        Item::Result { call, output, picture, .. } => {
+            let seen = picture.as_ref().map_or(0, |picture| picture.tokens().max(LEFT_OUT.len() as u64));
+            return (call.len() + output.len()) as u64 + seen + ITEM;
+        }
     };
     bytes as u64 + ITEM
 }
@@ -572,6 +576,7 @@ fn told(item: &Item, is_record: bool) -> String {
     match item {
         Item::User(text) | Item::Guidance(text) => text.clone(),
         Item::Offer(tool) => format!("(from here on there was a tool: {})", tool.name),
+        Item::Result { output, picture: Some(_), .. } => format!("{output}\n{LEFT_OUT}"),
         Item::Result { output, .. } => output.clone(),
         Item::Model(blocks) => {
             let mut asked = Vec::new();
@@ -781,6 +786,18 @@ mod tests {
 
     use super::*;
     use crate::compute::{PYTHON, VERIFY};
+
+    #[test]
+    fn a_picture_takes_room_and_says_when_it_is_gone() {
+        let told = crate::picture::tests::told("image/png", &crate::picture::tests::png(1600, 2200));
+        let picture = crate::picture::Picture::read(&told, 1600, 2200).unwrap();
+        let result = |picture| Item::Result { call: "c".into(), output: "page 1".into(), failed: false, picture };
+        let (with, without) = (result(Some(std::sync::Arc::new(picture))), result(None));
+        // 50 by 69 squares at 1.62 tokens each.
+        assert!((5589..8000).contains(&(size(&with) - size(&without))), "{}", size(&with));
+        assert_eq!(said(&without), "page 1");
+        assert_eq!(said(&with), format!("page 1\n{LEFT_OUT}"));
+    }
 
     #[test]
     fn a_record_says_that_documents_can_have_changed() {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::compute::Requirement;
 #[cfg(windows)]
-use crate::compute::{Halt, Shelf, Step, size, unavailable};
+use crate::compute::{Halt, Leave, Shelf, Step, size, unavailable};
 use crate::connect::Services;
 use crate::once::note;
 #[cfg(windows)]
@@ -73,7 +73,7 @@ fn add(shelf: &Shelf, wanted: &[Requirement]) -> i32 {
     let cancel = halt.cancel.clone();
     os::on_interrupt(Some(Box::new(move || cancel.trip())));
     let tell = |step: Step| step.words().iter().for_each(|words| note(words));
-    let ready = shelf.prepare(wanted, &halt, &tell);
+    let ready = shelf.prepare(wanted, &Leave::Any, &halt, &tell);
     os::on_interrupt(None);
     match ready {
         Ok(ready) => {

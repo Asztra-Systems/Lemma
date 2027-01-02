@@ -17,7 +17,7 @@ use lemma::openai::{FACTS, OpenAi};
 use lemma::price::DOLLAR;
 use lemma::provider::Credential;
 use lemma::record::Recorder;
-use lemma::store::{More, Party, Place, Question, Saved, Status, Store};
+use lemma::store::{Count, More, Party, Place, Question, Saved, Status, Store};
 use lemma::turn::{Bound, Reason};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -32,7 +32,8 @@ const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 /// Monday, 7 December 2026, 14:00 UTC.
 const MONDAY: i64 = 1_796_652_000_000;
-const LIMITS: Limits = Limits { requests: 24, time: Some(Duration::from_secs(90 * 60 * 60)), cost: Some(20 * DOLLAR) };
+const LIMITS: Limits =
+    Limits { requests: Some(24), time: Some(Duration::from_secs(90 * 60 * 60)), cost: Some(20 * DOLLAR) };
 const PROBLEM: &str = "Show that n³ - n is always a multiple of 6.";
 const ANSWER: &str = "It is (n-1)n(n+1), so 2 and 3 both divide it.";
 
@@ -422,9 +423,9 @@ fn a_limit_of_the_user_comes_first() {
     assert_eq!(world.verdicts()[1], until(DAY, None));
 
     let mut world = World::new();
-    let outcome = world.native(PROBLEM, Limits { requests: 1, ..LIMITS }, vec![ask_for("c1")]).outcome;
+    let outcome = world.native(PROBLEM, Limits { requests: Some(1), ..LIMITS }, vec![ask_for("c1")]).outcome;
     assert_eq!((outcome.reason, outcome.is_open), (Reason::Limit(Bound::Requests), true));
-    let more = More { requests: Some(3), ..More::default() };
+    let more = More { requests: Some(Count::Of(3)), ..More::default() };
     assert_eq!(world.resume(more, vec![answer()]).outcome.reason, Reason::Answered);
     assert_eq!(world.verdicts()[1], until(DAY, None));
 }
@@ -432,9 +433,9 @@ fn a_limit_of_the_user_comes_first() {
 #[test]
 fn going_on_much_later_says_first_that_the_time_is_over() {
     let mut world = World::new();
-    world.native(PROBLEM, Limits { requests: 1, ..LIMITS }, vec![ask_for("c1")]);
+    world.native(PROBLEM, Limits { requests: Some(1), ..LIMITS }, vec![ask_for("c1")]);
     world.time.pass(30 * HOUR);
-    let more = More { requests: Some(3), ..More::default() };
+    let more = More { requests: Some(Count::Of(3)), ..More::default() };
     let outcome = world.resume(more, Vec::new()).outcome;
     assert_eq!((outcome.reason, outcome.is_open, outcome.requests), (Reason::Incomplete, true, 1));
     // Now somebody knows, and asks for it all the same.
@@ -446,11 +447,11 @@ fn going_on_much_later_says_first_that_the_time_is_over() {
 #[test]
 fn no_process_and_no_clock_makes_the_time_longer() {
     let mut world = World::new();
-    world.native(PROBLEM, Limits { requests: 1, ..LIMITS }, vec![ask_for("c1")]);
+    world.native(PROBLEM, Limits { requests: Some(1), ..LIMITS }, vec![ask_for("c1")]);
     // Somebody sets the clock of this computer back by a day, and another process goes on.
     world.time.pass(2 * HOUR);
     world.skew.store(-DAY, SeqCst);
-    let more = More { requests: Some(1), ..More::default() };
+    let more = More { requests: Some(Count::Of(1)), ..More::default() };
     world.resume(more, vec![ask_for("c2")]);
     assert_eq!(world.cutoff(), Some(DAY));
     // For a clock that is ahead, the time is over sooner.
@@ -470,14 +471,14 @@ fn a_new_window_brings_no_new_time() {
     };
     let mut world = World::new();
     world.checker.1.store(HOUR, SeqCst);
-    world.native(PROBLEM, Limits { requests: 1, ..LIMITS }, vec![long("c1")]);
+    world.native(PROBLEM, Limits { requests: Some(1), ..LIMITS }, vec![long("c1")]);
     // The next request begins with a record, so OpenAI knows of no earlier time.
     let full = |world: &World| {
         let context = world.provider().room().context as i64;
         world.look().execute("UPDATE conversation SET tokens = ?1, counted = items", [context]).unwrap();
     };
     full(&world);
-    let more = More { requests: Some(3), ..More::default() };
+    let more = More { requests: Some(Count::Of(3)), ..More::default() };
     let asked = world.resume(more, vec![ask_for("c2"), answer()]);
     assert_eq!((asked.outcome.reason, &asked.events[0][..]), (Reason::Answered, "rolled"));
     assert_eq!(world.verdicts()[1], until(HOUR + DAY, Some("activated")));
@@ -486,7 +487,7 @@ fn a_new_window_brings_no_new_time() {
     // The same, and by now it is over.
     let mut world = World::new();
     world.checker.1.store(HOUR, SeqCst);
-    world.native(PROBLEM, Limits { requests: 1, ..LIMITS }, vec![long("c1")]);
+    world.native(PROBLEM, Limits { requests: Some(1), ..LIMITS }, vec![long("c1")]);
     full(&world);
     world.checker.1.store(DAY, SeqCst);
     let late = world.resume(more, vec![ask_for("c2")]).outcome;
@@ -501,7 +502,7 @@ fn what_openai_says_about_the_time_only_ever_makes_it_shorter() {
             complete(reply, &[items, vec![call(id, "check", json!("good"))]].concat(), (900, 200));
         })
     };
-    let once = Limits { requests: 1, ..LIMITS };
+    let once = Limits { requests: Some(1), ..LIMITS };
     for (items, expected) in [
         // Without a word about it, it is as long as the guide says.
         (vec![], DAY),
@@ -523,7 +524,7 @@ fn what_openai_says_about_the_time_only_ever_makes_it_shorter() {
     // Later, too, and the one from before does not come back.
     let mut world = World::new();
     world.native(PROBLEM, once, vec![silent("c1", vec![deadline(5 * HOUR, "activated")])]);
-    let more = More { requests: Some(1), ..More::default() };
+    let more = More { requests: Some(Count::Of(1)), ..More::default() };
     world.resume(more, vec![silent("c2", vec![deadline(9 * HOUR, "updated")])]);
     assert_eq!(world.cutoff(), Some(5 * HOUR));
     world.resume(more, vec![silent("c3", vec![deadline(4 * HOUR, "updated")])]);
@@ -541,7 +542,7 @@ fn every_question_has_a_time_of_its_own() {
     assert_eq!(world.cutoff(), Some(30 * HOUR + DAY));
 
     // The last question has no answer, so its time would go on.
-    world.native("And for n⁷ - n?", Limits { requests: 1, ..LIMITS }, vec![ask_for("c1")]);
+    world.native("And for n⁷ - n?", Limits { requests: Some(1), ..LIMITS }, vec![ask_for("c1")]);
     world.time.pass(2 * HOUR);
     world.native("And for n⁹ - n?", LIMITS, vec![answer()]);
     assert_eq!(world.verdicts()[3], until(32 * HOUR + DAY, Some("updated")));
@@ -579,9 +580,9 @@ fn say_plainly(text: &'static str) -> Answer {
 #[test]
 fn it_never_goes_on_as_something_else() {
     let mut world = World::new();
-    world.native(PROBLEM, Limits { requests: 1, ..LIMITS }, vec![ask_for("c1")]);
+    world.native(PROBLEM, Limits { requests: Some(1), ..LIMITS }, vec![ask_for("c1")]);
     world.is_able = false;
-    let more = More { requests: Some(3), ..More::default() };
+    let more = More { requests: Some(Count::Of(3)), ..More::default() };
     let outcome = world.resume(more, Vec::new()).outcome;
     assert_eq!((outcome.reason, outcome.code.as_deref()), (Reason::Paused, Some("native_unsupported")));
     assert!(outcome.is_open && outcome.requests == 1);

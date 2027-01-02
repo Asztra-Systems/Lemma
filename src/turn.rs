@@ -16,8 +16,8 @@ pub struct Grant {
     /// Nothing further may begin for now. What has begun comes to its end.
     pub paused: bool,
     pub persist: bool,
-    /// Provider requests this run may send in total.
-    pub requests: u32,
+    /// Provider requests this run may send in total. Missing if nobody counts them.
+    pub requests: Option<u32>,
     /// What all of them together may cost, in the unit of a [`Tariff`](crate::price::Tariff).
     pub cost: Option<i64>,
     pub deadline: Option<Instant>,
@@ -32,7 +32,8 @@ pub struct Grant {
 }
 
 impl Grant {
-    pub fn new(persist: bool, requests: u32, deadline: Option<Instant>) -> Self {
+    pub fn new(persist: bool, requests: impl Into<Option<u32>>, deadline: Option<Instant>) -> Self {
+        let requests = requests.into();
         let (stopped, paused, amended, alone) = (false, false, false, false);
         let (cost, consent, web) = (None, None, Web::Off);
         Self { stopped, paused, persist, requests, cost, deadline, amended, alone, consent, web }
@@ -51,6 +52,11 @@ impl Grant {
         } else {
             None
         }
+    }
+
+    /// Whether nothing more may be sent once there have been so many requests.
+    pub fn is_used_up(&self, requests: u32) -> bool {
+        self.requests.is_some_and(|most| requests >= most)
     }
 
     /// Whether something that was admitted before may still begin.
@@ -406,7 +412,7 @@ impl Turn {
         if self.want == Want::Check {
             return Next::Check;
         }
-        if self.requests >= grant.requests {
+        if grant.is_used_up(self.requests) {
             return Next::Finish(Reason::Limit(Bound::Requests));
         }
         self.requests += 1;
@@ -538,7 +544,7 @@ mod tests {
             // Nobody's permission undoes a stop, a pause or a limit.
             (Grant { paused: true, ..until(later) }, Next::Hold(Hold::Resume)),
             (Grant { deadline: Some(now), ..until(later) }, Next::Finish(Reason::Limit(Bound::Time))),
-            (Grant { requests: 2, ..until(later) }, Next::Finish(Reason::Limit(Bound::Requests))),
+            (Grant { requests: Some(2), ..until(later) }, Next::Finish(Reason::Limit(Bound::Requests))),
             (Grant { stopped: true, ..until(later) }, Next::Finish(Reason::Stopped)),
             // Without Persist there is nothing left that anybody would have to agree to.
             (Grant { persist: false, ..alone.clone() }, Next::Finish(Reason::Unverified)),
@@ -729,20 +735,40 @@ mod tests {
     fn the_request_allowance_is_exact() {
         let now = Instant::now();
         let mut two = grant(true);
-        two.requests = 2;
+        two.requests = Some(2);
         let mut turn = after_failed_attempt(&two, now);
         assert_eq!(turn.next(said("1 does not work."), &two, now), Next::Finish(Reason::Limit(Bound::Requests)));
         assert_eq!(turn.requests, 2);
 
         let mut three = grant(true);
-        three.requests = 3;
+        three.requests = Some(3);
         let mut turn = after_failed_attempt(&three, now);
         assert_eq!(turn.next(said("1 does not work."), &three, now), Next::Attempt);
         assert_eq!(turn.requests, 3);
 
         let mut none = grant(false);
-        none.requests = 0;
+        none.requests = Some(0);
         assert_eq!(Turn::default().next(Step::Submitted, &none, now), Next::Finish(Reason::Limit(Bound::Requests)));
+    }
+
+    /// Without a count, everything else still ends a run.
+    #[test]
+    fn whoever_counts_nothing_still_stops_for_everything_else() {
+        let now = Instant::now();
+        let free = Grant { requests: None, ..grant(true) };
+        for (grant, next) in [
+            (free.clone(), Next::Attempt),
+            (Grant { deadline: Some(now), ..free.clone() }, Next::Finish(Reason::Limit(Bound::Time))),
+            (Grant { stopped: true, ..free.clone() }, Next::Finish(Reason::Stopped)),
+            (Grant { paused: true, ..free.clone() }, Next::Hold(Hold::Resume)),
+            (Grant { alone: true, ..free.clone() }, Next::Hold(Hold::Consent)),
+            (Grant { persist: false, ..free.clone() }, Next::Finish(Reason::Unverified)),
+        ] {
+            let mut turn = after_failed_attempt(&free, now);
+            turn.requests = 10_000;
+            assert_eq!(turn.next(said("1 does not work."), &grant, now), next, "{grant:?}");
+        }
+        assert!(!free.is_used_up(u32::MAX) && grant(true).is_used_up(24) && !grant(true).is_used_up(23));
     }
 
     #[test]

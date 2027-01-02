@@ -212,7 +212,7 @@ impl Store {
                 transaction.last_insert_rowid()
             }
         };
-        let sql = "SELECT max_requests, cap, deadline, effort FROM run JOIN conversation \
+        let sql = "SELECT CASE WHEN unlimited = 0 THEN max_requests END, cap, deadline, effort FROM run JOIN conversation \
             ON conversation.key = run.conversation WHERE run.key = ?1";
         let read = |row: &Row<'_>| {
             let limits = Limits { requests: row.get(0)?, time: None, cost: row.get(1)? };
@@ -260,8 +260,8 @@ impl Store {
         lead: &Owned,
         tools: impl IntoIterator<Item = Tool>,
     ) -> Result<Reopened, Refusal> {
-        let sql = "UPDATE run SET (max_requests, cap, deadline) = (SELECT max_requests, cap, deadline FROM run WHERE \
-            key = ?2 AND generation = ?3 AND status = 'active') WHERE key = ?1 AND status = 'paused' \
+        let sql = "UPDATE run SET (max_requests, unlimited, cap, deadline) = (SELECT max_requests, unlimited, cap, \
+            deadline FROM run WHERE key = ?2 AND generation = ?3 AND status = 'active') WHERE key = ?1 AND status = 'paused' \
             AND EXISTS (SELECT 1 FROM run WHERE key = ?2 AND generation = ?3 AND status = 'active') \
             AND EXISTS (SELECT 1 FROM helper WHERE run = ?1 AND lead = ?2)";
         let values = params![helper.run.key, lead.run, lead.generation];
@@ -380,7 +380,7 @@ impl Store {
         // is on record and not kept in mind, because a decision of the user can take until tomorrow.
         let (mut few, mut has_replied, mut was_given, mut was_asked) = (None, false, false, false);
         while let Some(row) = rows.next().map_err(refusal)? {
-            let (number, item) = item(row, &[])?;
+            let (number, item) = item(row, &[], None)?;
             if let Item::Result { output, .. } = &item {
                 if few.is_some() && wants_answer(output) {
                     (latest.answer, latest.is_unclear) = (few, false);
@@ -555,7 +555,7 @@ impl Store {
         let mut rows = list.query(params![conversation, first as i64, last as i64]).map_err(refusal)?;
         let mut text = String::new();
         while let Some(row) = rows.next().map_err(refusal)? {
-            let words = context::words(&item(row, &[])?.1);
+            let words = context::words(&item(row, &[], None)?.1);
             if !words.is_empty() {
                 text += if text.is_empty() { "" } else { "\n\n" };
                 text += &words;

@@ -19,14 +19,14 @@ use lemma::engine::{
 };
 use lemma::price::{Rates, SEARCH, Tariff};
 use lemma::record::{Bell, Message, Recorder};
-use lemma::store::{self, More, News, Owned, Party, Place, Question, Refusal, Run, Saved, Spent, Status, Store};
+use lemma::store::{self, Count, More, News, Owned, Party, Place, Question, Refusal, Run, Saved, Spent, Status, Store};
 use lemma::turn::{Bound, Reason};
 use lemma::web::Web;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use support::Scratch;
 
-const LIMITS: Limits = Limits { requests: 24, time: Some(Duration::from_secs(900)), cost: None };
+const LIMITS: Limits = Limits { requests: Some(24), time: Some(Duration::from_secs(900)), cost: None };
 
 /// Plays fixed replies, whoever asks, and writes down what each request contained.
 #[derive(Default)]
@@ -911,12 +911,13 @@ fn a_question_that_goes_on_pays_the_prices_of_that_day_from_the_same_money() {
 
 #[test]
 fn a_question_gets_the_limits_of_persist_once() {
-    let limits = |requests, cost| Limits { requests, time: Some(Duration::from_secs(1_800)), cost: Some(cost) };
+    let limits =
+        |requests, cost| Limits { requests: Some(requests), time: Some(Duration::from_secs(1_800)), cost: Some(cost) };
     // Nobody works on it.
     let world = World::new(Vec::new());
     let mut store = world.open();
     let (saved, ..) = world.accept(&mut store, None, "question", false).unwrap();
-    let plain = Limits { requests: 24, time: None, cost: None };
+    let plain = Limits { requests: Some(24), time: None, cost: None };
     let queued = Question { submission: "later", request: "{}", prompt: "later", persist: false, limits: plain };
     store.queue(&saved, &queued, Status::Held).unwrap();
     let look = |store: &Store| store.unfinished(&saved).unwrap().pop().unwrap();
@@ -936,11 +937,11 @@ fn a_question_gets_the_limits_of_persist_once() {
     let control = Control::new(true, limits(40, 500));
     for (cost, counts) in [(900, 500), (300, 300), (400, 300)] {
         control.set_persist(true, &limits(90, cost));
-        assert_eq!((control.grant().requests, control.grant().cost), (40, Some(counts)));
+        assert_eq!((control.grant().requests, control.grant().cost), (Some(40), Some(counts)));
     }
 
     // A number that somebody has chosen for this question stays.
-    let few = Limits { requests: 3, ..plain };
+    let few = Limits { requests: Some(3), ..plain };
     let world = World::new(Vec::new());
     let mut store = world.open();
     let (other, ..) = world.accept(&mut store, None, "question", false).unwrap();
@@ -950,7 +951,7 @@ fn a_question_gets_the_limits_of_persist_once() {
     assert_eq!(store.unfinished(&other).unwrap().pop().unwrap().limits, limits(3, 500));
     let control = Control::new(false, few);
     control.set_persist(true, &limits(40, 500));
-    assert_eq!((control.grant().requests, control.grant().cost), (3, Some(500)));
+    assert_eq!((control.grant().requests, control.grant().cost), (Some(3), Some(500)));
 
     // Somebody works on it, and changes their mind twice before anything of that is kept.
     let world = World::new(Vec::new());
@@ -966,9 +967,9 @@ fn a_question_gets_the_limits_of_persist_once() {
     }
     recorder.flush().unwrap();
     let kept = store_run(&world, &run);
-    assert_eq!((kept.persist, kept.limits.cost, kept.limits.requests), (false, Some(500), 40));
+    assert_eq!((kept.persist, kept.limits.cost, kept.limits.requests), (false, Some(500), Some(40)));
     let grant = control.grant();
-    assert_eq!((grant.persist, grant.cost, grant.requests), (false, Some(500), 40));
+    assert_eq!((grant.persist, grant.cost, grant.requests), (false, Some(500), Some(40)));
     assert!(kept.deadline.is_some() && grant.deadline.is_some() && world.open().unfinished(&saved).is_ok());
 }
 
@@ -1201,7 +1202,7 @@ fn an_earlier_version_of_the_file_is_brought_up_to_date() {
         world.ask(Some(&saved), "after", false);
         assert!(world.script.seen[0].iter().any(|item| item.contains("before")));
         let version: i64 = world.look().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         // Nobody knows what is in there, so nothing that searches gets to see it.
         let sealed: bool = world.look().query_row("SELECT sealed FROM conversation", [], |row| row.get(0)).unwrap();
         assert!(sealed);
@@ -1240,7 +1241,7 @@ fn everything(db: &Connection) -> Vec<String> {
 /// Takes back what the steps from 4 on have added. What is left is exactly what version 3 had written.
 fn go_back_to_version_3(db: &Connection) {
     db.execute_batch(
-        "DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper;
+        "ALTER TABLE run DROP COLUMN unlimited; DROP TABLE picture; DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper;
         ALTER TABLE conversation DROP COLUMN window; ALTER TABLE conversation DROP COLUMN tokens;
         ALTER TABLE conversation DROP COLUMN counted; ALTER TABLE conversation DROP COLUMN notes;
         ALTER TABLE conversation DROP COLUMN open; ALTER TABLE dispatch DROP COLUMN prices;
@@ -1279,7 +1280,7 @@ fn what_version_3_has_saved_goes_on_unchanged() {
 
     // One that was at work before goes on with the same statements as ever. What it was paid for must not get lost.
     let mut store = world.open();
-    assert_eq!((number(version), number(added), everything(&old)), (7, 1, before));
+    assert_eq!((number(version), number(added), everything(&old)), (8, 1, before));
     let key: i64 = old.query_row("SELECT key FROM conversation", [], |row| row.get(0)).unwrap();
     old.execute_batch("BEGIN").unwrap();
     old.execute("INSERT INTO item VALUES (?1, ?2, ?3, ?4, ?5)", params![key, 999, "result", "c9", "late"]).unwrap();
@@ -1318,8 +1319,8 @@ fn what_version_6_has_saved_goes_on_and_can_have_help() {
     let (all, own) = (world.spent(&saved, None), world.spent(&saved, Some(&open)));
     let old = world.look();
     old.execute_batch(
-        "DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper; UPDATE conversation SET sealed = 1;
-        PRAGMA user_version = 6",
+        "ALTER TABLE run DROP COLUMN unlimited; DROP TABLE picture; DROP TRIGGER helper_ends; DROP TABLE objection; DROP TABLE helper;
+        UPDATE conversation SET sealed = 1; PRAGMA user_version = 6",
     )
     .unwrap();
     // That is what version 6 has made of a new file.
@@ -1345,7 +1346,7 @@ fn what_version_6_has_saved_goes_on_and_can_have_help() {
     let mut store = world.open();
     let kept = store.kept().unwrap().to_owned();
     assert!(kept.ends_with("conversations.v6.db"), "{kept:?}");
-    for (db, now) in [(&old, 7), (&Connection::open(kept).unwrap(), 6)] {
+    for (db, now) in [(&old, 8), (&Connection::open(kept).unwrap(), 6)] {
         assert_eq!((version(db), everything(db)), (now, before.clone()));
         let sound = "SELECT (SELECT integrity_check FROM pragma_integrity_check) = 'ok' AND NOT EXISTS \
             (SELECT 1 FROM pragma_foreign_key_check) AND (SELECT min(sealed) FROM conversation) = 1";
@@ -1372,6 +1373,47 @@ fn what_version_6_has_saved_goes_on_and_can_have_help() {
     // The check has run, and it does not run again.
     assert_eq!((outcome.requests, outcome.checks), (3, 1));
     assert_eq!(world.open().helpers(open.key).unwrap()[0].run.reason.as_deref(), Some("stopped"));
+}
+
+/// Every question from there has a count, and keeps it. One without can only begin now.
+#[test]
+fn what_version_7_has_saved_goes_on_with_its_limits() {
+    let unsent = Failure { fate: Fate::Unsent, ..Failure::new(Reason::Paused, "unreachable") };
+    let mut world = World::new(vec![say("Hello."), ask_for("c1", "good"), Err(unsent), settle("Done, see ev-good.")]);
+    let (saved, ..) = world.ask(None, "hello", false);
+    let (_, open, _) = world.ask(Some(&saved), "check it", true);
+    let old = world.look();
+    old.execute_batch("ALTER TABLE run DROP COLUMN unlimited; DROP TABLE picture; PRAGMA user_version = 7").unwrap();
+    let before = everything(&old);
+
+    let mut store = world.open();
+    assert!(store.kept().unwrap().ends_with("conversations.v7.db"));
+    assert_eq!((version(&old), everything(&old)), (8, before));
+    let run = store.run(&open.id).unwrap();
+    assert_eq!(run.limits, open.limits);
+    // A process of that version can still have the file open. What it writes has a count.
+    let sql = "INSERT INTO run (id, conversation, submission, request, status, persist, max_requests, created, prompt) \
+        SELECT 'r-old', conversation, 's-old', '{}', 'held', 0, 24, 1, 'from before' FROM run LIMIT 1";
+    old.execute(sql, []).unwrap();
+    assert_eq!(store.run("r-old").unwrap().limits.requests, Some(24));
+    // And one without a count still has one for such a process.
+    let free = Limits { requests: None, time: None, cost: None };
+    let queued = Question { submission: "later", request: "{}", prompt: "later", persist: false, limits: free };
+    store.queue(&saved, &queued, Status::Held).unwrap();
+    let sql = "SELECT max_requests, unlimited FROM run WHERE submission = 'later'";
+    let kept =
+        |db: &Connection| db.query_row(sql, [], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, bool>(1)?))).unwrap();
+    assert_eq!(kept(&old), (24, true));
+    let later = store.unfinished(&saved).unwrap().pop().unwrap();
+    assert_eq!(later.limits, free);
+    // Persist brings a limit of time and leaves this alone.
+    store.set_persist(&later, true, &LIMITS, None).unwrap();
+    assert_eq!(store.unfinished(&saved).unwrap().pop().unwrap().limits, Limits { requests: None, ..LIMITS });
+    assert_eq!(kept(&old), (24, true));
+    let again = store.extend(&run, &saved, Some(world.checker.tool()), None, None, &More::default()).unwrap();
+    assert_eq!(again.limits, open.limits);
+    let outcome = world.work(store, again.owned, again.conversation, again.work, true, Vec::new(), i64::MAX);
+    assert_eq!((outcome.requests, outcome.checks), (3, 1));
 }
 
 /// A home with a file as version 3 has left it, and what is in there. Another process still has it open, so a part of it is
@@ -1415,7 +1457,7 @@ fn whoever_brings_a_file_up_to_date_keeps_it_as_it_was() {
     assert_eq!(fs::read_to_string(folder.join("conversations.v3.db")).unwrap(), "mine");
     let copy = Connection::open(&kept).unwrap();
     assert_eq!((version(&copy), everything(&copy)), (3, before.clone()));
-    assert_eq!((version(&old), everything(&old)), (7, before.clone()));
+    assert_eq!((version(&old), everything(&old)), (8, before.clone()));
     let check: String = copy.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
     assert_eq!(check, "ok");
     drop((copy, store));
@@ -1462,7 +1504,7 @@ fn without_a_copy_nothing_is_brought_up_to_date() {
     old.execute_batch("ROLLBACK").unwrap();
     assert_eq!((version(&old), copies(&world)), (3, Vec::new()));
     world.open();
-    assert_eq!((version(&old), everything(&old), copies(&world)), (7, before, vec!["conversations.v3.db".into()]));
+    assert_eq!((version(&old), everything(&old), copies(&world)), (8, before, vec!["conversations.v3.db".into()]));
 }
 
 #[test]
@@ -1479,7 +1521,7 @@ fn a_copy_gets_its_name_only_once_the_file_is_up_to_date() {
     assert_eq!(world.open().kept(), None);
     // What nobody has finished is no copy, and it never keeps anybody from their conversations.
     fs::write(&part, "half").unwrap();
-    assert_eq!((world.open().kept(), copies(&world).len(), version(&old), part.exists()), (None, 1, 7, false));
+    assert_eq!((world.open().kept(), copies(&world).len(), version(&old), part.exists()), (None, 1, 8, false));
     fs::create_dir(&part).unwrap();
     assert_eq!(world.open().kept(), None);
     fs::remove_dir(&part).unwrap();
@@ -1499,7 +1541,7 @@ fn a_copy_gets_its_name_only_once_the_file_is_up_to_date() {
 
     // A later version has been here, and its copy waits. This is none of our business.
     fs::rename(&kept, &ready).unwrap();
-    old.execute_batch("PRAGMA user_version = 8").unwrap();
+    old.execute_batch("PRAGMA user_version = 9").unwrap();
     assert_eq!((world.try_open().err(), ready.exists(), kept.exists()), (Some("history_newer"), true, false));
 
     // Next to a file that is still as it was, a copy says nothing new.
@@ -1534,7 +1576,7 @@ fn whoever_waits_for_a_later_version_leaves_its_copy_alone() {
         let waits = scope.spawn(|| world.try_open().map(|store| store.kept().map(PathBuf::from)));
         std::thread::sleep(Duration::from_millis(300));
         assert!(!waits.is_finished());
-        old.execute_batch("PRAGMA user_version = 8").unwrap();
+        old.execute_batch("PRAGMA user_version = 9").unwrap();
         drop(busy);
         waits.join().unwrap()
     });
@@ -1555,7 +1597,7 @@ fn many_that_find_the_same_old_file_keep_one_copy() {
             all.into_iter().map(|one| u32::from(one.join().unwrap())).sum::<u32>()
         });
         assert_eq!((kept, copies(&world).len()), (1, 1));
-        assert_eq!((version(&old), everything(&old)), (7, before));
+        assert_eq!((version(&old), everything(&old)), (8, before));
     }
     // A new file has nothing that anybody could want back.
     let world = World::new(Vec::new());

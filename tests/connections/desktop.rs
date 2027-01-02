@@ -74,12 +74,12 @@ pub const COMPILED: &[(&str, fn())] =
 /// The same with Lean, see `lean.rs`.
 pub const PROVED: &[(&str, fn())] = tests![lean_takes_a_word_of_its_own];
 
-const MORE: [&str; 8] =
+pub const MORE: [&str; 8] =
     ["services", "binding", "computation", "evidence", "tools", "delegation", "deletion", "accounts"];
 /// What needs no programs.
-const PLAIN: [&str; 5] = ["services", "binding", "delegation", "deletion", "accounts"];
+pub const PLAIN: [&str; 5] = ["services", "binding", "delegation", "deletion", "accounts"];
 
-fn desk(world: &World, project: Project, more: &[&str]) -> Desk {
+pub fn desk(world: &World, project: Project, more: &[&str]) -> Desk {
     desk_with(world, project, more, &[])
 }
 
@@ -89,19 +89,19 @@ fn desk_with(world: &World, project: Project, more: &[&str], arguments: &[&str])
 }
 
 /// The same desktop after it was closed, with whatever key is there by now.
-fn again(world: &World, project: Project, more: &[&str], arguments: &[&str]) -> Desk {
+pub fn again(world: &World, project: Project, more: &[&str], arguments: &[&str]) -> Desk {
     let all: Vec<_> =
         ALL.into_iter().chain(["creates", "moves", "deletes", "web"]).chain(more.iter().copied()).collect();
     let words = [&["serve", "--stdio", "--profile", "studio"], arguments].concat();
     Desk::begin(&mut world.lemma(&words), project, &all)
 }
 
-fn nothing() -> Project {
+pub fn nothing() -> Project {
     Project::new(&[("main.tex", "Let x be nilpotent.\n")])
 }
 
 /// Everything up to the end of this question or to where it waits.
-fn ends(desk: &mut Desk, run: &str) -> Value {
+pub fn ends(desk: &mut Desk, run: &str) -> Value {
     loop {
         let event = desk.next();
         match event["event"].as_str().unwrap() {
@@ -117,7 +117,7 @@ fn status(desk: &mut Desk, run: &str) -> Value {
 }
 
 /// Waits for the end of something that takes long.
-fn done(desk: &mut Desk, command: Value) -> Value {
+pub fn done(desk: &mut Desk, command: Value) -> Value {
     let started = desk.call(command);
     assert_eq!(started["state"], "started", "{started}");
     loop {
@@ -574,7 +574,7 @@ fn a_host_keeps_its_key_and_never_hears_it() {
 }
 
 #[cfg(feature = "chatgpt")]
-fn browse(world: &World, person: &Person) {
+pub fn browse(world: &World, person: &Person) {
     let path = world.scratch.path().join("browser");
     artifacts::wait("somebody has to sign in", || path.exists());
     let address = fs::read_to_string(&path).unwrap();
@@ -753,7 +753,7 @@ fn leaving_during_a_renewal_keeps_the_plan_of_a_host() {
 }
 
 /// A world in which programs run.
-fn able(script: &'static [Step]) -> World {
+pub fn able(script: &'static [Step]) -> World {
     with_pack(world(script))
 }
 
@@ -762,7 +762,7 @@ fn python(code: &str, inputs: &[&str], outputs: &[&str]) -> workspace::Say {
     calls("run_python", json!({"code": code, "packages": [], "inputs": inputs, "outputs": outputs, "seconds": 60}))
 }
 
-fn result(seen: &Seen, at: usize) -> Value {
+pub fn result(seen: &Seen, at: usize) -> Value {
     serde_json::from_str(&seen.results()[at]).unwrap_or_else(|_| panic!("{}", seen.results()[at]))
 }
 

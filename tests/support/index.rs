@@ -105,7 +105,8 @@ impl Index {
     /// How often somebody has asked for a whole file of this package, for whatever version.
     pub fn downloads(&self, name: &str) -> usize {
         let is_it = |request: &Received| {
-            request.path.starts_with(&format!("/files/{}-", name.replace('-', "_")))
+            request.method == "GET"
+                && request.path.starts_with(&format!("/files/{}-", name.replace('-', "_")))
                 && !request.path.ends_with(".metadata")
         };
         self.server.received().iter().filter(|request| is_it(request)).count()
@@ -139,6 +140,9 @@ fn answer(files: &Files, request: &Received, reply: &mut Reply) {
         return reply.full(200, &[], &metadata);
     }
     let Some(Held { bytes, fault, .. }) = held.get(name) else { return reply.full(404, &[], "") };
+    if request.method == "HEAD" {
+        return reply.file(bytes.len(), &[]);
+    }
     let half = &bytes[..bytes.len() / 2];
     match fault {
         Some(Fault::Cut(1..)) => {

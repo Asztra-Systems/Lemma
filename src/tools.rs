@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 #[cfg(windows)]
 use crate::compute::{
-    Depot, Halt, Install, KeptTool, Libraries, Origin, Part, Requirement, Sources, State, Step, TOOLS, Trouble, day,
-    lean_library as lean, size, unavailable,
+    Depot, Halt, Install, KeptTool, LARGEST_SOURCE, Leave, Libraries, Origin, Part, Requirement, Sources, State, Step,
+    TOOLS, Trouble, day, lean_library as lean, size, unavailable,
 };
 use crate::connect::Services;
 use crate::once::note;
@@ -57,9 +57,27 @@ struct All {
     sources: Sources,
 }
 
-/// Everything that is here or could be, for a program that shows it in its own words.
+/// How something is to be got.
 #[cfg(windows)]
-pub fn list(install: &Arc<Install>, home: &Path) -> Value {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Care {
+    /// Not more bytes than this.
+    pub most: Option<u64>,
+    /// Every file of what is there is read before, and what is damaged comes again.
+    pub repair: bool,
+}
+
+/// What a thing is called on a page for people who do not care which version they have.
+#[cfg(windows)]
+fn plain(name: &str, title: &str) -> String {
+    let title = if title.starts_with(name) { name } else { title };
+    title.split([',', '(']).next().unwrap_or_default().trim_end().to_owned()
+}
+
+/// Everything that is here or could be, for a program that shows it in its own words. `is_plain` is for one that has no words of
+/// its own.
+#[cfg(windows)]
+pub fn list(install: &Arc<Install>, home: &Path, is_plain: bool) -> Value {
     let all = All::at(install, home);
     let kept = all.kept().into_iter().map(|one| {
         let state = match one.state {
@@ -68,16 +86,41 @@ pub fn list(install: &Arc<Install>, home: &Path) -> Value {
             State::Damaged => "damaged",
             State::Unfinished => "unfinished",
         };
-        json!({"name": one.name, "title": one.title, "state": state, "bytes": one.bytes})
+        let mut told = json!({"name": one.name, "title": one.title, "state": state, "bytes": one.bytes});
+        if is_plain {
+            (told["installed"], told["in_use"]) = ((one.state == State::Current).into(), one.is_used.into());
+            if !one.version.is_empty() {
+                told["version"] = one.version.into();
+            }
+        }
+        told
     });
     let parts = TOOLS.iter().filter(|part| !all.depot.has(part)).map(|part| {
-        json!({"name": part.name, "title": part.title, "state": "absent", "downloads": part.download(), "from": part.from,
-            "terms": part.terms, "comes_when_needed": true})
+        let mut told = json!({"name": part.name, "title": part.title, "state": "absent", "downloads": part.download(),
+            "from": part.from, "terms": part.terms, "comes_when_needed": true});
+        if is_plain {
+            (told["version"], told["unpacked"]) = (part.version.into(), part.unpacked.into());
+        }
+        told
     });
     let lean = lean::absent(&all.depot, install).into_iter().map(|one| {
-        json!({"name": one.name, "title": one.title, "state": "absent", "about": one.way, "comes_when_needed": false})
+        let mut told = json!({"name": one.name, "title": one.title, "state": "absent", "about": one.way,
+            "comes_when_needed": false});
+        if is_plain {
+            (told["downloads"], told["from"], told["unpacked"]) =
+                (one.download.into(), one.from.into(), one.unpacked.into());
+        }
+        told
     });
-    kept.chain(parts).chain(lean).collect()
+    let mut list: Vec<_> = kept.chain(parts).chain(lean).collect();
+    for one in list.iter_mut().filter(|_| is_plain) {
+        let words = |at: &str| one[at].as_str().unwrap_or_default();
+        one["title"] = plain(words("name"), words("title")).into();
+        if one["installed"].is_null() {
+            (one["installed"], one["in_use"]) = (false.into(), false.into());
+        }
+    }
+    list.into()
 }
 
 /// Gets these, with all that they need. Returns what there is to say about each, such as its terms.
@@ -86,13 +129,15 @@ pub fn add(
     install: &Arc<Install>,
     home: &Path,
     names: &[String],
+    care: Care,
     halt: &Halt,
     tell: &dyn Fn(Step),
 ) -> Result<Vec<String>, Trouble> {
     let wanted = Wanted::read(names).ok_or_else(|| Trouble::new("tool_unknown"))?;
     install.missing().map_or(Ok(()), |why| Err(Trouble::new(why)))?;
     let mut said = Vec::new();
-    All::at(install, home).get(install, &wanted, halt, tell, &mut |text| said.push(text.trim_end().to_owned()))?;
+    All::at(install, home)
+        .get(install, &wanted, care, halt, tell, &mut |text| said.push(text.trim_end().to_owned()))?;
     Ok(said)
 }
 
@@ -176,7 +221,9 @@ impl All {
             step => step.words().iter().for_each(|words| note(words)),
         };
         let mut code = 0;
-        let done = self.get(install, &wanted, &halt, &tell, &mut |text| code = code.max(crate::cli::print(&text)));
+        let care = Care::default();
+        let done =
+            self.get(install, &wanted, care, &halt, &tell, &mut |text| code = code.max(crate::cli::print(&text)));
         os::on_interrupt(None);
         match done {
             Ok(()) => code,
@@ -202,15 +249,32 @@ impl All {
         &self,
         install: &Install,
         wanted: &Wanted,
+        care: Care,
         halt: &Halt,
         tell: &dyn Fn(Step),
         say: &mut dyn FnMut(String),
     ) -> Result<(), Trouble> {
+        let mut left = care.most;
+        // What is not here may come as long as there is something left for it.
+        let mut spend = |bytes: u64| match left.as_mut() {
+            Some(left) if bytes > *left => {
+                Err(Trouble::new("too_large").with(format!("It takes up to {bytes} bytes, and {left} are left.")))
+            }
+            Some(left) => {
+                *left -= bytes;
+                Ok(Leave::Most(*left))
+            }
+            None => Ok(Leave::Any),
+        };
         let is_here = wanted.parts.iter().any(|part| self.depot.has(part)) || wanted.modules.is_some();
         if is_here {
             tell(Step::Checking);
         }
         for part in &wanted.parts {
+            if care.repair {
+                self.depot.sort_out(part.name, halt)?;
+            }
+            spend(if self.depot.has(part) { 0 } else { part.download() })?;
             match part.name == lean::LEAN.name {
                 true => lean::add_lean(&self.depot, halt, tell)?,
                 false => drop(self.depot.prepare(part, halt, tell)?),
@@ -218,10 +282,20 @@ impl All {
             say(format!("{} is ready.\n{}\n", part.title, part.terms));
         }
         if let Some(modules) = &wanted.modules {
+            if care.repair {
+                self.depot.sort_out(lean::MATHLIB, halt)?;
+            }
+            // Without an answer, whoever gets them says what is wrong.
+            spend(lean::missing(&self.depot, install, modules).map_or(0, |size| size.download))?;
             say(lean::add(&self.depot, install, modules, halt, tell)? + "\n");
         }
         if !wanted.libraries.is_empty() {
-            let ready = self.libraries.prepare(&wanted.libraries, halt, tell)?;
+            if care.repair {
+                self.libraries.sort_out(halt)?;
+            }
+            let leave = spend(0)?;
+            let ready = self.libraries.prepare(&wanted.libraries, &leave, halt, tell)?;
+            spend(ready.got.1)?;
             let terms = ready
                 .libraries
                 .iter()
@@ -234,6 +308,11 @@ impl All {
             ));
         }
         for origin in &wanted.origins {
+            if care.repair {
+                self.sources.sort_out(origin, halt)?;
+            }
+            // Nobody knows before how large it is.
+            spend(if self.sources.has(origin) { 0 } else { LARGEST_SOURCE })?;
             let one = self.sources.get(origin, true, halt, tell)?;
             say(format!(
                 "The source code of {} is ready. A program can compile it now.\n{}\n",

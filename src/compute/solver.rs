@@ -201,7 +201,7 @@ impl Answer {
         }
         let failed = self.status == "unavailable";
         let (event, output) = (event.to_string(), told.to_string());
-        Done::Served(Reply { event, output, failed, is_work: false, is_known: self.is_known })
+        Done::Served(Reply { event, output, failed, is_work: false, is_known: self.is_known, picture: None })
     }
 }
 
@@ -541,6 +541,7 @@ impl Compute {
             has_inputs: !wanted.formula.is_empty(),
             is_own: true,
             notes,
+            getting: super::Getting::default(),
         }
     }
 

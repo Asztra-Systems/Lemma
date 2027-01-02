@@ -525,6 +525,10 @@ impl Hub {
     fn compute(&self, helper: &Helper) -> Option<Arc<Compute>> {
         let grants: Grants = serde_json::from_str(&helper.grants).unwrap_or_default();
         let compute = self.lead.compute.as_ref()?;
+        let origin = self.store().origin(&self.lead.owned);
+        if let Some(origin) = origin {
+            compute.follow(&origin.run);
+        }
         Some(compute.beside(title(helper.role), grants.files))
     }
 
@@ -821,6 +825,7 @@ fn words(step: &Step) -> String {
         Step::Compiling(what) => format!("Compiling {what}"),
         Step::Running(what) => format!("Running {what}"),
         Step::Checking => "Checking".into(),
+        Step::Waiting => "Waiting for another program".into(),
     }
 }
 
@@ -1254,12 +1259,12 @@ pub fn line(event: &str) -> Option<String> {
 fn told(who: &str, output: Value, is_known: bool) -> Reply {
     let event = json!({"event": "helper", "act": "looked", "agent": who}).to_string();
     // That somebody else has said something is no progress of whoever leads.
-    Reply { event, output: output.to_string(), failed: false, is_work: false, is_known }
+    Reply { event, output: output.to_string(), failed: false, is_work: false, is_known, picture: None }
 }
 
 fn failed(why: Why) -> Done {
     let event = json!({"event": "helper", "act": "refused"}).to_string();
-    Done::Served(Reply { event, output: why, failed: true, is_work: false, is_known: true })
+    Done::Served(Reply { event, output: why, failed: true, is_work: false, is_known: true, picture: None })
 }
 
 impl Tools for Team {
@@ -1289,7 +1294,7 @@ impl Tools for Team {
         if hub.desk().at_work.is_some() {
             return Permit::Refuse(BUSY);
         }
-        if hub.lead.control.spare() == 0 {
+        if hub.lead.control.has_none_left() {
             return Permit::Refuse(NOTHING_LEFT);
         }
         match (delegation, decision) {
@@ -1876,14 +1881,14 @@ mod tests {
     }
 
     impl World {
-        fn new(requests: u32) -> Self {
+        fn new(requests: impl Into<Option<u32>>) -> Self {
             Self::with(Store::in_memory("test", wall()).unwrap(), requests)
         }
 
-        fn with(store: Store, requests: u32) -> Self {
+        fn with(store: Store, requests: impl Into<Option<u32>>) -> Self {
             let mut store = store.recovering();
             let (id, held) = store.fresh().unwrap();
-            let limits = Limits { requests, time: None, cost: None };
+            let limits = Limits { requests: requests.into(), time: None, cost: None };
             let mut conversation = Conversation::default();
             let work = Work::begin(&mut conversation, "Is 101 prime?".into(), TOOLS, false);
             let message = Message::new("Is 101 prime?".into()).unwrap();
@@ -2043,7 +2048,7 @@ mod tests {
     #[test]
     fn some_time_is_left_for_the_answer() {
         let world = World::new(9);
-        let limits = Limits { requests: 9, time: Some(Duration::from_secs(900)), cost: None };
+        let limits = Limits { requests: Some(9), time: Some(Duration::from_secs(900)), cost: None };
         world.control.set_persist(true, &limits);
         let ((seen, sees), (over, is_over)) = (channel(), channel::<()>());
         let passed = world.passed.clone();
@@ -2079,7 +2084,7 @@ mod tests {
     #[test]
     fn whoever_only_waits_has_settled_nothing_about_a_short_answer() {
         let world = World::new(20);
-        let limits = Limits { requests: 20, time: Some(Duration::from_secs(900)), cost: None };
+        let limits = Limits { requests: Some(20), time: Some(Duration::from_secs(900)), cost: None };
         // The limit of time stays, and one attempt is enough.
         world.control.set_persist(true, &limits);
         world.control.set_persist(false, &limits);
@@ -2438,6 +2443,35 @@ mod tests {
         lead.then(|_| Ok(says("It is.")));
         let outcome = world.lead(&team, &lead);
         assert_eq!((outcome.reason, outcome.requests, outcome.helped), (Reason::Answered, 4, 1));
+    }
+
+    /// Nobody has to keep anything back for the answer, and nobody is told that something is the last of it.
+    #[test]
+    fn whoever_helps_without_a_count_goes_on_until_it_has_something() {
+        let world = World::new(None);
+        let calls = |part: u32, tool: Tool, arguments: Value| {
+            let id = format!("{}{part}", tool.name);
+            let call = Call { id, name: tool.name.into(), arguments: arguments.to_string() };
+            Sample { calls: vec![call], ..Sample::default() }
+        };
+        let explorer = |part: u32| json!({"role": "explorer", "task": format!("Look at {part}."), "files": [], "stands_alone": false});
+        let lead = Play::default();
+        for part in 0..4 {
+            (0..4).for_each(|_| world.play.then(|_| Ok(goes_on())));
+            world.play.then(move |_| Ok(says(&format!("{part} has no divisor up to 10."))));
+            let (first, second) = (calls(part, DELEGATE, explorer(part)), calls(part, WAIT, json!({})));
+            lead.then(|_| Ok(first));
+            lead.then(|_| Ok(second));
+        }
+        lead.then(|_| Ok(says("It is.")));
+        let team = world.team();
+        let outcome = world.lead(&team, &lead);
+        assert_eq!(
+            (outcome.reason, outcome.requests, outcome.helped),
+            (Reason::Answered, 29, 20),
+            "{:?}",
+            outcome.code
+        );
     }
 
     /// Nobody begins before everything of whoever was there is gone, and nothing is left once nobody is to work any more.

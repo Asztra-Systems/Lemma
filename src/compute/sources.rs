@@ -26,6 +26,7 @@ use super::cpp::words::Odd;
 use super::cpp::{Around, Miss, Tools, has_done, has_read, is_source, processor, relative, remarks, slashes, step};
 use super::depot::{Depot, Held, Kept, Making, Part, Piece, Tell, read_json, rename, storage};
 use super::libraries::script;
+use super::plan::{Kind, Missing, Size};
 use super::sandbox::{self, Errand, Install, hex};
 use super::{Halt, MEMORY, Step, Trouble, size};
 use crate::cancel::lock;
@@ -37,7 +38,7 @@ pub const FROM: &str = "github.com";
 const SITE: &str = "https://codeload.github.com/";
 
 /// How large one archive may be, and what is in it, and how many files that may be.
-const DOWNLOAD: u64 = 100_000_000;
+pub const DOWNLOAD: u64 = 100_000_000;
 const UNPACKED: u64 = 512 << 20;
 const FILES: usize = 20_000;
 /// So much may all of them take, with what was compiled.
@@ -148,6 +149,19 @@ impl Origin {
 
     fn version(&self) -> String {
         self.revision.replace('/', "+")
+    }
+
+    /// The same as a part of what somebody has to agree to. Nobody here has heard of it before.
+    pub fn component(&self) -> Missing {
+        Missing {
+            kind: Kind::Library,
+            name: self.repository.clone(),
+            version: Some(self.revision.clone()),
+            from: FROM,
+            is_familiar: false,
+            download: Size::UpTo(DOWNLOAD),
+            disk: Size::UpTo(UNPACKED),
+        }
     }
 
     pub fn is_commit(&self) -> bool {
@@ -385,6 +399,11 @@ impl Sources {
     /// Whether it is here, so that nobody at GitHub hears of it.
     pub fn has(&self, origin: &Origin) -> bool {
         with_tree(origin, None, |part| self.depot.has(part))
+    }
+
+    /// The same as [`Depot::sort_out`] for this repository.
+    pub fn sort_out(&self, origin: &Origin, halt: &Halt) -> Result<(), Trouble> {
+        self.depot.sort_out(&origin.name(), halt)
     }
 
     pub fn kept(&self) -> Vec<Kept> {

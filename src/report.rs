@@ -14,7 +14,7 @@ use crate::engine::{Asked, Cause, Event, Fate, Limits, Mode, Naming, Outcome, Se
 use crate::http::Course;
 use crate::provider::{self, REMOVED, Removals, Thoughts};
 use crate::screen::{count, grouped};
-use crate::store::{self, wall};
+use crate::store::{self, Count, wall};
 use crate::turn::Reason;
 use crate::web::{Counts, Web};
 use crate::{price, screen};
@@ -200,7 +200,7 @@ impl Report {
             },
             "persist": *mode == Mode::Persist,
             "limits": {
-                "requests": limits.requests,
+                "requests": Count::from(limits.requests),
                 "seconds": limits.time.map(|time| time.as_secs()),
                 "dollars": limits.cost.map(price::bare),
             },

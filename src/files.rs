@@ -803,7 +803,7 @@ impl Desk {
         let is_known =
             !state.told.insert(hash(format!("{}\n{}\n{output}", spec.tool.name, json!(arguments)).as_bytes()));
         drop(state);
-        Done::Served(Reply { event, output, failed, is_work, is_known })
+        Done::Served(Reply { event, output, failed, is_work, is_known, picture: None })
     }
 
     /// What was different in the file that this event is about. Somebody gets to hear that once.
@@ -914,7 +914,7 @@ impl Tools for Desk {
             let output = json!({"status": "refused", "why": "gone", "about": "Nothing was done. The folder of this conversation is not \
                 there any more. Tell the user."});
             let (event, output) = (event.to_string(), output.to_string());
-            return Done::Served(Reply { event, output, failed: true, is_work: false, is_known: false });
+            return Done::Served(Reply { event, output, failed: true, is_work: false, is_known: false, picture: None });
         }
         let Some(spec) = own_spec(&ask.call.name) else {
             return self.compute.as_ref().map_or(Done::Never, |compute| compute.carry_file(ask, control, self));

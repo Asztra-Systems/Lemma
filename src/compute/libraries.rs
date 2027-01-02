@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use super::depot::{Depot, Held, Kept, Making, Part, Piece, Tell, read_json, rename, storage, wait};
 use super::fetch::{self, Want};
+use super::plan::{Kind, Leave, Missing, Plan, Size};
 use super::sandbox::{self, Errand, Install, Ran, digest, hex};
 use super::{Halt, MEMORY, Requirement, Step, Trouble, cpp};
 use crate::http::Client;
@@ -61,6 +62,27 @@ const VAST: u64 = 64 << 20;
 /// What it takes to compile something with them. All that these need comes with them.
 const COMPILER: [&str; 5] = ["gcc", "libgomp", "libquadmath", "libatomic", "winpthreads"];
 const COMPILER_NAME: &str = "cpp-libraries";
+/// So much does it take once it is unpacked, and about so much to download.
+const COMPILER_SIZE: [u64; 2] = [300 << 20, 110_000_000];
+/// The libraries that somebody may mean without having looked at the list. All others are looked up there, and nobody hears of them.
+const USUAL: [&str; 16] = [
+    "boost",
+    "cgal",
+    "eigen3",
+    "fftw",
+    "flint",
+    "fmt",
+    "glpk",
+    "gmp",
+    "gsl",
+    "mpc",
+    "mpfi",
+    "mpfr",
+    "nlopt",
+    "ntl",
+    "openblas",
+    "suitesparse",
+];
 /// What is built together with the compiler or belongs to Windows. A library that needs one of these finds it there.
 const RUNTIME: [&str; 5] =
     ["mingw-w64-gcc", "mingw-w64-crt", "mingw-w64-headers", "mingw-w64-winpthreads", "mingw-w64-binutils"];
@@ -343,8 +365,79 @@ impl Libraries {
         homes.into_iter().filter_map(read_list).collect()
     }
 
-    /// Finds these libraries with all that belongs to them, or gets them.
-    pub fn prepare(&self, wanted: &[Requirement], halt: &Halt, tell: Tell<'_>) -> Result<Ready, Trouble> {
+    /// What would have to come for these, as far as that is known without asking anybody. Nothing if all of it is here. `is_all` is for
+    /// somebody who cannot use what is here, because it was changed.
+    pub fn plan(&self, wanted: &[Requirement], is_all: bool) -> Option<Plan> {
+        let (lists, is_gone) = (self.lists(), |list: &List| list.is_outdated);
+        for list in &lists {
+            let Ok(found) = Names::new(&list.packages).resolve(wanted) else { continue };
+            let real = self.missing_parts(list, &found, is_all);
+            if real.is_empty() {
+                return None;
+            }
+            if !is_gone(list) {
+                return Some(Plan::new(real));
+            }
+        }
+        let library = |one: &Requirement| Missing {
+            kind: Kind::Library,
+            name: one.name.clone(),
+            version: None,
+            from: FROM,
+            is_familiar: USUAL.contains(&&*one.name)
+                || lists.iter().any(|list| Names::new(&list.packages).find(&one.name).is_some()),
+            download: Size::Unknown,
+            disk: Size::Unknown,
+        };
+        let has_compiler = !is_all && self.depot.all().iter().any(|(_, about)| about.name == COMPILER_NAME);
+        let compiler = (!has_compiler).then(|| Missing {
+            kind: Kind::Compiler,
+            name: "GCC".into(),
+            version: None,
+            from: FROM,
+            is_familiar: true,
+            download: Size::About(COMPILER_SIZE[1]),
+            disk: Size::About(COMPILER_SIZE[0]),
+        });
+        Some(Plan::new(compiler.into_iter().chain(wanted.iter().map(library)).collect()))
+    }
+
+    /// Each thing of this that is not here, with its size from the list.
+    fn missing_parts(&self, list: &List, found: &[usize], is_all: bool) -> Vec<Missing> {
+        let compiler: Vec<_> = Names::new(&list.packages).compiler().iter().map(|at| &list.packages[*at]).collect();
+        let has_compiler = !is_all && with_compiler(&compiler, |part| self.depot.has(part));
+        let version = compiler.iter().find(|one| one.name == COMPILER[0]).map(|one| one.upstream().to_owned());
+        let compiler = (!has_compiler).then(|| Missing {
+            kind: Kind::Compiler,
+            name: "GCC".into(),
+            version,
+            from: FROM,
+            is_familiar: true,
+            download: Size::Exactly(compiler.iter().map(|one| one.bytes).sum()),
+            disk: Size::About(COMPILER_SIZE[0]),
+        });
+        let libraries = found.iter().map(|at| &list.packages[*at]).filter(|one| is_all || !self.has(one));
+        let library = |one: &Package| Missing {
+            kind: Kind::Library,
+            name: one.name.clone(),
+            version: Some(one.upstream().to_owned()),
+            from: FROM,
+            // Whoever has signed the list says that this one belongs to it.
+            is_familiar: true,
+            download: Size::Exactly(one.bytes),
+            disk: Size::Exactly(one.unpacked),
+        };
+        compiler.into_iter().chain(libraries.map(library)).collect()
+    }
+
+    /// Finds these libraries with all that belongs to them, or gets them as far as somebody has given leave to that.
+    pub fn prepare(
+        &self,
+        wanted: &[Requirement],
+        leave: &Leave,
+        halt: &Halt,
+        tell: Tell<'_>,
+    ) -> Result<Ready, Trouble> {
         fs::create_dir_all(self.at("locks")).map_err(storage)?;
         let mut gone: Option<(PathBuf, Trouble)> = None;
         loop {
@@ -360,6 +453,7 @@ impl Libraries {
                 // Whoever has everything of this list can go on using it, but nobody gets anything new from it.
                 let _ = fs::write(home.join("outdated"), "");
             }
+            self.looks(leave, &self.missing_parts(&list, &found, false))?;
             match self.bring(&list, &found, wanted, halt, tell) {
                 Err(trouble) if trouble.code == "tool_gone" && gone.is_none() => gone = Some((list.home, trouble)),
                 Err(trouble) if trouble.code == "tool_gone" => {
@@ -368,6 +462,33 @@ impl Libraries {
                 done => return done,
             }
         }
+    }
+
+    /// Looks at what would come before any of it does. See the same for packages.
+    fn looks(&self, leave: &Leave, real: &[Missing]) -> Result<(), Trouble> {
+        if !leave.is_bound() || real.is_empty() {
+            return Ok(());
+        }
+        let plan = Plan::new(real.to_vec());
+        let is_fine = match leave {
+            Leave::Any => true,
+            Leave::Most(most) if plan.most_download > *most => {
+                return Err(Trouble::new("too_large").with(format!("It takes {} bytes.", plan.most_download)));
+            }
+            Leave::Most(_) => true,
+            Leave::Plan(agreed) => agreed.covers(real),
+            Leave::Common(_) => false,
+        };
+        if !is_fine {
+            return Err(Trouble::beyond(plan));
+        }
+        let needed = plan.most_download.saturating_add(plan.disk().unwrap_or(0));
+        let room = lemma_exec::place::free(&self.root).unwrap_or(0);
+        if room < self.install.index.free.saturating_add(needed) {
+            let (needed, room) = (super::size(needed), super::size(room));
+            return Err(Trouble::new("disk_low").with(format!("It needs {needed}, and {room} are free.")));
+        }
+        Ok(())
     }
 
     /// The oldest list that knows an answer, except for one that misses a file. If there is none, the newest one says why.
@@ -587,6 +708,12 @@ impl Libraries {
 
     pub fn kept(&self) -> Vec<Kept> {
         self.depot.kept()
+    }
+
+    /// Reads every file of all of them, and takes away those that somebody has changed. In no case does it get anything.
+    pub fn sort_out(&self, halt: &Halt) -> Result<(), Trouble> {
+        let names: HashSet<_> = self.kept().into_iter().map(|one| one.name).collect();
+        names.iter().try_for_each(|name| self.depot.sort_out(name, halt))
     }
 
     pub fn folder(&self) -> &Path {

@@ -25,6 +25,7 @@ use crate::engine::{
     Told, Usage,
 };
 use crate::http::{self, Client, Trouble, is_harmless};
+use crate::picture::{self, LEFT_OUT};
 use crate::price::{self, Rates, Tariff};
 use crate::provider::{
     Credential, EFFORTS, Facts, LIST_BYTES, LIST_TIME, Listed, Meaning, REMOVED, Removals, Thoughts, Traits, ask,
@@ -45,7 +46,8 @@ pub const FACTS: Facts = Facts {
         let is_known = MODELS.iter().any(|(known, _)| *known == model);
         let efforts = EFFORTS.iter().filter(|_| is_known).map(|(effort, _)| (*effort).to_owned());
         let (context, output) = (is_known.then_some(1_050_000), is_known.then_some(128_000));
-        Traits { efforts: efforts.collect(), context, output, tools: true, ..Traits::default() }
+        let images = is_known.then_some(true);
+        Traits { efforts: efforts.collect(), context, output, tools: true, images, ..Traits::default() }
     },
     tariff,
     effort: Some("medium"),
@@ -348,7 +350,7 @@ fn body(model: &str, effort: Option<&str>, instructions: &str, request: &Request
         effort => effort.map(|effort| Reasoning::Fixed { effort }),
     };
     let (max_output_tokens, service_tier) = (request.output, request.output.map(|_| "default"));
-    let input = Input { instructions, items: request.items };
+    let input = Input { instructions, items: request.items, sees: (FACTS.traits)(model).images == Some(true) };
     let has_tools = || request.items.iter().any(|item| matches!(item, Item::Offer(_)));
     let tool_choice = (request.only_words && has_tools()).then_some("none");
     let (store, stream) = (false, true);
@@ -381,6 +383,8 @@ fn body(model: &str, effort: Option<&str>, instructions: &str, request: &Request
 struct Input<'a> {
     instructions: &'a str,
     items: &'a [Item],
+    /// The model takes pictures.
+    sees: bool,
 }
 
 impl Serialize for Input<'_> {
@@ -394,7 +398,19 @@ impl Serialize for Input<'_> {
         #[serde(tag = "type", rename_all = "snake_case")]
         enum Entry<'a> {
             AdditionalTools { role: &'a str, tools: [Function<'a>; 1] },
-            FunctionCallOutput { call_id: &'a str, output: &'a str },
+            FunctionCallOutput { call_id: &'a str, output: Words<'a> },
+        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Words<'a> {
+            All(&'a str),
+            Parts([Part<'a>; 2]),
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Part<'a> {
+            InputText { text: &'a str },
+            InputImage { image_url: String },
         }
         #[derive(Serialize)]
         #[serde(tag = "type", rename = "function")]
@@ -406,7 +422,8 @@ impl Serialize for Input<'_> {
         }
         let mut input = serializer.serialize_seq(None)?;
         input.serialize_element(&Message { role: "developer", content: self.instructions })?;
-        for item in self.items {
+        let first_shown = if self.sees { picture::first_shown(self.items) } else { self.items.len() };
+        for (place, item) in self.items.iter().enumerate() {
             match item {
                 Item::User(content) => input.serialize_element(&Message { role: "user", content })?,
                 Item::Guidance(content) => input.serialize_element(&Message { role: "developer", content })?,
@@ -420,7 +437,15 @@ impl Serialize for Input<'_> {
                         input.serialize_element(item)?;
                     }
                 }
-                Item::Result { call, output, .. } => {
+                Item::Result { call, output, picture, .. } => {
+                    let more = picture.as_ref().map(|picture| match &*picture.data {
+                        data if place >= first_shown && !data.is_empty() => {
+                            Part::InputImage { image_url: picture.url() }
+                        }
+                        _ => Part::InputText { text: LEFT_OUT },
+                    });
+                    let words = |more| Words::Parts([Part::InputText { text: output }, more]);
+                    let output = more.map_or(Words::All(output), words);
                     input.serialize_element(&Entry::FunctionCallOutput { call_id: call, output })?;
                 }
             }
@@ -1010,6 +1035,7 @@ fn is_pause(code: &str) -> bool {
 mod tests {
     use super::*;
     use crate::engine::Tool;
+    use crate::picture::Picture;
     use serde_json::{Value, json};
 
     fn raw(json: &str) -> Box<RawValue> {
@@ -1123,6 +1149,37 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_stands_next_to_the_words_of_its_result() {
+        let picture = |side| {
+            let told = crate::picture::tests::told("image/png", &crate::picture::tests::png(side, 20));
+            Picture::read(&told, side.into(), 20).unwrap()
+        };
+        let result = |call: u32, picture: Picture| Item::Result {
+            call: format!("c{call}"),
+            output: format!("page {call}"),
+            failed: false,
+            picture: Some(Arc::new(picture)),
+        };
+        let items: Vec<Item> = (1..=9).map(|call| result(call, picture(call))).collect();
+        let parts = |model: &str, items: &[Item]| {
+            let body = serde_json::from_slice::<Value>(&body(model, None, "", &request(items))).unwrap();
+            body["input"].as_array().unwrap()[1..].iter().map(|item| item["output"].clone()).collect::<Vec<_>>()
+        };
+        let seen = |call: u32| json!({"type": "input_image", "image_url": picture(call).url()});
+        let gone = json!({"type": "input_text", "text": LEFT_OUT});
+        for (place, output) in parts("gpt-6-sol", &items).iter().enumerate() {
+            let call = place as u32 + 1;
+            let more = if call <= 4 { gone.clone() } else { seen(call) };
+            assert_eq!(*output, json!([{"type": "input_text", "text": format!("page {call}")}, more]));
+        }
+        // Nobody knows whether this one could take it.
+        assert!(parts("gpt-x", &items).iter().all(|output| output[1] == gone));
+        // What the store has not brought along is not there.
+        let old = Picture { data: String::new(), ..picture(1) };
+        assert_eq!(parts("gpt-6-sol", &[result(1, old)])[0][1], gone);
+    }
+
+    #[test]
     fn a_request_contains_the_whole_history_in_order() {
         // An unusual layout, to show that the item goes back exactly as it came.
         let reasoning = r#"{"type":"reasoning",  "id":"rs_1","summary":[],"encrypted_content":"abc=="}"#;
@@ -1131,7 +1188,7 @@ mod tests {
             Item::Offer(tool),
             Item::User("prove \"it\"".into()),
             Item::Model(vec![raw(reasoning), raw(r#"{"type":"function_call","call_id":"c1"}"#)]),
-            Item::Result { call: "c1".into(), output: "accepted".into(), failed: false },
+            Item::Result { call: "c1".into(), output: "accepted".into(), failed: false, picture: None },
             Item::Guidance("note".into()),
         ];
         let body = body("gpt-x", Some("high"), "be brief", &request(&items));

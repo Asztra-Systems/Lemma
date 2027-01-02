@@ -943,6 +943,11 @@ only packages and compilers are shared. If a maker may offer that, their program
 `--allow-chatgpt "ITS OWN NAME"`, and then its users can sign in with ChatGPT for it. That is a sign-in of its own. A build
 without default features has no such option.
 
+Such a program can also let the model search and read its PDF files and look at their pages, and it can have a question go on
+without a limit for requests. It can have its users see what a program needs, with about how large that is, before anything
+is downloaded. All of that is only for programs that ask for it. In the terminal a question still has 24 requests, and the
+model still cannot read a PDF by itself.
+
 To bring Lemma along with another program, `packaging\windows\host.ps1` makes a folder that is complete and says in
 `manifest.json` what is in it. The protocol may still change.
 

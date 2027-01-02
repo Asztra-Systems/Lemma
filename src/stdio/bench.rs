@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{Outbox, VERSION};
 use crate::cancel::lock;
-use crate::compute::{Allowed, Ceiling, Compute, Install, MEMORIES, SECONDS, Step, Waiting, is_id};
+use crate::compute::{Acquire, Allowed, Ceiling, Compute, Getting, Install, MEMORIES, SECONDS, Step, Waiting, is_id};
 use crate::engine::{Tool, Tools};
 use crate::helper::{self, Consent, Delegation, Proposal, Sight, Team};
 use crate::store::Refusal;
@@ -47,9 +47,9 @@ const MOMENT: Duration = Duration::from_millis(250);
 #[serde(deny_unknown_fields)]
 pub(super) struct Programs {
     pub permission: Permission,
-    /// They may have packages, tools and libraries downloaded.
+    /// Whether they may have packages, tools and libraries downloaded.
     #[serde(default)]
-    acquire: bool,
+    acquire: Acquire,
     /// They may leave files for good.
     #[serde(default)]
     keep: bool,
@@ -93,7 +93,7 @@ impl Programs {
         let is_least = |one: &Ceiling, other: &Ceiling| gb(one).iter().zip(gb(other)).all(|(one, other)| *one <= other);
         Self {
             permission: self.permission.max(other.permission),
-            acquire: self.acquire && other.acquire,
+            acquire: self.acquire.min(other.acquire),
             keep: self.keep && other.keep,
             keep_large: self.keep_large && other.keep_large,
             lean: self.lean && other.lean,
@@ -261,7 +261,10 @@ impl Bench {
             if !self.can("computation") || !programs.is_valid() {
                 return Err("invalid_request");
             }
-            if programs.permission == Permission::Ask && !self.can("approvals") {
+            if programs.acquire.is_planned() && !self.can("acquisition") {
+                return Err("invalid_request");
+            }
+            if (programs.permission == Permission::Ask || programs.acquire.is_planned()) && !self.can("approvals") {
                 return Err("capability_missing");
             }
             if terms.runs() {
@@ -377,6 +380,15 @@ impl Bench {
         let approval = format!("a{}", &opaque().ok()?[..12]);
         let mut event = json!({"event": "approval_required", "approval": approval});
         let call = match &what {
+            What::Program(waiting) if matches!(waiting.getting, Getting::Asks(_)) => {
+                let Getting::Asks(plan) = &waiting.getting else { return None };
+                event["kind"] = "acquisition".into();
+                event["who"] = waiting.who.unwrap_or("model").to_lowercase().into();
+                event["purpose"] = json!({"language": waiting.language});
+                event["plan"] = plan.told();
+                event["amendments"] = waiting.revision().into();
+                waiting.call()
+            }
             What::Program(waiting) => {
                 event["kind"] = "computation".into();
                 event["who"] = waiting.who.unwrap_or("model").to_lowercase().into();
@@ -466,8 +478,8 @@ fn held(terms: &Terms, conversation: &str) -> (Permission, Ceiling, bool, Allowe
     match &terms.computation {
         Some(programs) => (programs.permission, programs.ceiling(), programs.lean, programs.allowed(conversation)),
         None => {
-            let allowed =
-                Allowed { acquire: false, keep: false, keep_large: false, inputs: Some((conversation.into(), vec![])) };
+            let inputs = Some((conversation.into(), vec![]));
+            let allowed = Allowed { acquire: Acquire::No, keep: false, keep_large: false, inputs };
             (Permission::ReadOnly, Ceiling::default(), false, allowed)
         }
     }
@@ -525,7 +537,7 @@ mod tests {
     fn nothing_that_was_lowered_gets_more_in_any_language() {
         let programs = |memory_gb| Programs {
             permission: Permission::Auto,
-            acquire: false,
+            acquire: Acquire::No,
             keep: false,
             keep_large: false,
             lean: false,

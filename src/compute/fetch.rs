@@ -191,6 +191,21 @@ fn once(
     Err(Miss::Damaged.into())
 }
 
+/// How large a file is, if its server says so. Nothing of it comes here.
+pub fn length(client: &Client, url: &str, halt: &Halt) -> Result<Option<u64>, Miss> {
+    if !halt.may_fetch() {
+        return Err(Miss::Denied);
+    }
+    let latest = halt.sooner(Some(Instant::now() + Duration::from_secs(30)));
+    let response = client.head(url, latest, &halt.cancel).map_err(|why| Miss::of(why, halt))?;
+    match response.status {
+        200 => Ok(response.length),
+        404 | 410 => Err(Miss::Gone),
+        // Not every server answers this. Whoever gets the file sees how large it is.
+        _ => Ok(None),
+    }
+}
+
 /// The reason in the words of whoever wanted it: which codes these are.
 pub fn trouble(miss: Miss, [offline, slow, gone, large, damaged]: [&'static str; 5]) -> Trouble {
     Trouble::new(match miss {
